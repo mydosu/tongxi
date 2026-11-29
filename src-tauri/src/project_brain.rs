@@ -1239,6 +1239,18 @@ pub(crate) fn short(id: &str) -> &str {
     &id[..8.min(id.len())]
 }
 
+/// 消息上限（store::save_message_from 只收 1–16000 字）。同席替人拼的消息超了就发不出去，可攒着的东西只在发出后才清，会一直卡着重试。
+const MESSAGE_LIMIT: usize = 16_000;
+
+/// 按顺序能放进 room 个字的段数（段间按两个换行算）。
+fn fitting<'a>(texts: impl Iterator<Item = &'a str>, room: usize) -> usize {
+    let mut used = 0;
+    texts.take_while(|text| {
+        used += text.chars().count() + 2;
+        used <= room
+    }).count()
+}
+
 fn job_status(connection: &Connection, room: &str, job: &str) -> Result<(String, String, String, Option<String>, Option<String>)> {
     connection
         .query_row(
@@ -2242,11 +2254,19 @@ impl Courier {
                 if !grants.trim().is_empty() {
                     content.push_str(&format!("项目长期授权：{}\n", grants.trim()));
                 }
+                let tail = format!("\n{}\n\n---\n{}", job.content, crate::prompts::member());
                 if !notes.is_empty() {
-                    let texts: Vec<&str> = notes.iter().map(|(_, text)| text.as_str()).collect();
+                    // 只附放得下的最新几条，更早的随这次派活一起清掉。
+                    let room = MESSAGE_LIMIT.saturating_sub(content.chars().count() + tail.chars().count() + 200);
+                    let keep = fitting(notes.iter().rev().map(|(_, text)| text.as_str()), room);
+                    let mut texts: Vec<&str> = notes[notes.len() - keep..].iter().map(|(_, text)| text.as_str()).collect();
+                    let skipped = format!("（另有 {} 条更早的放不下，已略去）", notes.len() - keep);
+                    if keep < notes.len() {
+                        texts.insert(0, &skipped);
+                    }
                     content.push_str(&format!("\n你之前放到后台的任务跑完了（已看过的可忽略）：\n{}\n", texts.join("\n\n")));
                 }
-                content.push_str(&format!("\n{}\n\n---\n{}", job.content, crate::prompts::member()));
+                content.push_str(&tail);
                 match self.send(&agent, &job.chat, &content, &self.brain(&job.room)) {
                     Ok(record) => {
                         self.execute(
@@ -2388,6 +2408,7 @@ impl Courier {
             if !matches!(self.ready(&agent), Ok(true)) {
                 continue;
             }
+            let content: String = content.chars().take(MESSAGE_LIMIT).collect();
             let sent = if self.live(&agent, &chat) {
                 matches!(agent.as_str(), "codex-win" | "claude-win") && self.steer(&agent, &chat, &content, "hub").is_ok()
             } else {
@@ -2460,7 +2481,10 @@ impl Courier {
             if !matches!(self.ready(&agent), Ok(true)) {
                 continue;
             }
-            let content = items.iter().map(|(_, text, _)| text.as_str()).collect::<Vec<_>>().join("\n\n");
+            // 攒多了一次送不下：先送放得下的，剩下的下一轮再送；单条就超的截掉尾巴。
+            let mut items = items;
+            items.truncate(fitting(items.iter().map(|(_, text, _)| text.as_str()), MESSAGE_LIMIT).max(1));
+            let content: String = items.iter().map(|(_, text, _)| text.as_str()).collect::<Vec<_>>().join("\n\n").chars().take(MESSAGE_LIMIT).collect();
             // 攒在一起的来自不同人时，记成同席转来的。
             let sender = if items.iter().all(|(_, _, from)| *from == items[0].2) { items[0].2.as_str() } else { "hub" };
             let sent = if self.live(&agent, &chat) {
@@ -3250,5 +3274,14 @@ B6 做完了"));
         assert_eq!(wakes.len(), 1, "私聊发回原会话，用户停掉的那轮不唤醒：{wakes:?}");
         assert!(wakes[0].starts_with(&private) && wakes[0].contains("n-private"));
         let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn piled_up_text_fits_one_message() {
+        let notes = ["a".repeat(2500), "b".repeat(2500), "c".repeat(2500)];
+        assert_eq!(super::fitting(notes.iter().map(String::as_str), 16_000), 3);
+        assert_eq!(super::fitting(notes.iter().rev().map(String::as_str), 5_100), 2, "只留放得下的最新两条");
+        assert_eq!(super::fitting(notes.iter().map(String::as_str), 100), 0);
+        assert_eq!(super::fitting(std::iter::empty(), 0), 0);
     }
 }
