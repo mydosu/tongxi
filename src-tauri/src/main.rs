@@ -1319,8 +1319,63 @@ fn attach_native_session(
     })
 }
 
-/// 把主窗口从托盘/最小化状态唤回前台；托盘左键、托盘菜单与单实例重复启动共用这一条路径。
+/// 主窗口最后一次没最小化时的位置、尺寸、是否最大化，收进托盘销毁后重建时照原样摆回去。
+type MainBounds = (tauri::PhysicalPosition<i32>, tauri::PhysicalSize<u32>, bool);
+static MAIN_BOUNDS: Mutex<Option<MainBounds>> = Mutex::new(None);
+
+/// 建主窗口并挂事件：启动时建一次；收进托盘时整个销毁（WebView2 渲染进程长开会越涨越大，
+/// 销毁才真正还内存），从托盘唤回再重建。草稿、选中的会话都在 localStorage 里，重建后照常恢复。
+fn build_main_window(app: &tauri::AppHandle, directory: &std::path::Path) -> tauri::Result<()> {
+    let window = tauri::WebviewWindowBuilder::from_config(app, &app.config().app.windows[0])?
+        .data_directory(directory.join("webview"))
+        .build()?;
+    if let Some((position, size, maximized)) = *MAIN_BOUNDS.lock().unwrap_or_else(|error| error.into_inner()) {
+        let _ = window.set_size(size);
+        let _ = window.set_position(position);
+        if maximized {
+            let _ = window.maximize();
+        }
+    }
+    // 是否已最小化要问窗口本身；事件回调跑在主线程事件循环里，直接查询会自锁，挪到后台线程去问。
+    let minimized = window.clone();
+    let handle = app.clone();
+    window.on_window_event(move |event| match event {
+        tauri::WindowEvent::CloseRequested { api, .. } => {
+            api.prevent_close();
+            quit(&handle);
+        }
+        tauri::WindowEvent::Resized(_) | tauri::WindowEvent::Moved(_) => {
+            let window = minimized.clone();
+            std::thread::spawn(move || {
+                if window.is_minimized().unwrap_or(false) {
+                    let _ = window.destroy();
+                } else if let (Ok(position), Ok(size)) = (window.outer_position(), window.inner_size()) {
+                    let maximized = window.is_maximized().unwrap_or(false);
+                    let mut bounds = MAIN_BOUNDS.lock().unwrap_or_else(|error| error.into_inner());
+                    match bounds.as_mut() {
+                        // 最大化时只记下这一点，还原尺寸沿用最大化前那份。
+                        Some(saved) if maximized => saved.2 = true,
+                        _ => *bounds = Some((position, size, maximized)),
+                    }
+                }
+            });
+        }
+        _ => {}
+    });
+    Ok(())
+}
+
+/// 把主窗口从托盘/最小化状态唤回前台（收进托盘时已销毁就重建）；托盘左键、托盘菜单与单实例重复启动共用这一条路径。
 fn focus_main_window(app: &tauri::AppHandle) {
+    if app.get_webview_window("main").is_none() {
+        let Some(state) = app.try_state::<AppState>() else {
+            return;
+        };
+        if let Err(error) = build_main_window(app, &state.directory) {
+            eprintln!("重建主窗口失败：{error}");
+            return;
+        }
+    }
     if let Some(window) = app.get_webview_window("main") {
         let _ = window.show();
         let _ = window.unminimize();
@@ -1493,31 +1548,8 @@ fn main() {
             }
             remote_gateway::init(app.handle())?;
             restore_cli_handoffs(app.handle());
-            tauri::WebviewWindowBuilder::from_config(app, &app.config().app.windows[0])?
-                .data_directory(directory.join("webview"))
-                .build()?;
-            // 最小化收进托盘；关闭按钮直接退出程序（走 app.exit，RunEvent::Exit 的清理照常执行）。
-            // 是否已最小化要问窗口本身；事件回调跑在主线程事件循环里，直接查询会自锁，挪到后台线程去问。
-            let window = app
-                .get_webview_window("main")
-                .ok_or_else(|| "主窗口未创建".to_string())?;
-            let hidden = window.clone();
-            let handle = app.handle().clone();
-            window.on_window_event(move |event| match event {
-                tauri::WindowEvent::CloseRequested { api, .. } => {
-                    api.prevent_close();
-                    quit(&handle);
-                }
-                tauri::WindowEvent::Resized(_) => {
-                    let window = hidden.clone();
-                    std::thread::spawn(move || {
-                        if window.is_minimized().unwrap_or(false) {
-                            let _ = window.hide();
-                        }
-                    });
-                }
-                _ => {}
-            });
+            // 最小化收进托盘（销毁窗口还内存）；关闭按钮直接退出程序（走 app.exit，RunEvent::Exit 的清理照常执行）。
+            build_main_window(app.handle(), &directory)?;
             let menu = tauri::menu::MenuBuilder::new(app)
                 .item(&tauri::menu::MenuItem::with_id(
                     app,
@@ -1703,6 +1735,10 @@ fn main() {
         .build(tauri::generate_context!())
         .expect("Agent Hub failed to start")
         .run(|app, event| {
+            // 主窗口收进托盘时被销毁，窗口全没了也别退出；app.exit 带退出码，照常退。
+            if let tauri::RunEvent::ExitRequested { code: None, api, .. } = &event {
+                api.prevent_exit();
+            }
             if matches!(event, tauri::RunEvent::Exit) {
                 app.state::<Arc<discussion::Runtime>>().stop();
                 app.state::<Arc<codex::Runtime>>().stop();
