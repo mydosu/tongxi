@@ -1320,7 +1320,7 @@ pub fn tool_specs() -> Vec<Value> {
         ("hub_delegate", "Hand a task to a member. Returns immediately with a job id; the member works in its own session and its result arrives later as a new message to you. Write the task concretely: goal, where to change, what counts as done, what to hand back. model/effort are optional (default: the member session's current setting). worktree=true gives the member its own git worktree and branch from the current HEAD; use it for code changes, not for read-only, test or deploy work. category: a short label of the kind of work (e.g. 实现, 排查, 测试构建, 审查, 文档, 部署); keep using the same labels, track_record in hub_team is grouped by it. fresh=true starts the member in a new session (it forgets earlier jobs; write all the background it needs into task); default continues its current session. step: the hub_plan step this job does; the step turns doing with this member as owner, turns review when the job comes back, and the task gets the step and its upstream steps' notes prepended.", json!({"member":string,"task":string,"model":string,"effort":string,"worktree":{"type":"boolean"},"category":string,"fresh":{"type":"boolean"},"step":{"type":"integer"}}), vec!["member","task"]),
         ("hub_plan", "The project plan the user sees as a flow chart on the delegation page: numbered steps with dependencies. steps upserts by id (only the fields given change): title (short), status (todo / doing / review / waiting / done), owner (member seat, 主脑, or 你: a waiting step owned by 你 shows as waiting on the user, e.g. hands-on testing only the user can do), depends (ids of steps that must finish first), note (one line: the conclusion and commit when done, or what it waits for when waiting). remove deletes steps by id; clear=true starts a new plan. Delegating or asking the user with step moves status by itself; you mark review steps done (or back to todo) after checking. Call with no arguments to read the plan. Returns the whole plan.", json!({"steps":{"type":"array","items":{"type":"object","properties":{"id":{"type":"integer"},"title":string,"status":{"type":"string","enum":STEP_STATES},"owner":string,"depends":{"type":"array","items":{"type":"integer"}},"note":string},"required":["id"],"additionalProperties":false}},"remove":{"type":"array","items":{"type":"integer"}},"clear":{"type":"boolean"}}), vec![]),
         ("hub_member", "Look at one member: whether it is busy, its recent jobs and the tail of its last reply.", json!({"member":string}), vec!["member"]),
-        ("hub_tell_member", "Interject into a member's reply that is in progress (to correct course or add information). Works for every member: those without native interjection are stopped and get this as a new message in the same session (cache stays warm); the task keeps going and is handed back when done. Only while the member is working on your task; to continue with an idle member, use hub_delegate again (same session, it remembers what it did).", json!({"member":string,"content":string}), vec!["member","content"]),
+        ("hub_tell_member", "Interject into a member's reply that is in progress (to correct course or add information). Works for every member: those without native interjection are stopped and get this as a new message in the same session (cache stays warm); the task keeps going and is handed back when done. Use it while the member has your task open, even if its reply was cut off (for example by a Tongxi restart): it then gets this as a new message and carries on. For a member with no open task, use hub_delegate (same session, it remembers what it did).", json!({"member":string,"content":string}), vec!["member","content"]),
         ("hub_stop_member", "Stop a member's reply in progress and close its task (no hand-back follows). Returns once it has stopped, so you can hub_delegate a new task right away.", json!({"member":string}), vec!["member"]),
         ("hub_finish_worktree", "Close out a finished job that had a worktree: action=merge merges its branch into the project's current branch and removes the worktree; action=discard throws the work away. On merge conflicts the merge is left in the project directory for you to resolve.", json!({"job":string,"action":{"type":"string","enum":["merge","discard"]}}), vec!["job","action"]),
         ("hub_ask_user", "Put a question on the user's Q&A panel (does not wait). Only for what to build, or unauthorized outward actions that can't be undone; decide everything else yourself. key identifies the matter (same key = same question). For reversible matters, give default and go ahead with it meanwhile; for irreversible ones set reversible=false and work on something else. The answer arrives later as a new message. step: the hub_plan step that can't go on until the user answers; it shows as waiting on the user and turns back to todo when answered.", json!({"key":string,"question":string,"background":string,"options":{"type":"array","items":string},"default":string,"reversible":{"type":"boolean"},"step":{"type":"integer"}}), vec!["question"]),
@@ -2147,7 +2147,7 @@ impl Courier {
             .unwrap_or_default()
     }
 
-    /// 不支持回复中插话的成员：先停下这一轮，停稳后在同一会话把插话作为新消息发（会话没换，缓存还热）。
+    /// 不支持回复中插话、或此刻没在回复的成员：先停下这一轮，停稳后在同一会话把插话作为新消息发（会话没换，缓存还热）。
     /// 停下的那轮不算交回，原来的活跟到新那轮做完再交回（见 finished_brain_jobs）。还在停就返回 false 等下一轮。
     fn interject_by_restart(&self, job: &Pending, agent: &str) -> bool {
         let working: bool = self
@@ -2179,7 +2179,7 @@ impl Courier {
             }
             None => {}
         }
-        let content = format!("【主脑插话】{}\n\n（你不支持回复中插话，同席先停下了你刚才那一轮；看完接着做原来的活，做完照常交回。）", job.content);
+        let content = format!("【主脑插话】{}\n\n（你上一轮已经停下；看完接着做原来的活，做完照常交回。）", job.content);
         match self.send(agent, &job.chat, &content, &self.brain(&job.room)) {
             Ok(_) => self.execute("UPDATE brain_jobs SET status='done',finished_at=?1 WHERE id=?2", params![now(), job.id]),
             Err(error) if error.contains("正在处理") => return false,
@@ -2193,10 +2193,11 @@ impl Courier {
         let agent = base_agent(&job.seat).to_owned();
         match job.kind.as_str() {
             "steer" if !matches!(agent.as_str(), "codex-win" | "claude-win") => self.interject_by_restart(job, &agent),
+            // 能原生插话的成员没在回复（比如那轮被同席重启打断，活还挂着）：和不支持插话的一样，在同一会话发新消息接着做；
+            // 只回「用 hub_delegate」会被挂着的活挡回来，两头互相推。
+            "steer" if !self.live(&agent, &job.chat) => self.interject_by_restart(job, &agent),
             "steer" => {
-                if !self.live(&agent, &job.chat) {
-                    self.fail(job, "成员现在没在回复；要它接着做就用 hub_delegate 再交代一次（同一个会话，它记得做过什么）");
-                } else if let Err(error) = self.steer(&agent, &job.chat, &format!("【主脑插话】{}", job.content), &self.brain(&job.room)) {
+                if let Err(error) = self.steer(&agent, &job.chat, &format!("【主脑插话】{}", job.content), &self.brain(&job.room)) {
                     self.fail(job, &error);
                 } else {
                     self.execute("UPDATE brain_jobs SET status='done',finished_at=?1 WHERE id=?2", params![now(), job.id]);
