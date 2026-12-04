@@ -11,7 +11,7 @@ use crate::models::ModelOption;
 use crate::rpc::Client;
 use crate::store::{RunRecord, Store};
 use serde_json::{json, Value};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{
     atomic::{AtomicU64, Ordering},
@@ -41,8 +41,9 @@ struct Inner {
     capabilities: Value,
     /// 读目录时那个空会话的回包：有哪些配置项（模型、思考强度、模式）看它。
     catalog: Value,
-    /// 这条连接里已经载入的会话（进程 generation, 会话 ID），续聊不再重复载入。
-    loaded: HashSet<(String, String)>,
+    /// 每个对话在这条连接里载入着的会话（进程 generation, 会话 ID），续聊不再重复载入。
+    /// 一个对话只留一条：agent 每载入一条会话就给它起一份项目工具进程，换掉的不关就一直挂着。
+    loaded: HashMap<String, (String, String)>,
     last_checkpoint: Instant,
 }
 pub struct Runtime {
@@ -255,7 +256,7 @@ impl Runtime {
                 default_effort: None,
                 capabilities: Value::Null,
                 catalog: Value::Null,
-                loaded: HashSet::new(),
+                loaded: HashMap::new(),
                 last_checkpoint: Instant::now(),
             }),
         })
@@ -534,6 +535,13 @@ impl Runtime {
         Ok((generation, client))
     }
 
+    /// 让 agent 卸下一条会话（连同它的 MCP 工具进程）；没报 session/close 能力的不发。
+    fn close_session(&self, client: &Client, session_id: &str) {
+        if self.inner.lock().unwrap().capabilities["sessionCapabilities"]["close"].is_object() {
+            let _ = client.rpc("session/close", json!({"sessionId":session_id}));
+        }
+    }
+
     /// 主进程加各 profile 的额外进程，取消、卸会话时都要通知到。
     fn all_clients(&self) -> Vec<Arc<Client>> {
         let inner = self.inner.lock().unwrap();
@@ -595,7 +603,7 @@ impl Runtime {
         // 直接开一条新的，别让整个会话发不出消息；bind_thread 会把新 id 写回。
         // Hermes 找不到会话时不报错、回空结果，所以空结果也算没载入。
         let (response, restored) = match settings.native_session_id.as_ref() {
-            Some(session_id) if self.inner.lock().unwrap().loaded.contains(&(generation.clone(), session_id.clone())) => {
+            Some(session_id) if self.inner.lock().unwrap().loaded.get(&conversation_id) == Some(&(generation.clone(), session_id.clone())) => {
                 (Value::Null, true)
             }
             Some(session_id) => match client
@@ -612,13 +620,19 @@ impl Runtime {
             .or_else(|| response["sessionId"].as_str().map(String::from))
             .ok_or_else(|| format!("{} 未返回原生会话 ID", self.target.name()))?;
         let key = (generation, session_id.clone());
-        self.inner.lock().unwrap().loaded.insert(key.clone());
+        let replaced = self.inner.lock().unwrap().loaded.insert(conversation_id.clone(), key.clone());
+        // 同一进程里这个对话原来那条会话（新开、续不上另开的）关掉，它的项目工具进程随之退出。
+        if let Some((_, old_session)) = replaced.filter(|old| *old != key && old.0 == key.0) {
+            self.close_session(client, &old_session);
+        }
         let result = self.turn(client, run_id, &conversation_id, &settings, &cwd, &session_id, &response, &catalog, profile.as_deref(), &project_db, content);
         if let Err(error) = result {
             // 只这一轮失败：同一个进程上别的会话还在跑，不因为一轮出错就断开整个成员。
             // 让 agent 停掉这一轮（判定卡住时它可能还在跑），下一轮重新载入会话。
-            self.inner.lock().unwrap().loaded.remove(&key);
+            self.inner.lock().unwrap().loaded.remove(&conversation_id);
             let _ = client.write(&json!({"method":"session/cancel","params":{"sessionId":session_id}}));
+            // 下一轮会重新载入同一条会话：先关掉，免得 agent 再起一份项目工具进程、旧的留着。
+            self.close_session(client, &session_id);
             let error = match self.target.error_hint() {
                 Some(hint) => format!("{error}。{hint}"),
                 None => error,
@@ -876,7 +890,7 @@ impl Runtime {
     }
     /// 把会话交给 CLI 前从桥里卸下这条会话；下次续聊重新载入，接上 CLI 里的新对话。
     pub(crate) fn release_native(&self, session_id: &str) {
-        self.inner.lock().unwrap().loaded.retain(|(_, loaded)| loaded != session_id);
+        self.inner.lock().unwrap().loaded.retain(|_, (_, loaded)| loaded != session_id);
         for client in self.all_clients() {
             let _ = client.rpc("session/close", json!({"sessionId":session_id}));
         }
