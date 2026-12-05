@@ -129,6 +129,7 @@ impl Store {
         // 用户在成员会话里手动停、或插话（不支持原生插话的先停再发）不算交回：活继续挂着、跟到这个会话最新一轮，
         // 那轮完了再交回；只有派活页发过停止（kind='stop'）、或主脑已在同一会话派了新活，停下才报给主脑。
         // 主脑自己 hub_stop_member 的活在工具里当场收尾，不走到这里。
+        // 成员这轮末尾向用户提问、还没答（或答了还没送到）也不算交回：等用户回答后那轮做完再交回。
         let Ok(mut query) = self.connection.prepare(
             "SELECT j.id,j.room,j.seat,j.worktree,j.branch,r.status,r.error,m.content,r.id,j.status='failed',j.watch FROM
              (SELECT b.*, EXISTS(SELECT 1 FROM brain_jobs k WHERE k.chat=b.chat AND k.created_at>=b.created_at AND k.id<>b.id
@@ -137,7 +138,9 @@ impl Store {
              LEFT JOIN runs r ON r.id=CASE WHEN j.status='running' AND j.ended THEN j.run_id
                ELSE (SELECT n.id FROM runs n WHERE n.conversation_id=j.chat ORDER BY n.rowid DESC LIMIT 1) END
              LEFT JOIN messages m ON m.id=r.assistant_message_id
-             WHERE (j.status='running' AND (r.id IS NULL OR r.status IN ('completed','failed') OR (r.status='interrupted' AND j.ended)))
+             WHERE (j.status='running' AND (r.id IS NULL OR (r.status IN ('completed','failed')
+                    AND (j.ended OR NOT EXISTS(SELECT 1 FROM chat_questions q WHERE q.run_id=r.id AND (q.status='pending' OR q.delivery='queued'))))
+                  OR (r.status='interrupted' AND j.ended)))
                 OR (j.status='failed' AND j.kind='task' AND j.error LIKE '%自动继续%' AND r.id<>j.run_id
                     AND r.status IN ('completed','interrupted','failed')
                     AND NOT EXISTS(SELECT 1 FROM brain_jobs k WHERE k.chat=j.chat AND k.created_at>j.created_at))",
@@ -3025,6 +3028,39 @@ B6 做完了"));
             .unwrap();
         let jobs = store.finished_brain_jobs();
         assert_eq!((jobs.len(), jobs[0].status.as_deref()), (1, Some("interrupted")), "派活页停的照样报");
+        drop(store);
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn a_member_asking_the_user_mid_task_hands_back_only_after_the_answered_turn() {
+        let base = std::env::temp_dir().join(format!("tongxi-brain-ask-{}", Uuid::new_v4()));
+        let root = base.join("project");
+        std::fs::create_dir_all(&root).unwrap();
+        let mut store = Store::open(&base.join("data").join("hub.db")).unwrap();
+        let room = store.create("项目群", "group", &["claude-win".into()]).unwrap().id;
+        let project = store.register_project("提问项目", root.to_str().unwrap()).unwrap().id;
+        store.bind_project(&room, Some(&project)).unwrap();
+        let chat = store.ensure_project_agent_chats(&room).unwrap().into_iter().find(|chat| chat.agent_id == "claude-win").unwrap().conversation_id;
+        let mut first = store.begin_agent_run(&chat, &Uuid::new_v4().to_string(), "做事", "claude-win").unwrap();
+        store
+            .connection
+            .execute("INSERT INTO brain_jobs(id,room,seat,chat,kind,content,status,run_id,created_at) VALUES('job-ask',?1,'claude-win',?2,'task','做事','running',?3,?4)", params![room, chat, first.id, now()])
+            .unwrap();
+        first.status = "completed".into();
+        store.checkpoint(&first, "等你操作\n\n```tongxi-question\n{\"question\":\"做完 T4 了吗？\",\"options\":[\"做完了\"]}\n```", "").unwrap();
+        assert!(store.finished_brain_jobs().is_empty(), "问了用户还没答，不算交回");
+
+        store.connection.execute("UPDATE chat_questions SET status='answered',delivery='queued' WHERE run_id=?1", [&first.id]).unwrap();
+        assert!(store.finished_brain_jobs().is_empty(), "答了还没送到成员，也不算交回");
+
+        let mut next = store.begin_agent_run(&chat, &Uuid::new_v4().to_string(), "我的回答是：做完了", "claude-win").unwrap();
+        store.connection.execute("UPDATE chat_questions SET delivery='sent' WHERE run_id=?1", [&first.id]).unwrap();
+        assert!(store.finished_brain_jobs().is_empty(), "回答后那轮还没完");
+        next.status = "completed".into();
+        store.checkpoint(&next, "## 交回\n全过", "").unwrap();
+        let jobs = store.finished_brain_jobs();
+        assert_eq!((jobs.len(), jobs[0].reply.as_deref()), (1, Some("## 交回\n全过")), "跟到回答后那轮交回");
         drop(store);
         let _ = std::fs::remove_dir_all(base);
     }
