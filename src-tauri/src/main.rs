@@ -1481,6 +1481,7 @@ fn main() {
                 Store::open(&directory.join("hub.db")).map_err(std::io::Error::other)?,
             ));
             service_updates::set_hermes_profile(store.lock().unwrap().hermes_profile());
+            project_brain::backgrounds_lost(&store.lock().unwrap());
             let codex_runtime =
                 codex::Runtime::new(app.handle().clone(), store.clone(), directory.clone());
             codex_runtime.watch_quota_resume();

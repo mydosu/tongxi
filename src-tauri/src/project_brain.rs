@@ -54,8 +54,14 @@ pub fn migrate(tx: &Transaction<'_>) -> Result<()> {
     // 用户在派活页删掉的活：只是不列了，记录还在（合并工作树、按成员统计成绩、算用量都要用）。
     crate::project_store::add_column(tx, "brain_jobs", "hidden", "INTEGER NOT NULL DEFAULT 0")?;
     // 谁送来的（成员席位 / user / hub），送进主脑会话时记在他名下，不混成用户的话。
-    crate::project_store::add_column(tx, "brain_inbox", "sender", "TEXT")
+    crate::project_store::add_column(tx, "brain_inbox", "sender", "TEXT")?;
+    // 回合交回时还有后台任务在跑：记下时间（见 background_running）。
+    crate::project_store::add_column(tx, "runs", "background", "INTEGER")
 }
+
+/// 成员派活等后台任务最多等这么久，过了就照常交回主脑。
+// shortcut: 后台任务没报跑完（比如运行时重连把它杀了、留了个不退出的服务）只能等到这个上限；要更准就让各桥接报任务被杀。
+const BACKGROUND_HOLD_MS: i64 = 2 * 3600 * 1000;
 
 /// 近 30 天派出的活按「成员 × 模型 × 强度 × 类别」统计做完几件、失败几件、平均用时，给主脑挑人用。
 fn track_record(connection: &Connection) -> Vec<Value> {
@@ -130,6 +136,7 @@ impl Store {
         // 那轮完了再交回；只有派活页发过停止（kind='stop'）、或主脑已在同一会话派了新活，停下才报给主脑。
         // 主脑自己 hub_stop_member 的活在工具里当场收尾，不走到这里。
         // 成员这轮末尾向用户提问、还没答（或答了还没送到）也不算交回：等用户回答后那轮做完再交回。
+        // 成员这轮交回时还有后台任务在跑也不算：跑完同席唤醒它（background_done），那轮做完再交回。
         let Ok(mut query) = self.connection.prepare(
             "SELECT j.id,j.room,j.seat,j.worktree,j.branch,r.status,r.error,m.content,r.id,j.status='failed',j.watch FROM
              (SELECT b.*, EXISTS(SELECT 1 FROM brain_jobs k WHERE k.chat=b.chat AND k.created_at>=b.created_at AND k.id<>b.id
@@ -139,7 +146,8 @@ impl Store {
                ELSE (SELECT n.id FROM runs n WHERE n.conversation_id=j.chat ORDER BY n.rowid DESC LIMIT 1) END
              LEFT JOIN messages m ON m.id=r.assistant_message_id
              WHERE (j.status='running' AND (r.id IS NULL OR (r.status IN ('completed','failed')
-                    AND (j.ended OR NOT EXISTS(SELECT 1 FROM chat_questions q WHERE q.run_id=r.id AND (q.status='pending' OR q.delivery='queued'))))
+                    AND (j.ended OR (COALESCE(r.background,0)<?1
+                      AND NOT EXISTS(SELECT 1 FROM chat_questions q WHERE q.run_id=r.id AND (q.status='pending' OR q.delivery='queued')))))
                   OR (r.status='interrupted' AND j.ended)))
                 OR (j.status='failed' AND j.kind='task' AND j.error LIKE '%自动继续%' AND r.id<>j.run_id
                     AND r.status IN ('completed','interrupted','failed')
@@ -148,7 +156,7 @@ impl Store {
             return Vec::new();
         };
         query
-            .query_map([], |row| {
+            .query_map([now() - BACKGROUND_HOLD_MS], |row| {
                 Ok(FinishedJob {
                     id: row.get(0)?,
                     room: row.get(1)?,
@@ -932,18 +940,48 @@ pub fn is_brain_chat(connection: &Connection, conversation_id: &str) -> bool {
 }
 
 /// 某个 agent 回合交回后，它放到后台的命令（或后台子 agent）才跑完：各运行时报上来，统一在这里安排唤醒。
-/// 主脑的记进主脑收件箱；成员的不打扰主脑，存进 member_notes 等下次派活附上；
+/// 主脑的记进主脑收件箱；成员的不打扰主脑：派活正等着它就叫醒成员接着做，不然存进 member_notes 等下次派活附上；
 /// 私聊记进 wake_inbox，作为新消息发回那个会话。用户停掉的那一轮留下的不唤醒。
 /// 桥接（Claude、Hermes、DSH）报后台任务跑完用的扩展通知；是这条就处理掉并返回 true。
 pub(crate) fn background_notice(store: &Mutex<Store>, agent: &str, value: &Value) -> bool {
-    if value["method"] != "_tongxi/background_done" {
-        return false;
-    }
     let params = &value["params"];
-    if let (Some(session), Some(text)) = (params["sessionId"].as_str(), params["text"].as_str()) {
-        background_done(&store.lock().unwrap(), agent, session, text);
+    let session = params["sessionId"].as_str();
+    match value["method"].as_str() {
+        Some("_tongxi/background_done") => {
+            if let (Some(session), Some(text)) = (session, params["text"].as_str()) {
+                background_done(&store.lock().unwrap(), agent, session, text);
+            }
+        }
+        Some("_tongxi/background_running") => {
+            if let Some(session) = session {
+                background_running(&store.lock().unwrap(), agent, session, params["running"] == true);
+            }
+        }
+        _ => return false,
     }
     true
+}
+
+/// 回合里还有后台任务在跑（running）或已全跑完：记在这个会话正在进行的那一轮上，回合已交回的不动（留给 background_done）。
+/// 回合交回时还记着的，成员派活先不交回主脑（见 finished_brain_jobs）。
+pub(crate) fn background_running(store: &Store, agent: &str, native_session: &str, running: bool) {
+    let _ = store.connection.execute(
+        "UPDATE runs SET background=?3 WHERE status IN ('starting','running','cancelling') AND id=(SELECT r.id FROM runs r
+           JOIN sessions s ON s.conversation_id=r.conversation_id WHERE s.agent_id=?1 AND s.native_session_id=?2 ORDER BY r.rowid DESC LIMIT 1)",
+        params![agent, native_session, running.then(now)],
+    );
+}
+
+/// 同席重启打断了成员放到后台的任务：等着它的派活改为叫醒成员看着办，免得一直挂到上限。
+pub(crate) fn backgrounds_lost(store: &Store) {
+    let _ = store.connection.execute(
+        "INSERT INTO wake_inbox(id,chat,agent,content,created_at)
+         SELECT lower(hex(randomblob(16))),r.conversation_id,r.agent_id,'【同席】同席重启了，你上一回合放到后台的任务被打断了；需要的话重新跑，做完照常交回。',?1
+           FROM runs r WHERE r.background IS NOT NULL AND r.rowid=(SELECT MAX(rowid) FROM runs n WHERE n.conversation_id=r.conversation_id)
+           AND EXISTS(SELECT 1 FROM brain_jobs j WHERE j.chat=r.conversation_id AND j.status='running')",
+        [now()],
+    );
+    let _ = store.connection.execute("UPDATE runs SET background=NULL WHERE background IS NOT NULL", []);
 }
 
 pub(crate) fn background_done(store: &Store, agent: &str, native_session: &str, text: &str) {
@@ -974,7 +1012,27 @@ pub(crate) fn background_done(store: &Store, agent: &str, native_session: &str, 
         .optional()
         .ok()
         .flatten();
+    // 成员的派活正等着这个后台任务（交回那轮还记着后台在跑）：叫醒成员看结果接着做，那轮做完再交回主脑。
+    // 唤醒那轮开始前，记号留在上一轮上，派活就一直不会被当成做完。
+    let held = connection
+        .query_row(
+            "SELECT COALESCE(r.background,0)>=?2 AND EXISTS(SELECT 1 FROM brain_jobs j WHERE j.chat=?1 AND j.status='running')
+             FROM runs r WHERE r.conversation_id=?1 ORDER BY r.rowid DESC LIMIT 1",
+            params![chat, now() - BACKGROUND_HOLD_MS],
+            |row| row.get::<_, bool>(0),
+        )
+        .unwrap_or(false);
     let _ = match seat {
+        Some((_, seat)) if !is_brain(&seat) && held => connection.execute(
+            "INSERT INTO wake_inbox(id,chat,agent,content,created_at) VALUES(?1,?2,?3,?4,?5)",
+            params![
+                Uuid::new_v4().to_string(),
+                chat,
+                agent,
+                format!("【同席】你上一回合放到后台的任务跑完了：\n{text}\n看结果接着做，做完照常交回。"),
+                now()
+            ],
+        ),
         // 成员的不报主脑（频繁打扰）：先存着，下次给它派活时附在任务前面。
         Some((_, seat)) if !is_brain(&seat) => connection.execute(
             "INSERT INTO member_notes(chat,content,created_at) VALUES(?1,?2,?3)",
@@ -3061,6 +3119,57 @@ B6 做完了"));
         store.checkpoint(&next, "## 交回\n全过", "").unwrap();
         let jobs = store.finished_brain_jobs();
         assert_eq!((jobs.len(), jobs[0].reply.as_deref()), (1, Some("## 交回\n全过")), "跟到回答后那轮交回");
+        drop(store);
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn a_member_waiting_on_a_background_task_hands_back_after_the_woken_turn() {
+        let base = std::env::temp_dir().join(format!("tongxi-brain-bg-{}", Uuid::new_v4()));
+        let root = base.join("project");
+        std::fs::create_dir_all(&root).unwrap();
+        let mut store = Store::open(&base.join("data").join("hub.db")).unwrap();
+        let room = store.create("项目群", "group", &["claude-win".into()]).unwrap().id;
+        let project = store.register_project("后台项目", root.to_str().unwrap()).unwrap().id;
+        store.bind_project(&room, Some(&project)).unwrap();
+        let chat = store.ensure_project_agent_chats(&room).unwrap().into_iter().find(|chat| chat.agent_id == "claude-win").unwrap().conversation_id;
+        let mut first = store.begin_agent_run(&chat, &Uuid::new_v4().to_string(), "跑测试", "claude-win").unwrap();
+        store.connection.execute("UPDATE sessions SET native_session_id='n-bg' WHERE conversation_id=?1", [&chat]).unwrap();
+        store
+            .connection
+            .execute("INSERT INTO brain_jobs(id,room,seat,chat,kind,content,status,run_id,created_at) VALUES('job-bg',?1,'claude-win',?2,'task','跑测试','running',?3,?4)", params![room, chat, first.id, now()])
+            .unwrap();
+        super::background_running(&store, "claude-win", "n-bg", true);
+        super::background_running(&store, "claude-win", "n-bg", false);
+        first.status = "completed".into();
+        store.checkpoint(&first, "测试先放后台了", "").unwrap();
+        assert_eq!(store.finished_brain_jobs().len(), 1, "回合里就跑完了的照常交回");
+
+        let mut first = store.begin_agent_run(&chat, &Uuid::new_v4().to_string(), "再跑", "claude-win").unwrap();
+        super::background_running(&store, "claude-win", "n-bg", true);
+        first.status = "completed".into();
+        store.checkpoint(&first, "测试放后台了，等它跑完", "").unwrap();
+        super::background_running(&store, "claude-win", "n-bg", false);
+        assert!(store.finished_brain_jobs().is_empty(), "交回时后台还在跑，不算交回");
+
+        super::background_done(&store, "claude-win", "n-bg", "「测试」已完成");
+        let wakes: i64 = store.connection.query_row("SELECT COUNT(*) FROM wake_inbox WHERE chat=?1", [&chat], |row| row.get(0)).unwrap();
+        let notes: i64 = store.connection.query_row("SELECT COUNT(*) FROM member_notes", [], |row| row.get(0)).unwrap();
+        assert_eq!((wakes, notes), (1, 0), "跑完叫醒成员接着做，不是存着等下次派活");
+        assert!(store.finished_brain_jobs().is_empty(), "唤醒那轮开始前也不算交回");
+
+        let mut next = store.begin_agent_run(&chat, &Uuid::new_v4().to_string(), "跑完了", "claude-win").unwrap();
+        assert!(store.finished_brain_jobs().is_empty(), "唤醒那轮还没完");
+        next.status = "completed".into();
+        store.checkpoint(&next, "## 交回\n测试全过", "").unwrap();
+        let jobs = store.finished_brain_jobs();
+        assert_eq!((jobs.len(), jobs[0].reply.as_deref()), (1, Some("## 交回\n测试全过")), "跟到唤醒那轮交回");
+
+        store.connection.execute("UPDATE runs SET background=?1 WHERE id=?2", params![now(), next.id]).unwrap();
+        super::backgrounds_lost(&store);
+        let wakes: i64 = store.connection.query_row("SELECT COUNT(*) FROM wake_inbox WHERE content LIKE '%重启%'", [], |row| row.get(0)).unwrap();
+        let left: i64 = store.connection.query_row("SELECT COUNT(*) FROM runs WHERE background IS NOT NULL", [], |row| row.get(0)).unwrap();
+        assert_eq!((wakes, left), (1, 0), "重启打断的后台任务叫醒成员，记号清掉");
         drop(store);
         let _ = std::fs::remove_dir_all(base);
     }

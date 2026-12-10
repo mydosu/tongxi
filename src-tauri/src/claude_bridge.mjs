@@ -432,7 +432,9 @@ function prompt(id, params) {
       // 这里收尾的话 20 秒后进程被杀，后一轮的回复就断在半截。等插话那轮的结果再收尾。
       if (session.steered.size && !session.cancelled && !message.is_error) return;
       // 还有后台命令在跑：关了 stdin claude 就退出、后台命令跟着被杀。进程留着等它们跑完，这一回合先交回去。
+      // 先报给同席：派给成员的活等它们跑完、唤醒那轮做完再交回主脑。
       if (session.tasks.size && !session.cancelled && !message.is_error) {
+        send({ method: '_tongxi/background_running', params: { sessionId: params.sessionId, running: true } });
         session.turn = null;
         reply(turn, params.sessionId);
         return;
@@ -458,6 +460,11 @@ function prompt(id, params) {
     clearTimeout(session.exitTimer);
     const turn = session.turn;
     session.turn = null;
+    // 留着等后台命令的进程自己没了：后台命令跟着没了，照样报给同席，免得等着它的派活一直挂着。
+    if (!turn && session.tasks.size) {
+      const names = [...session.tasks.values()].map(name => `「${name}」`).join('、');
+      send({ method: '_tongxi/background_done', params: { sessionId: params.sessionId, text: [...session.done, `Claude 进程退出了（${code}），后台命令 ${names} 没跑完就被结束了`].join('\n') } });
+    }
     if (!turn) return;
     if (turn.result || session.cancelled) return reply(turn, params.sessionId);
     noteFailure(`claude exited ${code}: ${stderr.slice(-1000)}`);

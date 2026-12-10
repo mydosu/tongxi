@@ -229,6 +229,11 @@ try {
     if (sessionId) process.stdout.write(JSON.stringify({ jsonrpc: '2.0', method: '_tongxi/background_done', params: { sessionId, text } }) + '\n');
   };
   const jobs = ctx.get?.('jobs') ?? ctx.jobs;
+  // 会话还有没有后台任务在跑：回合交回时还有的，派给成员的活等它们跑完、唤醒那轮做完再交回主脑。
+  jobs?.onJobsChanged?.(owner => {
+    const sessionId = owner?.session?.id;
+    if (sessionId) process.stdout.write(JSON.stringify({ jsonrpc: '2.0', method: '_tongxi/background_running', params: { sessionId, running: jobs.activeTaskCount(owner) > 0 } }) + '\n');
+  });
   // 回合进行中跑完的，DSH 会在这一轮里直接领到通知，不用唤醒。
   jobs?.onJobDone?.((job, owner) => {
     if (!job.reported && owner?.status === 'idle') backgroundDone(owner, `后台任务 ${job.id}（${job.label}）${job.status}，用 job_output 读它的输出`);

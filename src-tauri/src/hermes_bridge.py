@@ -127,6 +127,13 @@ class ChatACP(HermesACPAgent):
         state = await asyncio.to_thread(self.session_manager.get_session, session_id)
         before = usage_counters(state) if state is not None else (None, {})
         response = await super().prompt(prompt, session_id, **kwargs)
+        # 回合交回时还有会报完成的后台进程在跑：先报给同席，派给成员的活等它跑完、唤醒那轮做完再交回主脑。
+        try:
+            from tools.process_registry import process_registry
+            if any(s.session_key == session_id and s.notify_on_complete for s in list(process_registry._running.values())):
+                await self._conn.ext_notification("tongxi/background_running", {"sessionId": session_id, "running": True})
+        except Exception:
+            pass
         if getattr(response, "usage", None) is None and state is not None:
             agent, after = usage_counters(state)
             if agent is not None and agent is before[0]:

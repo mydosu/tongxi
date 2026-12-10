@@ -1403,6 +1403,14 @@ impl Runtime {
                     _ => "failed",
                 }
                 .into();
+                // 回合交回时还有命令没报完：是放到后台的终端，跑完会补发 item/completed（见上面），派活等它。
+                if run.snapshot.record.status == "completed"
+                    && run.snapshot.tool_events.iter().any(|event| event.kind == "commandExecution" && event.status == "running")
+                {
+                    if let Some(thread) = run.snapshot.record.native_thread_id.as_deref() {
+                        crate::project_brain::background_running(&self.store.lock().unwrap(), "codex-win", thread, true);
+                    }
+                }
                 if run.snapshot.record.status == "failed" {
                     let category =
                         failure_category(&params["turn"]["error"])
