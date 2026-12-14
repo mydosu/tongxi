@@ -26,7 +26,7 @@ use crate::team;
 use crate::thumb;
 use crate::transport::invoke;
 use crate::types::ConversationDetail;
-use crate::ui::{self, icon, LINE, SANS};
+use crate::ui::{self, LINE, SANS};
 use crate::Hub;
 
 pub const HUD_STATE_FILE: &str = "hud-window.json";
@@ -810,8 +810,8 @@ pub struct HudView {
     hwnd: isize,
     input: Entity<TextareaState>,
     scroll: ScrollHandle,
-    switcher_open: bool,
     model_open: bool,
+    /// 输入框聚焦（Tauri 的 `data-hud-typing`）：只有这时正文画布才铺深灰 scrim。
     focused: bool,
     expanded_thoughts: HashSet<usize>,
     last_conv_key: String,
@@ -858,9 +858,10 @@ impl HudView {
             cx.observe_window_bounds(window, |this, window, _| {
                 this.persist_bounds(window);
             }),
+            // 正文画布只跟「输入框是否聚焦」走（styles.css: `[data-hud-typing] .messages`），
+            // 窗口被激活不算——Tauri 的 HUD 靠 `#message-input:focus` 点亮深灰 scrim。
             cx.observe_window_activation(window, |this, window, cx| {
-                this.focused = window.is_window_active();
-                if !this.focused {
+                if !window.is_window_active() {
                     this.resize_drag = None;
                     this.bar_drag = None;
                 }
@@ -879,9 +880,8 @@ impl HudView {
             hwnd,
             input,
             scroll: ScrollHandle::new(),
-            switcher_open: false,
             model_open: false,
-            focused: true,
+            focused: false,
             expanded_thoughts: HashSet::new(),
             last_conv_key: String::new(),
             last_msg_count: 0,
@@ -1233,8 +1233,8 @@ fn hud_icon_button(id: &'static str, label: SharedString, tip: &'static str) -> 
         .flex()
         .items_center()
         .justify_center()
-        .text_size(px(14.))
-        .text_color(rgb(0x5d6788))
+        .text_size(px(16.))
+        .text_color(rgb(0x5f6670))
         .cursor_pointer()
         .hover(|d| d.bg(rgb(0xeef0f2)).text_color(rgb(0x2c3036)))
         .tooltip(ui::hover_tip(tip))
@@ -1277,14 +1277,6 @@ impl Render for HudView {
             self.scroll.scroll_to_bottom();
         }
 
-        let status_dot = if snapshot.busy {
-            rgb(0xb5873a)
-        } else if snapshot.connected {
-            rgb(0x4a9f7b)
-        } else {
-            rgb(0xc6c9d8)
-        };
-
         let target_conv = snapshot.attachment_room.clone();
         let hub_for_paste = self.hub.clone();
         let attach_room = target_conv.clone();
@@ -1293,7 +1285,6 @@ impl Render for HudView {
         let hub_for_attach = self.hub.clone();
         let hub_for_remove = self.hub.clone();
         let hub_for_stop = self.hub.clone();
-        let hub_for_switch = self.hub.clone();
         let hub_for_drop = self.hub.clone();
         let hub_for_esc = self.hub.clone();
         let pending_count = snapshot.pending_attachments.len();
@@ -1327,8 +1318,8 @@ impl Render for HudView {
             .w_full()
             .flex()
             .items_center()
-            .gap(px(4.))
-            // 拖动手柄：可按住拖动 HUD 浮窗
+            .gap(px(6.))
+            // 拖动手柄：可按住拖动 HUD 浮窗（styles.css:386：18×26、圆角 6、#8d939c、15px）
             .child(
                 div()
                     .id("hud-drag-grip")
@@ -1339,7 +1330,7 @@ impl Render for HudView {
                     .flex()
                     .items_center()
                     .justify_center()
-                    .text_size(px(13.))
+                    .text_size(px(15.))
                     .text_color(rgb(0x8d939c))
                     .cursor_grab()
                     .hover(|d| d.bg(rgb(0xeef0f2)).text_color(rgb(0x4b5059)))
@@ -1348,62 +1339,7 @@ impl Render for HudView {
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .child("⋮⋮"),
             )
-            // 当前会话切换胶囊
-            .child(
-                div()
-                    .id("hud-conv-pill")
-                    .max_w(px(148.))
-                    .h(px(28.))
-                    .px(px(8.))
-                    .rounded(px(10.))
-                    .bg(if self.switcher_open {
-                        rgba(0xa598d826)
-                    } else {
-                        rgb(0xf4f5f8)
-                    })
-                    .flex()
-                    .items_center()
-                    .gap(px(5.))
-                    .cursor_pointer()
-                    .hover(|d| d.bg(rgb(0xe9ebf1)))
-                    .tooltip(ui::hover_tip("切换会话"))
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.switcher_open = !this.switcher_open;
-                        if this.switcher_open {
-                            this.model_open = false;
-                        }
-                        cx.notify();
-                    }))
-                    .child(div().size(px(6.)).flex_none().rounded_full().bg(status_dot))
-                    .child(
-                        div()
-                            .min_w_0()
-                            .truncate()
-                            .text_size(px(11.5))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(rgb(0x3f4762))
-                            .child(snapshot.title.clone()),
-                    )
-                    .child(
-                        div()
-                            .flex_none()
-                            .text_size(px(10.))
-                            .text_color(rgb(0x7f86a3))
-                            .child(if self.switcher_open { "▴" } else { "▾" }),
-                    ),
-            )
-            // 自动长高输入框（15px 字号 / 22.5px 行高，30..=96px，G-012 / G-062）
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .text_size(px(15.))
-                    .line_height(px(22.5))
-                    .text_color(rgb(0x39404f))
-                    .child(input_area),
-            )
-            // 附件按钮（30×30 圆，G-062）
+            // 附件按钮（30×30 圆 = styles.css `html[data-hud] .composer .attachment-picker`；order 1）
             .when_some(attach_room, |d, room| {
                 d.child(
                     hud_icon_button(
@@ -1425,6 +1361,16 @@ impl Render for HudView {
                     }),
                 )
             })
+            // 自动长高输入框（15px 字号 / 22.5px 行高，30..=96px，G-012 / G-062；order 2）
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .text_size(px(15.))
+                    .line_height(px(22.5))
+                    .text_color(rgb(0x39404f))
+                    .child(input_area),
+            )
             // 模型与思考强度切换按钮（#hud-model，G-012 / G-062）
             .when(model_ctx.is_some(), |d| {
                 d.child(
@@ -1434,9 +1380,6 @@ impl Render for HudView {
                         })
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.model_open = !this.model_open;
-                            if this.model_open {
-                                this.switcher_open = false;
-                            }
                             cx.notify();
                         })),
                 )
@@ -1468,24 +1411,8 @@ impl Render for HudView {
                         .child("■ 停止"),
                 )
             })
-            // 发送按钮（30×30 圆，G-062）
-            .child(
-                div()
-                    .id("hud-send")
-                    .size(px(30.))
-                    .flex_none()
-                    .rounded_full()
-                    .bg(rgb(0x7f74b4))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .cursor_pointer()
-                    .hover(|d| d.bg(rgb(0x6d61a6)))
-                    .tooltip(ui::hover_tip("发送消息（Enter）"))
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .on_click(cx.listener(|this, _, window, cx| this.submit(window, cx)))
-                    .child(icon("arrow", 13., white())),
-            )
+            // 发送钮在浮窗里不画：styles.css `html[data-hud] .composer-actions .primary { display: none }`，
+            // Enter 就是发送（Tauri HUD 顶栏只有 `⋮⋮ ＋ 输入框 ⌄ ×`）。
             // 返回主窗口按钮（30×30 圆，G-062）
             .child(
                 hud_icon_button("hud-exit", "×".into(), "退出 HUD（回到主窗口）").on_click(
@@ -1573,86 +1500,38 @@ impl Render for HudView {
                 }))
         });
 
+        // HUD 输入栏 = 一条圆角胶囊（styles.css:498-514）：把手、附件、输入、模型、停止、退出一行，
+        // 圆角 22、白 .94 底、1px #e3e5e8、0 6px 22px rgb(20 24 30 / .14)、padding 6/8/6/6、gap 6、min-height 44。
         let bar = div()
             .id("hud-bar")
             .flex_none()
             .w_full()
+            .min_h(px(44.))
             .rounded(px(22.))
-            .bg(rgba(0xffffffeb))
+            .bg(rgba(0xfffffff0))
             .border_1()
             .border_color(rgba(0xe3e5e8ff))
             .pt(px(6.))
-            .pr(px(6.))
+            .pr(px(8.))
             .pb(px(6.))
-            .pl(px(8.))
+            .pl(px(6.))
             .flex()
             .flex_col()
-            .gap(px(4.))
+            .gap(px(6.))
             .cursor_grab()
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, _, window, _| this.begin_bar_drag(window)),
             )
             .shadow(vec![BoxShadow {
-                color: rgba(0x20243a24).into(),
+                color: rgba(0x14181e24).into(),
                 offset: point(px(0.), px(6.)),
-                blur_radius: px(18.),
+                blur_radius: px(22.),
                 spread_radius: px(0.),
                 inset: false,
             }])
             .child(bar_top_row)
             .when_some(bar_attachments, |d, tray| d.child(tray));
-
-        let switcher = self.switcher_open.then(|| {
-            div()
-                .id("hud-switcher")
-                .flex_none()
-                .w_full()
-                .max_h(px(120.))
-                .overflow_y_scroll()
-                .rounded(px(12.))
-                .bg(rgba(0x141720eb))
-                .border_1()
-                .border_color(rgba(0xffffff24))
-                .p(px(6.))
-                .flex()
-                .flex_wrap()
-                .gap(px(5.))
-                .children(snapshot.switch_targets.iter().enumerate().map(|(ix, target)| {
-                    let target_id = target.conversation_id.clone();
-                    let target_agent = target.agent_id.clone();
-                    let active = target.active;
-                    let hub = hub_for_switch.clone();
-                    div()
-                        .id(SharedString::from(format!("hud-sw-{ix}")))
-                        .px(px(9.))
-                        .py(px(4.))
-                        .rounded(px(7.))
-                        .bg(if active {
-                            rgba(0x7f74b4cc)
-                        } else {
-                            rgba(0xffffff1a)
-                        })
-                        .text_size(px(11.5))
-                        .text_color(white())
-                        .cursor_pointer()
-                        .hover(|d| d.bg(rgba(0x7f74b499)))
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.switcher_open = false;
-                            if let Some(hub) = hub.upgrade() {
-                                let _ = hub.update(cx, |hub, cx| {
-                                    hub.switch_from_hud(
-                                        target_id.clone(),
-                                        target_agent.clone(),
-                                        cx,
-                                    );
-                                });
-                            }
-                            cx.notify();
-                        }))
-                        .child(target.label.clone())
-                }))
-        });
 
         let model_pop = self.model_open.then_some(model_ctx).flatten().map(|ctx| {
             let effective_model = ctx
@@ -1862,15 +1741,11 @@ impl Render for HudView {
                 )
         });
 
-        // 常态/失焦透明，只有输入聚焦或展开面板时出现半透明底罩（0.62 alpha = 0x9e，G-011）
-        let show_scrim = self.focused || self.switcher_open || self.model_open;
+        // 正文画布：平时全透明（styles.css `html[data-hud] .messages { background: transparent }`），
+        // 只有输入框聚焦时铺 rgb(12 14 18 / .62)（`[data-hud-typing] .messages`），没有描边。
+        let show_scrim = self.focused;
         let scrim = if show_scrim {
             rgba(0x0c0e129e)
-        } else {
-            rgba(0x00000000)
-        };
-        let body_border = if show_scrim {
-            rgba(0xffffff1f)
         } else {
             rgba(0x00000000)
         };
@@ -1886,13 +1761,12 @@ impl Render for HudView {
                 .overflow_y_scroll()
                 .rounded(px(12.))
                 .bg(scrim)
-                .border_1()
-                .border_color(body_border)
-                .px(px(12.))
-                .py(px(10.))
+                // `.messages` 自身 padding: 0；内边距落在每条消息（`.bubble` padding 0 9px、
+                // `.message` margin-bottom 12px），所以这里只在左右各留 9px。
+                .px(px(9.))
                 .flex()
                 .flex_col()
-                .gap(px(8.))
+                .gap(px(12.))
                 .when(rich_messages.is_empty() && show_scrim, |d| {
                     d.child(
                         div()
@@ -1923,10 +1797,9 @@ impl Render for HudView {
                     let thought_open = self.expanded_thoughts.contains(&ix);
                     let blocks = md::parse(&msg.body);
                     div()
-                        .when(!show_scrim, |d| {
-                            // 失焦透明状态下消息文字加极轻暗影垫底，兼顾透桌与可读性（G-011）
-                            d.px(px(8.)).py(px(5.)).rounded(px(8.)).bg(rgba(0x0c0e1278))
-                        })
+                        // Tauri 浮窗里的消息不加底、不加边框（`.bubble { background: transparent;
+                        // border: none; padding: 0 9px }`），直接浮在桌面上。
+                        .px(px(9.))
                         .flex()
                         .flex_col()
                         .gap(px(4.))
@@ -2016,8 +1889,7 @@ impl Render for HudView {
             .font_family(SANS)
             .on_key_down(cx.listener(move |this, ev: &KeyDownEvent, _, cx| {
                 if ev.keystroke.key.as_str().eq_ignore_ascii_case("escape") {
-                    if this.switcher_open || this.model_open {
-                        this.switcher_open = false;
+                    if this.model_open {
                         this.model_open = false;
                         cx.stop_propagation();
                         cx.notify();
@@ -2057,7 +1929,6 @@ impl Render for HudView {
                 cx.notify();
             }))
             .child(bar)
-            .when_some(switcher, |d, s| d.child(s))
             .when_some(model_pop, |d, p| d.child(p))
             .when_some(body, |d, b| d.child(b))
             .child(resize_strip("hud-resize-n", ResizeDir::N, cx))
@@ -2079,37 +1950,27 @@ pub struct HudMessage {
     pub own: bool,
 }
 
-#[derive(Clone, Debug)]
-pub struct HudSwitchTarget {
-    pub label: String,
-    pub conversation_id: String,
-    pub agent_id: Option<String>,
-    pub active: bool,
-}
-
+/// HUD 一帧要画的全部内容。浮窗里没有标题栏、没有会话切换（Tauri HUD 的 `.chat-header`
+/// 整条 `display: none`，切换会话在主窗口做并广播 `hud:select`），所以这里不带标题与切换目标。
 #[derive(Clone, Debug)]
 pub struct HudSnapshot {
-    pub title: String,
     pub status_line: String,
     pub connected: bool,
     pub busy: bool,
     pub attachment_room: Option<String>,
     pub pending_attachments: Vec<crate::attachments::StagedAttachment>,
     pub messages: Vec<HudMessage>,
-    pub switch_targets: Vec<HudSwitchTarget>,
 }
 
 impl Default for HudSnapshot {
     fn default() -> Self {
         Self {
-            title: "同席 HUD".into(),
             status_line: "同席 HUD 已就绪".into(),
             connected: false,
             busy: false,
             attachment_room: None,
             pending_attachments: Vec::new(),
             messages: Vec::new(),
-            switch_targets: Vec::new(),
         }
     }
 }

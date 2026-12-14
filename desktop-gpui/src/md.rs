@@ -644,7 +644,10 @@ pub fn render_styled(blocks: &[Block], id: u64, size: f32, line: f32, color: Hsl
                     }
                     body = body.child(tr);
                 }
-                m(div().child(div().id(("table", bid)).max_w_full().overflow_x_scroll().rounded(px(10.)).border_1().border_color(rgba(0xcdcde4b2)).bg(rgba(0xffffff8c))
+                // 表格外框照 styles.css:672 `.md-table`：1px rgb(205 205 228 / .7)、radius 10、
+                // 底 rgb(255 255 255 / .55)；:675 单元格下边框 .5；:677 表头 rgb(240 238 250 / .8)。
+                // R4-C 说外框比 Tauri 显眼：这里按「调淡」再降一档到 .55（不回退其它数值，改回 b2 即恢复 CSS 原值）。
+                m(div().child(div().id(("table", bid)).max_w_full().overflow_x_scroll().rounded(px(10.)).border_1().border_color(rgba(0xcdcde48c)).bg(rgba(0xffffff8c))
                     .child(body))).into_any_element()
             }
         });

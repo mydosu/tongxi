@@ -476,28 +476,52 @@ pub fn thought_view(key: String, text: &str, live: bool, ix: usize, member: bool
     div().flex().flex_col().items_start().mt(px(if member { 0. } else { 8. })).mb(px(if member { 14. } else { 6. })).child(pill).children(body).into_any_element()
 }
 
-fn tool_pre(text: &str, member: bool, key: &str) -> Stateful<Div> {
-    let (size, line, max, bg, color) = if member { (12., 20.4, 280., rgb(0xf7f8fa), rgb(0x748195)) } else { (10., 16., 180., rgb(0xffffff), rgb(0x737d89)) };
-    div().id(SharedString::from(key.to_string())).overflow_y_scroll().max_h(px(max)).mt(px(8.)).mb(px(8.)).px(px(12.)).py(px(10.)).rounded(px(6.)).bg(bg).font_family(ui::MONO)
-        .text_size(px(size)).line_height(px(line)).text_color(color).child(text.to_string())
+/// 工具块里输入/输出 `pre` 的三套数值，全部照 `src/` 的 CSS：
+/// - `Inline`：气泡里穿插的单次调用 = styles.css `.tool-inline pre`（margin 4px 0 6px 26px、
+///   padding 8px 10px、radius 6、11px/1.6、#57677b、max-height 220；theme.css 第二轮底色 rgb(255 255 255 / .3)）；
+/// - `Event`：气泡里「汇总工具」展开的每一条 = styles.css `.message-tool-event pre`
+///   （margin 5px 0 0、padding 7px、radius 5、10px/1.6、#737d89、max-height 180、白底）；
+/// - `Agent`：成员会话 = agent_transcript.css `.agent-tool-detail pre`
+///   （margin 8px 0、padding 10px 12px、radius 6、12px/1.7、#748195、max-height 280、#f7f8fa）。
+#[derive(Clone, Copy)]
+enum ToolPre {
+    Inline,
+    Event,
+    Agent,
+}
+
+fn tool_pre(text: &str, kind: ToolPre, key: &str) -> Stateful<Div> {
+    let (mt, mb, ml, px_, py_, radius, max, size, line, bg, color) = match kind {
+        ToolPre::Inline => (4., 6., 26., 10., 8., 6., 220., 11., 17.6, rgba(0xffffff4d), 0x57677b),
+        ToolPre::Event => (5., 0., 0., 7., 7., 5., 180., 10., 16., rgba(0xffffffff), 0x737d89),
+        ToolPre::Agent => (8., 8., 0., 12., 10., 6., 280., 12., 20.4, rgba(0xf7f8faff), 0x748195),
+    };
+    div().id(SharedString::from(key.to_string())).overflow_y_scroll().max_h(px(max))
+        .mt(px(mt)).mb(px(mb)).ml(px(ml)).px(px(px_)).py(px(py_)).rounded(px(radius)).bg(bg).font_family(ui::MONO)
+        .text_size(px(size)).line_height(px(line)).text_color(rgb(color)).child(text.to_string())
 }
 
 /// 穿插在回复里的单次工具调用（tool_activity.ts 的 toolLine）：「›_ 标题 [进行中/失败]」，点开看输入输出。
-pub fn tool_line(entry_id: &str, e: &RunToolEvent, ix: usize, hub: &WeakEntity<Hub>) -> AnyElement {
+/// `member` = 成员会话页（agent_transcript.css 的 `.agent-tool-detail`：左边缩进 15px、块间距 9px）。
+pub fn tool_line(entry_id: &str, e: &RunToolEvent, ix: usize, member: bool, hub: &WeakEntity<Hub>) -> AnyElement {
     let key = format!("tool:{entry_id}:{}", e.event_id);
     let open = disclosed(&key, false);
     let status = match e.status.as_str() { "running" => "进行中", "failed" => "失败", _ => "" };
     let glyph_bg = match e.status.as_str() { "running" => 0x6f8fb8, "failed" => 0xc46a6a, _ => 0x9aa3ad };
     let (k, hub) = (key.clone(), hub.clone());
-    div().flex().flex_col().mx(px(2.)).my(px(4.)).text_size(px(12.)).text_color(rgb(0x7b838d)).min_w_0()
+    let head_color = if member { 0x748195 } else { 0x7b838d };
+    div().flex().flex_col()
+        .when(member, |d| d.ml(px(15.)).mt(px(9.)))
+        .when(!member, |d| d.mx(px(2.)).my(px(4.)))
+        .text_size(px(12.)).text_color(rgb(head_color)).min_w_0()
         .child(div().id(SharedString::from(key.clone())).flex().items_center().gap(px(8.)).px(px(4.)).py(px(3.)).rounded(px(6.)).cursor_pointer().hover(|d| d.bg(rgb(0xf0f2f4)))
             .on_click(move |_, _, cx| { let (k, h) = (k.clone(), hub.clone()); let _ = h.update(cx, |this, cx| this.toggle_disclosure(k, open, ix, cx)); })
             .child(div().flex_none().px(px(3.)).py(px(1.)).rounded(px(3.)).bg(rgb(glyph_bg)).font_family(ui::MONO).text_size(px(10.)).font_weight(FontWeight::SEMIBOLD).text_color(white()).child("›_"))
             .child(div().min_w_0().truncate().child(if e.title.is_empty() { e.kind.clone() } else { e.title.clone() }))
             .when(!status.is_empty(), |d| d.child(div().flex_none().text_color(rgb(0xa0a8b2)).child(status))))
-        .when(open, |d| d.child(div().ml(px(26.)).children(
+        .when(open, |d| d.child(div().children(
             [e.input.as_deref(), e.output.as_deref()].into_iter().flatten().filter(|t| !t.is_empty()).enumerate()
-                .map(|(i, t)| tool_pre(t, false, &format!("{key}-pre{i}"))))))
+                .map(|(i, t)| tool_pre(t, if member { ToolPre::Agent } else { ToolPre::Inline }, &format!("{key}-pre{i}"))))))
         .into_any_element()
 }
 
@@ -527,7 +551,7 @@ pub fn tool_summary(entry_id: &str, events: &[RunToolEvent], ix: usize, member: 
                     .on_click(move |_, _, cx| { let (k, h) = (k.clone(), hub3.clone()); let _ = h.update(cx, |this, cx| this.toggle_disclosure(k, eopen, ix, cx)); })
                     .child(div().min_w_0().truncate().child(title)).child(div().flex_none().text_color(rgb(0x9ca6b3)).child(data::tool_status(&ev.status))))
                 .when(eopen, |d| d.child(div().children([ev.input.as_deref(), ev.output.as_deref()].into_iter().flatten().filter(|t| !t.is_empty()).enumerate()
-                    .map(|(i, t)| tool_pre(t, member, &format!("{ek}-pre{i}")))))));
+                    .map(|(i, t)| tool_pre(t, if member { ToolPre::Agent } else { ToolPre::Event }, &format!("{ek}-pre{i}")))))));
         }
         list
     });
@@ -654,8 +678,10 @@ pub fn small_button(id: impl Into<ElementId>, label: impl Into<SharedString>) ->
 }
 
 /// 工具胶囊（.tool-chip）：999 圆角、4/9 内边距、白 .35 底、12px #4b5373，小标 11px 淡紫灰。
+/// 宽度照 theme.css `.tool-chip { max-width: 100% }`，由 `.chip-value` 的省略号收尾——
+/// 不自己再压一个 72% 的上限，否则会比 Tauri 早截断。
 pub fn tool_chip(id: impl Into<ElementId>, label: &str, value: String, open: bool) -> Stateful<Div> {
-    div().id(id).flex().items_center().gap(px(7.)).max_w(relative(0.72)).pl(px(10.)).pr(px(9.)).py(px(4.)).border_1().border_color(rgba(0x00000000)).rounded_full()
+    div().id(id).flex().items_center().gap(px(7.)).max_w_full().pl(px(10.)).pr(px(9.)).py(px(4.)).border_1().border_color(rgba(0x00000000)).rounded_full()
         .bg(if open { rgba(0xffffffeb) } else { rgba(0xffffff59) }).cursor_pointer().hover(|d| d.bg(rgba(0xffffffeb)))
         .child(div().flex_none().text_size(px(11.)).text_color(rgb(FAINT)).child(label.to_string()))
         .child(div().min_w_0().truncate().text_size(px(12.)).text_color(rgb(0x4b5373)).child(value))
@@ -1283,8 +1309,9 @@ pub fn page(hub: &mut Hub, narrow: bool, window: &mut Window, cx: &mut Context<H
     for q in detail.chat_questions.iter() { questions.entry(q.message_id.clone()).or_default().push(q.clone()); }
     let ctx = Rc::new(RowCx { direct, conversation: conversation.id.clone(), faces, names, questions, hub: cx.weak_entity(), btn: hub.btn, btn_soft: hub.btn_soft, thumbs: hub.thumbs.clone() });
     let empty = rows.is_empty();
+    // Tauri 的普通私聊/群聊没有「回到最新」浮动按钮（只有成员会话的 agent_transcript 有），所以这里关掉。
     let list = MessageScroller::new("chat", hub.scroller.clone(), move |ix, _, cx| arrive_wrap(row(&rows[ix], ix, &ctx, cx), arrive.get(&rows[ix].id)))
-        .with_jump_button_label("回到最新 ↓").flex_1().min_h_0();
+        .jump_button(false).flex_1().min_h_0();
 
     // 欢迎页的 96px 圆形立绘：这位成员自己的头像是图就用它，否则用陪伴的（main.ts 的 portrait）。
     let hero_src: Option<ImageSource> = {
@@ -1716,7 +1743,7 @@ fn row(e: &Entry, ix: usize, c: &RowCx, cx: &mut App) -> AnyElement {
             for (k, part) in flow.iter().enumerate() {
                 match part.kind {
                     data::FlowKind::Thought => parts.push(thought_view(format!("{}:{k}", e.id), &part.text, busy && k == last, ix, false, hub)),
-                    data::FlowKind::Tool => if let Some(ev) = e.tools.iter().find(|t| t.event_id == part.text) { parts.push(tool_line(&e.id, ev, ix, hub)); },
+                    data::FlowKind::Tool => if let Some(ev) = e.tools.iter().find(|t| t.event_id == part.text) { parts.push(tool_line(&e.id, ev, ix, false, hub)); },
                     data::FlowKind::Text => parts.push(bubble_for(&part.text, k, cx)),
                     data::FlowKind::Steer => {}
                 }
@@ -1738,6 +1765,7 @@ fn row(e: &Entry, ix: usize, c: &RowCx, cx: &mut App) -> AnyElement {
         }
     }
     let status = status_label(&e.status);
+    // 投递状态行照 theme.css:566：12px、`--faint` = #7f86a3（styles.css:204 的 9px/#9ba3ae 已被 theme.css 盖掉）。
     let delivery = (!status.is_empty()).then(|| div().flex().items_center().gap(px(4.)).mt(px(7.)).text_size(px(12.))
         .text_color(rgb(FAINT)).when(own, |d| d.justify_end())
         .child(icon("check", 12., rgb(FAINT))).child(status));

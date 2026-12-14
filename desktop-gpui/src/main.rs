@@ -1866,38 +1866,9 @@ impl Hub {
         .detach();
     }
 
+    /// HUD 浮窗的一帧。Tauri 的浮窗没有标题栏与会话切换（切换在主窗口做并广播 `hud:select`），
+    /// 所以这里只带状态行、连接/忙碌、待发附件和消息。
     pub fn hud_snapshot(&self) -> hud::HudSnapshot {
-        let mut switch_targets = Vec::new();
-        for conv in self.conversations.iter().filter(|c| !c.archived) {
-            let active_conv = self.selected.as_deref() == Some(conv.id.as_str());
-            if conv.kind == "group" {
-                let is_team = active_conv && self.module.as_deref() == Some("team");
-                switch_targets.push(hud::HudSwitchTarget {
-                    label: format!("{} · 团队", conv.title),
-                    conversation_id: conv.id.clone(),
-                    agent_id: Some("team".into()),
-                    active: is_team,
-                });
-                if let Some(rooms) = self.rooms_by_group.get(&conv.id) {
-                    for r in rooms {
-                        switch_targets.push(hud::HudSwitchTarget {
-                            label: format!("{} / {}", conv.title, r.name),
-                            conversation_id: conv.id.clone(),
-                            agent_id: Some(r.agent_id.clone()),
-                            active: active_conv && self.module.as_deref() == Some(r.agent_id.as_str()),
-                        });
-                    }
-                }
-            } else {
-                switch_targets.push(hud::HudSwitchTarget {
-                    label: conv.title.clone(),
-                    conversation_id: conv.id.clone(),
-                    agent_id: None,
-                    active: active_conv,
-                });
-            }
-        }
-
         if let Some(room) = &self.room {
             let runtime = self.runtimes.get(snapshot::base_agent(&room.agent));
             let connected = runtime.is_some_and(|r| r.connection == "connected");
@@ -1918,7 +1889,6 @@ impl Hub {
                 })
                 .collect();
             return hud::HudSnapshot {
-                title: name.clone(),
                 status_line: if busy {
                     format!("{name} 正在回复…")
                 } else if connected {
@@ -1931,7 +1901,6 @@ impl Hub {
                 attachment_room: Some(room.chat.clone()),
                 pending_attachments: self.staged_for(&room.chat).to_vec(),
                 messages,
-                switch_targets,
             };
         }
 
@@ -1969,7 +1938,6 @@ impl Hub {
                 })
                 .collect();
             return hud::HudSnapshot {
-                title: format!("{} · 团队", detail.conversation.title),
                 status_line: if busy {
                     format!("{} 正在处理…", self.leader)
                 } else {
@@ -1980,7 +1948,6 @@ impl Hub {
                 attachment_room: brain_chat.clone(),
                 pending_attachments: brain_chat.as_deref().map(|r| self.staged_for(r).to_vec()).unwrap_or_default(),
                 messages,
-                switch_targets,
             };
         }
 
@@ -2020,7 +1987,6 @@ impl Hub {
                 })
                 .collect();
             return hud::HudSnapshot {
-                title: detail.conversation.title.clone(),
                 status_line: if busy {
                     "正在等待回复…".into()
                 } else if connected {
@@ -2033,12 +1999,10 @@ impl Hub {
                 attachment_room: Some(chat.conversation.clone()),
                 pending_attachments: self.staged_for(&chat.conversation).to_vec(),
                 messages,
-                switch_targets,
             };
         }
 
         hud::HudSnapshot {
-            title: "同席 HUD".into(),
             status_line: self
                 .boot_error
                 .clone()
@@ -2048,7 +2012,6 @@ impl Hub {
             attachment_room: None,
             pending_attachments: Vec::new(),
             messages: Vec::new(),
-            switch_targets,
         }
     }
 
@@ -2245,22 +2208,6 @@ impl Hub {
                 self.stop_chat(cx);
             }
         }
-    }
-
-    pub fn switch_from_hud(&mut self, conv_id: String, agent: Option<String>, cx: &mut Context<Self>) {
-        let main_win = self.main_window;
-        cx.spawn(async move |_, cx| {
-            let _ = main_win.update(cx, |root, window, cx| {
-                let Ok(hub) = root.downcast::<Hub>() else {
-                    return;
-                };
-                hub.update(cx, |this, cx| match agent {
-                    Some(module) => this.select_module(conv_id, module, window, cx),
-                    None => this.select_conversation(conv_id, window, cx),
-                });
-            });
-        })
-        .detach();
     }
 }
 

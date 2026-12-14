@@ -402,8 +402,9 @@ pub fn page(hub: &mut Hub, narrow: bool, window: &mut Window, cx: &mut Context<H
     let empty = rows.is_empty();
     let arrive = crate::chat::arrive_frames(hub, &group, rows.iter().map(|i| i.id()));
     let tc = Rc::new(TeamCx { faces, leader: leader.clone(), thumbs: hub.thumbs.clone(), btn_soft: hub.btn_soft, hub: cx.weak_entity(), group: group.clone() });
+    // Tauri 的团队对话没有「回到最新」浮动按钮（只有成员会话的 agent_transcript 有），所以这里关掉。
     let list = MessageScroller::new("team", hub.scroller.clone(), move |ix, _, cx| crate::chat::arrive_wrap(item_row(&rows, ix, &tc, cx), arrive.get(rows[ix].id())))
-        .with_jump_button_label("回到最新 ↓").flex_1().min_h_0();
+        .jump_button(false).flex_1().min_h_0();
 
     // 项目群里的话交给主脑，发送钮没有停止钮（正式版也没有）；停止在主脑会话里。
     let brain = project_chats.iter().find(|c| c.agent_id.ends_with("-brain")).cloned();

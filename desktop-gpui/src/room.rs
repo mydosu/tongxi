@@ -252,8 +252,27 @@ impl Hub {
         let arrive = crate::chat::arrive_frames(self, &chat, entries.iter().map(|e| e.id.as_str()));
         let (total, empty) = (entries.len(), entries.is_empty());
         let ec = Rc::new(EntryCx { names, shared: self.shared.clone(), hub: cx.weak_entity(), btn: self.btn, btn_soft: self.btn_soft, thumbs: self.thumbs.clone(), chat: chat.clone(), questions, total });
+        // 滚到底的浮动按钮：Tauri 是 agent_transcript.ts 的「回到最新 ↓」（`<button class="agent-jump-latest">`），
+        // 出现条件 = 用户往上翻了（`this.jump.hidden = this.following`，离底 64px 内算跟随），
+        // 样式照 agent_transcript.css:59 / theme.css:241：胶囊、padding 6px 12px、圆角 20、1px #e1e6ef、
+        // 白 .85 底、#708198、11px、0 3px 12px #d7dde64d（gpui 的 Button 内建下箭头代替文末的 ↓）。
         let list = MessageScroller::new("transcript", self.scroller.clone(), move |ix, _, cx| crate::chat::arrive_wrap(entry(&entries[ix], ix, &ec, cx), arrive.get(&entries[ix].id)))
-            .with_jump_button_label("回到最新 ↓").flex_1().min_h_0();
+            .with_jump_button_label("回到最新 ↓")
+            .with_jump_button_renderer(|button| {
+                button
+                    .label("回到最新")
+                    .compact()
+                    .h(px(28.))
+                    .px(px(12.))
+                    .py(px(6.))
+                    .rounded(px(20.))
+                    .border_1()
+                    .border_color(rgba(0xe1e6efff))
+                    .bg(rgba(0xffffffd9))
+                    .text_color(rgb(0x708198))
+                    .text_size(px(11.))
+            })
+            .flex_1().min_h_0();
         let welcome = div().flex_1().min_h_0().flex().flex_col().items_center().justify_center().gap(px(10.))
             .child(div().text_size(px(18.)).font_weight(FontWeight::SEMIBOLD).text_color(rgb(0x4b5373)).child(format!("与 {name} 一起工作")))
             .child(div().text_size(px(13.)).line_height(px(21.)).text_color(rgb(0x878d96)).flex().flex_col().items_center()
@@ -348,7 +367,7 @@ fn entry(e: &Entry, ix: usize, c: &EntryCx, cx: &mut App) -> AnyElement {
             for (k, part) in flow.iter().enumerate() {
                 match part.kind {
                     data::FlowKind::Thought => parts.push(crate::chat::thought_view(format!("{}:{k}", e.id), &part.text, busy && k == last, ix, true, hub)),
-                    data::FlowKind::Tool => if let Some(ev) = e.tools.iter().find(|t| t.event_id == part.text) { parts.push(crate::chat::tool_line(&e.id, ev, ix, hub)); },
+                    data::FlowKind::Tool => if let Some(ev) = e.tools.iter().find(|t| t.event_id == part.text) { parts.push(crate::chat::tool_line(&e.id, ev, ix, true, hub)); },
                     data::FlowKind::Text => parts.push(div().mb(px(10.)).child(md_of(&part.text, seq.wrapping_add(k as u64 + 1), cx)).into_any_element()),
                     data::FlowKind::Steer => {}
                 }
