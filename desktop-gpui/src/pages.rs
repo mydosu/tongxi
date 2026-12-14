@@ -35,10 +35,8 @@ pub fn brain_jobs(hub: &mut Hub, narrow: bool, window: &mut Window, cx: &mut Con
 }
 
 /// 成员与服务（main.ts 的 renderServices）。
-pub fn services(_hub: &mut Hub, narrow: bool, _cx: &mut Context<Hub>) -> Div {
-    div().flex_1().min_w_0().h_full().flex().flex_col()
-        .child(page_header(narrow, title_block("成员与服务", ""), div()))
-        .child(message_page("", "这一页正在迁移".into()))
+pub fn services(hub: &mut Hub, narrow: bool, window: &mut Window, cx: &mut Context<Hub>) -> Div {
+    hub.services_page(narrow, window, cx)
 }
 
 /// 团队对话（main.ts 的 renderTeamFeed）。

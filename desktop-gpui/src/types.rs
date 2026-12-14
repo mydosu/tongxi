@@ -421,3 +421,120 @@ pub struct BrainOverview {
     #[serde(deserialize_with = "null_default")]
     pub watches: Vec<BrainWatch>,
 }
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ServiceInfo {
+    pub id: String,
+    pub name: String,
+    pub connection: String,
+    pub executable: Option<String>,
+    pub runtime_version: Option<String>,
+    pub installed_version: Option<String>,
+    pub version_source: String,
+    pub busy: bool,
+    pub update_state: String,
+    pub verified: Option<bool>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ServiceCheckResult {
+    pub service_id: String,
+    pub checked_at: String,
+    pub runtime_version: Option<String>,
+    pub installed_version: Option<String>,
+    pub version_source: String,
+    pub note: String,
+    pub latest_version: Option<String>,
+    pub update_available: Option<bool>,
+    pub check_source: String,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ServiceUpdateStatus {
+    pub service_id: String,
+    pub managed: bool,
+    pub active_version: Option<String>,
+    pub previous_version: Option<String>,
+    pub ready_plan_id: Option<String>,
+    pub candidate_version: Option<String>,
+    pub rollback_available: bool,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AgentEnv {
+    pub id: String,
+    pub name: String,
+    pub installed: bool,
+    pub executable: Option<String>,
+    pub version: Option<String>,
+    pub missing: Option<String>,
+    pub install_command: String,
+    pub setup_command: String,
+    pub docs: String,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CompanionView {
+    pub configured: bool,
+    pub name: String,
+    pub subtitle: String,
+    pub endpoint: String,
+    pub key_source: String,
+    pub key_env: Option<String>,
+    pub key_file: Option<String>,
+    pub key_name: Option<String>,
+    pub model: Option<String>,
+    pub persona: Option<String>,
+    pub avatar: Option<String>,
+    pub has_secret: bool,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct CompanionInput {
+    pub name: String,
+    pub subtitle: Option<String>,
+    pub endpoint: String,
+    pub key_source: String,
+    pub key_env: Option<String>,
+    pub key_file: Option<String>,
+    pub key_name: Option<String>,
+    pub secret: Option<String>,
+    pub model: Option<String>,
+    pub persona: Option<String>,
+    pub avatar: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct HermesProfiles {
+    pub current: Option<String>,
+    #[serde(deserialize_with = "null_default")]
+    pub options: Vec<String>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RemoteGatewayStatus {
+    pub enabled: bool,
+    pub running: bool,
+    pub address: Option<String>,
+    pub url: Option<String>,
+    pub error: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AppUpdate {
+    pub current: String,
+    pub version: String,
+    pub notes: String,
+    pub url: String,
+    pub exe: String,
+    pub manifest: String,
+}
