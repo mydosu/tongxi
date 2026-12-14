@@ -1,8 +1,8 @@
-//! 主区的其余几页：团队对话、私聊 / 群聊、成员与服务，以及交给 Antigravity 做的协作问答、Leader 任务（这里只留入口和页头）。
+//! 主区的其余几页路由入口：团队对话、私聊 / 群聊、成员与服务、协作问答、Leader 任务。
 
 use gpui_kit::{prelude::FluentBuilder as _, *};
 
-use crate::{ui::{header_button, page_header, title_block, INK}, Hub};
+use crate::{ui::INK, Hub};
 
 /// 只有一行字的页（启动中、出错）：main.ts 的 .loading / .no-selection。
 pub fn message_page(title: &str, text: String) -> Div {
@@ -12,15 +12,6 @@ pub fn message_page(title: &str, text: String) -> Div {
 }
 
 fn project_name(hub: &Hub) -> String { hub.detail.as_ref().and_then(|d| d.project.as_ref()).map(|p| p.name.clone()).unwrap_or_default() }
-
-/// 占位页：页头照网页版写好，正文留给负责这页的成员。
-fn placeholder(hub: &mut Hub, narrow: bool, title: String, subtitle: String, cx: &mut Context<Hub>) -> Div {
-    let group = hub.selected.clone().unwrap_or_default();
-    div().flex_1().min_w_0().h_full().flex().flex_col()
-        .child(page_header(narrow, title_block(title, subtitle), div().flex().gap(px(8.))
-            .child(header_button("project-return-team", "团队对话").on_click(cx.listener(move |this, _, window, cx| this.select_module(group.clone(), "team".into(), window, cx))))))
-        .child(message_page("", "这一页正在迁移".into()))
-}
 
 /// 协作问答（project_inquiries.ts）。
 pub fn inquiries(hub: &mut Hub, narrow: bool, window: &mut Window, cx: &mut Context<Hub>) -> Div {

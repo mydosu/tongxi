@@ -648,6 +648,22 @@ impl Hub {
         cx.notify();
     }
 
+    /// 弹窗改了群聊讨论偏好后，同步刷新当前打开的 chat 状态，使内嵌讨论面板与胶囊文案保持一致。
+    pub fn sync_chat_discussion_from_prefs(&mut self, conv_id: &str) {
+        let Some(chat) = self.chat.as_mut().filter(|c| c.conversation == conv_id) else {
+            return;
+        };
+        let members = self
+            .detail
+            .as_ref()
+            .filter(|d| d.conversation.id == conv_id)
+            .map(|d| d.conversation.members.clone())
+            .unwrap_or_default();
+        let gp = load_discussion_prefs(conv_id, &members);
+        chat.participants = gp.participants;
+        chat.rounds = gp.rounds as i64;
+    }
+
     // ---------- 后端动作 ----------
 
     pub fn toggle_archive_conversation(
@@ -1243,7 +1259,10 @@ impl Hub {
                 if let Some(ActiveDialog::GroupDiscussion(m)) = this.dialogs.active.as_mut() {
                     m.busy = false;
                     match res {
-                        Ok(d) => m.discussion = Some(d),
+                        Ok(d) => {
+                            m.discussion = Some(d.clone());
+                            this.adopt_discussion(d, cx);
+                        }
                         Err(e) => m.error = e,
                     }
                 }
@@ -1495,6 +1514,8 @@ impl Hub {
                             .gap(px(10.))
                             .child(
                                 div()
+                                    .flex_1()
+                                    .min_w_0()
                                     .flex()
                                     .flex_col()
                                     .gap(px(4.))
@@ -1505,6 +1526,7 @@ impl Hub {
                                 div()
                                     .id(SharedString::from(format!("{id}-close")))
                                     .size(px(30.))
+                                    .flex_none()
                                     .rounded(px(8.))
                                     .flex()
                                     .items_center()
@@ -2735,6 +2757,7 @@ impl Hub {
                                         rounds: m.rounds,
                                     },
                                 );
+                                this.sync_chat_discussion_from_prefs(&cid_save);
                                 cx.notify();
                             }
                         }))
@@ -2841,6 +2864,7 @@ impl Hub {
                                                         rounds: r,
                                                     },
                                                 );
+                                                this.sync_chat_discussion_from_prefs(&cid_r);
                                                 cx.notify();
                                             }
                                         }))

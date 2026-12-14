@@ -312,8 +312,10 @@ pub fn page(hub: &mut Hub, narrow: bool, window: &mut Window, cx: &mut Context<H
         None => { let f = ui::face_of(None, &conversation.title); ui::face(&f, 35., 11., 1.5) }
     };
     let heading = div().flex().items_center().gap(px(13.)).child(face).child(title_block(conversation.title.clone(), subtitle));
-    let stack = member_stack(hub, &roster, "team-members", cx);
-    let more = crate::chat::icon_button("team-more", "more").on_click(cx.listener(|this, _, _, cx| this.toast("会话操作新桌面版还没做", true, cx)));
+    let stack = member_stack(hub, group.clone(), &roster, "team-members", cx);
+    let group_more = group.clone();
+    let more = crate::chat::icon_button("team-more", "more")
+        .on_click(cx.listener(move |this, _, window, cx| this.open_conversation_menu(group_more.clone(), window, cx)));
     let header = page_header(narrow, heading, div().flex().items_center().gap(px(8.)).child(stack).child(more));
 
     // 项目控制栏（.project-controls）：绑好且成员都连着就整条收起（.quiet）。
@@ -326,9 +328,11 @@ pub fn page(hub: &mut Hub, narrow: bool, window: &mut Window, cx: &mut Context<H
             actions.when(!all_connected, |d| d.child(small_button("connect-project-members", "连接项目成员")
                 .on_click(cx.listener(|this, _, _, cx| this.connect_project_members(cx)))))
         } else {
+            let group_bind = group.clone();
+            let group_cfg = group.clone();
             actions
-                .child(small_button("bind-project", "选择项目目录").on_click(cx.listener(|this, _, _, cx| this.toast("选择项目目录新桌面版还没做", true, cx))))
-                .child(small_button("project-configure", "成员与会话").on_click(cx.listener(|this, _, _, cx| this.toast("成员与会话面板新桌面版还没做", true, cx))))
+                .child(small_button("bind-project", "选择项目目录").on_click(cx.listener(move |this, _, window, cx| this.open_project_binding(group_bind.clone(), window, cx))))
+                .child(small_button("project-configure", "成员与会话").on_click(cx.listener(move |this, _, window, cx| this.open_member_panel(group_cfg.clone(), window, cx))))
         };
         let title = project.as_ref().map(|p| p.name.clone()).unwrap_or_else(|| "还没绑定项目目录".into());
         div().flex().items_center().justify_between().gap(px(14.)).pl(px(6.)).pr(px(4.)).py(px(4.)).mb(px(2.))

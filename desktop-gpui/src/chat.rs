@@ -54,23 +54,11 @@ pub struct Chat {
     pub settings_agent: String,
 }
 
-#[derive(serde::Deserialize)]
-struct StoredDiscussion {
-    participants: Option<Vec<String>>,
-    rounds: Option<i64>,
-}
-
 impl Chat {
     fn new(detail: &ConversationDetail) -> Self {
         let room = detail.conversation.id.clone();
-        let stored: Option<StoredDiscussion> = prefs::get(&format!("hub.discussion.{room}")).and_then(|s| serde_json::from_str(&s).ok());
         let members = detail.conversation.members.clone();
-        let participants = stored
-            .as_ref()
-            .and_then(|s| s.participants.clone())
-            .map(|picked| members.iter().filter(|id| picked.contains(id)).cloned().collect())
-            .unwrap_or_else(|| members.iter().filter(|id| id.as_str() != "albion-wsl").cloned().collect());
-        let rounds = stored.and_then(|s| s.rounds).filter(|r| (1..=3).contains(r)).unwrap_or(1);
+        let gp = crate::dialogs::load_discussion_prefs(&room, &members);
         Self {
             conversation: room,
             sig: String::new(),
@@ -79,16 +67,21 @@ impl Chat {
             open_thoughts: HashSet::new(),
             model_open: false,
             discussion_open: false,
-            participants,
-            rounds,
+            participants: gp.participants,
+            rounds: gp.rounds as i64,
             discussion: None,
             settings_agent: members.first().cloned().unwrap_or_default(),
         }
     }
 
     fn save_discussion(&self) {
-        let body = json!({ "participants": self.participants, "rounds": self.rounds }).to_string();
-        prefs::set(&format!("hub.discussion.{}", self.conversation), &body);
+        crate::dialogs::save_discussion_prefs(
+            &self.conversation,
+            &crate::dialogs::DiscussionPrefs {
+                participants: self.participants.clone(),
+                rounds: self.rounds.clamp(1, 3) as u32,
+            },
+        );
     }
 }
 
@@ -248,7 +241,8 @@ pub fn icon_button(id: impl Into<ElementId>, name: &'static str) -> Stateful<Div
 }
 
 /// 成员头像栈（.member-stack / .stack-item / .stack-dot / .stack-toggle）：26px 圆头像叠着，右下角在线点。
-pub fn member_stack(hub: &mut Hub, roster: &[String], id: &'static str, cx: &mut Context<Hub>) -> Stateful<Div> {
+pub fn member_stack(hub: &mut Hub, conv_id: String, roster: &[String], id: &'static str, cx: &mut Context<Hub>) -> Stateful<Div> {
+    let open = hub.member_panel.open && hub.member_panel.conversation_id == conv_id;
     let mut items = Vec::new();
     for agent in roster.iter().take(5) {
         let face = hub.agent_face(agent);
@@ -258,10 +252,10 @@ pub fn member_stack(hub: &mut Hub, roster: &[String], id: &'static str, cx: &mut
                 .bg(if online { rgb(0x7fc4a0) } else { rgb(0xc4c8d2) }).shadow(vec![ui::ring(white().into(), 2.)])));
     }
     div().id(id).flex().items_center().flex_none().pl(px(10.)).pr(px(7.)).py(px(3.)).rounded_full()
-        .bg(rgba(0xffffff80)).border_1().border_color(rgba(0xffffffd9)).cursor_pointer()
+        .bg(if open { rgba(0xffffffeb) } else { rgba(0xffffff80) }).border_1().border_color(rgba(0xffffffd9)).cursor_pointer()
         .hover(|d| d.bg(rgba(0xffffffe6))).children(items)
         .child(div().ml(px(6.)).child(icon("panel", 15., rgb(FAINT))))
-        .on_click(cx.listener(|this, _, _, cx| this.toast("成员面板新桌面版还没做，先在侧栏切换会话", true, cx)))
+        .on_click(cx.listener(move |this, _, window, cx| this.toggle_member_panel(conv_id.clone(), window, cx)))
 }
 
 // ---------------- Hub：载入、发送、停止、设置 ----------------
@@ -642,7 +636,7 @@ pub fn page(hub: &mut Hub, narrow: bool, window: &mut Window, cx: &mut Context<H
         };
         div().flex().items_center().gap(px(13.)).child(face).child(title_block(conversation.title.clone(), subtitle))
     };
-    let stack = member_stack(hub, &roster, "chat-members", cx);
+    let stack = member_stack(hub, conversation.id.clone(), &roster, "chat-members", cx);
     // 页头按钮（.icon-button 34×34）：原生会话、在 CLI 中打开、打开客户端、会话操作。
     let cli = {
         let (agent, room) = (agent.clone(), conversation.id.clone());
@@ -651,14 +645,25 @@ pub fn page(hub: &mut Hub, narrow: bool, window: &mut Window, cx: &mut Context<H
             cx.spawn(async move |this, cx| if let Err(e) = task.await { let _ = this.update(cx, |this, cx| this.toast(e, true, cx)); }).detach();
         }))
     };
+    let open_client = {
+        let agent = agent.clone();
+        icon_button("chat-open-client", "external").on_click(cx.listener(move |_, _, _, cx| {
+            let task = invoke::<String>(cx, "open_agent_client", json!({ "agentId": base_agent(&agent) }));
+            cx.spawn(async move |this, cx| match task.await {
+                Ok(msg) => { let _ = this.update(cx, |this, cx| this.toast(msg, false, cx)); }
+                Err(e) => { let _ = this.update(cx, |this, cx| this.toast(e, true, cx)); }
+            }).detach();
+        }))
+    };
+    let cid_ns = conversation.id.clone();
+    let cid_menu = conversation.id.clone();
     let actions = div().flex().items_center().gap(px(8.))
         .when(direct, |d| d.child(icon_button("chat-native-sessions", "history")
-            .on_click(cx.listener(|this, _, _, cx| this.toast("原生会话列表新桌面版还没做", true, cx)))))
+            .on_click(cx.listener(move |this, _, window, cx| this.open_native_sessions(cid_ns.clone(), window, cx)))))
         .when(direct, |d| d.child(cli))
-        .when(direct, |d| d.child(icon_button("chat-open-client", "external")
-            .on_click(cx.listener(|this, _, _, cx| this.toast("打开客户端新桌面版还没做", true, cx)))))
+        .when(direct, |d| d.child(open_client))
         .child(stack)
-        .child(icon_button("chat-menu", "more").on_click(cx.listener(|this, _, _, cx| this.toast("会话操作新桌面版还没做", true, cx))));
+        .child(icon_button("chat-menu", "more").on_click(cx.listener(move |this, _, window, cx| this.open_conversation_menu(cid_menu.clone(), window, cx))));
     let header = page_header(narrow, heading, actions);
 
     // 状态行（.milestone-note）：私聊才有；群聊的状态在讨论面板里。
@@ -810,9 +815,9 @@ pub fn page(hub: &mut Hub, narrow: bool, window: &mut Window, cx: &mut Context<H
     let tools = div().flex().items_center().gap(px(8.)).flex_1().min_w_0().child(chip).when_some(discussion_chip, |d, c| d.child(c));
 
     let panels = div().flex().flex_col().gap(px(8.))
-        .when(chat.model_open, |d| d.child(model_panel(hub, &roster, &settings_agent, direct, &models, selected_model.as_deref(),
+        .when(chat.model_open, |d| d.child(model_panel(hub, &conversation.id, &roster, &settings_agent, direct, &models, selected_model.as_deref(),
             &effort, &session, settings_runtime.as_ref(), cx)))
-        .when(!direct && chat.discussion_open, |d| d.child(discussion_panel(hub, &roster, &chat.participants, chat.rounds, &disc_status, participants_ready, cx)));
+        .when(!direct && chat.discussion_open, |d| d.child(discussion_panel(hub, &conversation.id, &roster, &chat.participants, chat.rounds, &disc_status, participants_ready, cx)));
 
     // 窗口窄了会话区左右内边距 20 → 25（styles.css 的 @media(max-width:980px)），输入框的负边距跟着走。
     let side = if narrow { 25. } else { 20. };
@@ -834,7 +839,7 @@ pub fn page(hub: &mut Hub, narrow: bool, window: &mut Window, cx: &mut Context<H
 
 /// 模型 / 思考强度（网页里是 #live-settings 浮层；这里放在输入区上方，展开时才占位）。
 #[allow(clippy::too_many_arguments)]
-fn model_panel(hub: &Hub, roster: &[String], settings_agent: &str, direct: bool, models: &[ModelOption], selected: Option<&str>,
+fn model_panel(hub: &Hub, conv_id: &str, roster: &[String], settings_agent: &str, direct: bool, models: &[ModelOption], selected: Option<&str>,
                efforts: &[String], session: &Session, runtime: Option<&RuntimeSnapshot>, cx: &mut Context<Hub>) -> Div {
     let mut rows = div().flex().flex_col().gap(px(8.));
     if !direct && roster.len() > 1 {
@@ -870,11 +875,16 @@ fn model_panel(hub: &Hub, roster: &[String], settings_agent: &str, direct: bool,
         .child(div().flex_none().text_size(px(11.)).text_color(rgb(FAINT)).child("思考强度")).child(effort_chips));
     let connected = runtime.is_some_and(|r| r.connection == "connected");
     let status = if connected { "切换即保存 · 下一条消息生效" } else { "未连接；连接后可读取模型目录，设置会先存进本机会话。" };
+    let (cid_modal, aid_modal) = (conv_id.to_string(), settings_agent.to_string());
     div().rounded(px(16.)).px(px(16.)).py(px(14.)).bg(rgba(0xfbfbfffb)).border_1().border_color(rgba(0xffffffeb))
         .shadow(vec![BoxShadow { color: rgba(0x5a60a024).into(), offset: point(px(0.), px(8.)), blur_radius: px(24.), spread_radius: px(0.), inset: false }])
         .flex().flex_col().gap(px(9.)).child(rows)
         .child(div().flex().items_center().gap(px(8.))
             .child(div().text_size(px(11.)).text_color(rgb(FAINT)).child(status)).child(div().flex_1())
+            .child(small_button("model-open-modal", "弹窗设置").on_click(cx.listener(move |this, _, window, cx| {
+                if let Some(c) = this.chat.as_mut() { c.model_open = false; }
+                this.open_session_model_modal(cid_modal.clone(), Some(aid_modal.clone()), window, cx);
+            })))
             .when(!connected, |d| {
                 let agent = settings_agent.to_string();
                 d.child(secondary_button("settings-connect", "连接并读取模型", true).h(px(26.)).px(px(10.))
@@ -882,7 +892,8 @@ fn model_panel(hub: &Hub, roster: &[String], settings_agent: &str, direct: bool,
             }))
 }
 
-fn discussion_panel(hub: &Hub, roster: &[String], participants: &[String], rounds: i64, status: &str, ready: bool, cx: &mut Context<Hub>) -> Div {
+#[allow(clippy::too_many_arguments)]
+fn discussion_panel(hub: &Hub, conv_id: &str, roster: &[String], participants: &[String], rounds: i64, status: &str, ready: bool, cx: &mut Context<Hub>) -> Div {
     let mut chips = div().flex().items_center().flex_wrap().gap(px(6.));
     for (i, id) in roster.iter().enumerate() {
         chips = chips.child(option_chip(SharedString::from(format!("discussion-member-{i}")), hub.member_name(id), participants.contains(id))
@@ -893,11 +904,17 @@ fn discussion_panel(hub: &Hub, roster: &[String], participants: &[String], round
         round_chips = round_chips.child(option_chip(SharedString::from(format!("rounds-{value}")), format!("{value} 轮"), rounds == value)
             .on_click(cx.listener(move |this, _, _, cx| this.set_rounds(value, cx))));
     }
+    let cid_modal = conv_id.to_string();
     div().rounded(px(16.)).px(px(16.)).py(px(14.)).bg(rgba(0xfbfbfffb)).border_1().border_color(rgba(0xffffffeb))
         .shadow(vec![BoxShadow { color: rgba(0x5a60a024).into(), offset: point(px(0.), px(8.)), blur_radius: px(24.), spread_radius: px(0.), inset: false }])
         .flex().flex_col().gap(px(9.))
         .child(div().flex().items_center().gap(px(8.))
-            .child(div().flex_none().text_size(px(11.)).text_color(rgb(FAINT)).child("参与讨论")).child(chips))
+            .child(div().flex_none().text_size(px(11.)).text_color(rgb(FAINT)).child("参与讨论")).child(chips)
+            .child(div().flex_1())
+            .child(small_button("discussion-open-modal", "弹窗设置").on_click(cx.listener(move |this, _, window, cx| {
+                if let Some(c) = this.chat.as_mut() { c.discussion_open = false; }
+                this.open_group_discussion_modal(cid_modal.clone(), window, cx);
+            }))))
         .child(div().flex().items_center().gap(px(8.))
             .child(div().flex_none().text_size(px(11.)).text_color(rgb(FAINT)).child("轮次")).child(round_chips)
             .child(div().flex_1())
