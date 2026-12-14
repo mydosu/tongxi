@@ -659,7 +659,7 @@ pub fn secondary_button(id: impl Into<ElementId>, label: impl Into<SharedString>
 
 /// 输入区里的无框文字钮（theme.css #save-message：透明底、--muted 字、左右内边距 10，悬停淡白）。
 pub fn flat_button(id: impl Into<ElementId>, label: impl Into<SharedString>, enabled: bool) -> Stateful<Div> {
-    div().id(id).h(px(38.)).px(px(10.)).rounded(px(8.)).flex().items_center().text_size(px(12.)).text_color(rgb(MUTED))
+    div().id(id).h(px(38.)).px(px(10.)).rounded(px(8.)).flex().items_center().text_size(px(11.)).text_color(rgb(MUTED))
         .when(enabled, |d| d.cursor_pointer().hover(|d| d.bg(rgba(0xffffffb3)).text_color(rgb(0x4b5373)))).when(!enabled, |d| d.opacity(0.55)).child(label.into())
 }
 
@@ -673,8 +673,10 @@ pub fn small_button(id: impl Into<ElementId>, label: impl Into<SharedString>) ->
 /// 宽度照 theme.css `.tool-chip { max-width: 100% }`，由 `.chip-value` 的省略号收尾——
 /// 不自己再压一个 72% 的上限，否则会比 Tauri 早截断。
 pub fn tool_chip(id: impl Into<ElementId>, label: &str, value: String, open: bool) -> Stateful<Div> {
-    div().id(id).flex().items_center().gap(px(7.)).max_w_full().pl(px(10.)).pr(px(9.)).py(px(4.)).border_1().border_color(rgba(0x00000000)).rounded_full()
-        .bg(if open { rgba(0xffffffeb) } else { rgba(0xffffff59) }).cursor_pointer().hover(|d| d.bg(rgba(0xffffffeb)))
+    // theme.css:426 `.tool-chip { max-width:100%; min-width:0; padding:6px 10px 6px 12px }` +
+    // theme.css:165 `.composer .tool-chip { padding:4px 9px 4px 10px; background: rgb(255 255 255 / .4) }`。
+    div().id(id).flex().items_center().gap(px(7.)).max_w_full().min_w_0().pl(px(10.)).pr(px(9.)).py(px(4.)).border_1().border_color(rgba(0x00000000)).rounded_full()
+        .bg(if open { rgba(0xffffffeb) } else { rgba(0xffffff66) }).cursor_pointer().hover(|d| d.bg(rgba(0xffffffeb)))
         .child(div().flex_none().text_size(px(11.)).text_color(rgb(FAINT)).child(label.to_string()))
         .child(div().min_w_0().truncate().text_size(px(12.)).text_color(rgb(0x4b5373)).child(value))
         .child(div().flex_none().text_size(px(12.)).text_color(rgb(FAINT)).child(if open { "⌃" } else { "⌄" }))
@@ -1360,7 +1362,8 @@ pub fn page(hub: &mut Hub, narrow: bool, window: &mut Window, cx: &mut Context<H
         .child(div().size(px(8.)).rounded(px(2.)).bg(rgb(0xb4473a))).child(stop_label));
 
     let conv_id_attach = conversation.id.clone();
-    let actions = div().flex().items_center().gap(px(6.))
+    // .composer-actions { gap: 8px }（styles.css:231）
+    let actions = div().flex().items_center().gap(px(8.))
         .child(crate::attachments::attach_button("chat-attach")
             .on_click(cx.listener(move |this, _, _, cx| this.pick_attachments_for_room(conv_id_attach.clone(), cx))))
         .when_some(stop, |d, b| d.child(b))
@@ -1474,6 +1477,9 @@ fn act(f: impl Fn(&mut Hub, &mut Context<Hub>) + 'static) -> SelectAction { Rc::
 /// 模型浮层里的一个下拉（theme.css .live-settings label：上面 12px 小标题，下面 34 高、淡白底、8 圆角的框，右边 ⌄）。
 /// 点开是盖在下面的选项列表，选完就关。
 fn select_field(key: &'static str, title: &'static str, width: f32, text: String, open: bool, disabled: bool, options: Vec<(String, bool, SelectAction)>, cx: &mut Context<Hub>) -> Div {
+    // 列表限高跟项数走：一项约 29.5px（dropdown_option 的 py6 + 12.5px 字），加 1px 间隙和浮层的 5px 上下内边距。
+    // 原来写死 260 会让思考强度第 9 项（Ultra）掉到滚动区外，而 Tauri 是原生 <select>、一屏全列（v5 审图 24）。
+    let list_max_h = (options.len() as f32 * 30.0 + 16.0).min(380.0);
     let mut list = div().flex().flex_col().gap(px(1.));
     let accent: Hsla = rgb(0x8b7ec8).into();
     for (i, (label, selected, act)) in options.into_iter().enumerate() {
@@ -1496,7 +1502,7 @@ fn select_field(key: &'static str, title: &'static str, width: f32, text: String
                 cx.notify();
             }))
             .child(div().flex_1().min_w_0().truncate().child(text)).child(div().flex_none().text_size(px(12.)).text_color(rgb(FAINT)).child(if open { "⌃" } else { "⌄" })))
-        .when(open, |d| d.child(ui::dropdown_overlay(SharedString::from(format!("{key}-list")), 56., width, 260., list.into_any_element())))
+        .when(open, |d| d.child(ui::dropdown_overlay(SharedString::from(format!("{key}-list")), 56., width, list_max_h, list.into_any_element())))
 }
 
 /// 模型 / 思考强度浮层（main.ts 的 renderLiveSettings，theme.css 三列网格：设置哪位成员 / 提供商 + 模型 / Hermes profile + 思考强度 / 底栏）。

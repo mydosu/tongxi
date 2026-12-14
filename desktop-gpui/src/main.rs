@@ -1976,6 +1976,8 @@ impl Hub {
                 attachment_room: Some(room.chat.clone()),
                 pending_attachments: self.staged_for(&room.chat).to_vec(),
                 messages,
+                // HUD 就是主窗口那颗 composer（src/project_agent_view.ts:9 的 placeholder）。
+                placeholder: format!("发消息给 {name}…"),
             };
         }
 
@@ -2023,6 +2025,8 @@ impl Hub {
                 attachment_room: brain_chat.clone(),
                 pending_attachments: brain_chat.as_deref().map(|r| self.staged_for(r).to_vec()).unwrap_or_default(),
                 messages,
+                // 项目群 → main.ts:2070 的 detail.project 分支。
+                placeholder: "描述目标、讨论方案，或让项目组推进实现…".into(),
             };
         }
 
@@ -2074,6 +2078,12 @@ impl Hub {
                 attachment_room: Some(chat.conversation.clone()),
                 pending_attachments: self.staged_for(&chat.conversation).to_vec(),
                 messages,
+                // main.ts:2070：归档 → 恢复提示，其余 → 常态提示。
+                placeholder: if detail.conversation.archived {
+                    "恢复会话后，可以继续记录。".into()
+                } else {
+                    "写下你的需求、问题，或今天的想法…".into()
+                },
             };
         }
 
@@ -2087,6 +2097,7 @@ impl Hub {
             attachment_room: None,
             pending_attachments: Vec::new(),
             messages: Vec::new(),
+            placeholder: "写下你的需求、问题，或今天的想法…".into(),
         }
     }
 
