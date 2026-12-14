@@ -6,6 +6,7 @@ use gpui_kit::SharedString;
 
 use crate::types::{ConversationDetail, RunSnapshot, RunToolEvent, RuntimeSnapshot};
 
+#[derive(Clone, Debug)]
 pub struct Attachment { pub name: SharedString, pub path: PathBuf, pub kb: u64, pub image: bool }
 
 /// 一条记录（agent_timeline.ts 的 AgentEntry，加上画的时候要用的东西）。

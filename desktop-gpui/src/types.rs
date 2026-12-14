@@ -247,3 +247,8 @@ pub struct Background { pub id: String, pub name: String, pub mode: String, pub 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct PendingChatQuestion { pub kind: Option<String>, pub id: String, pub conversation_id: String, pub agent_id: String, pub group_id: Option<String> }
+
+/// discussion-state 事件的 payload：`{ revision, discussion }`（只用到 discussion）。
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DiscussionEvent { pub revision: u64, pub discussion: Discussion }

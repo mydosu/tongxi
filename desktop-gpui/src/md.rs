@@ -113,16 +113,21 @@ fn rich(lines: &[String], size: f32, line_height: f32, color: Hsla) -> Paragraph
 
 /// 排一段正文。size/line：成员回复 15px / 28.5px；发给成员的（派活、交回）14px / 25.9px。列表、代码块各自固定。
 pub fn render(blocks: &[Block], id: u64, size: f32, line: f32, color: Hsla) -> Div {
+    render_with(blocks, id, size, line, color, 14.)
+}
+
+/// 同上，段落下边距可调：.agent-turn-text p 是 14，.bubble.markdown p 是 10。
+pub fn render_with(blocks: &[Block], id: u64, size: f32, line: f32, color: Hsla, paragraph_bottom: f32) -> Div {
     let n = blocks.len();
     div().flex().flex_col().w_full().children(blocks.iter().enumerate().map(|(i, b)| {
         let (first, last) = (i == 0, i + 1 == n);
         // 首尾块不要外边距（网页里 :first-child / :last-child 也是 0）。
         let m = |d: Div, top: f32, bottom: f32| d.mt(px(if first { 0. } else { top })).mb(px(if last { 0. } else { bottom }));
         match b {
-            Block::Para(lines) => m(div().child(rich(lines, size, line, color)), 0., 14.).into_any_element(),
+            Block::Para(lines) => m(div().child(rich(lines, size, line, color)), 0., paragraph_bottom).into_any_element(),
             Block::Heading(t) => m(div().child(rich(std::slice::from_ref(t), 16., 29.6, color).weight(FontWeight::SEMIBOLD)), 20., 10.).into_any_element(),
             Block::Quote(t) => m(div().pl(px(14.)).border_l_2().border_color(rgb(0xe0e5ed)).child(rich(std::slice::from_ref(t), size, line, rgb(0x8390a1).into())), 10., 10.).into_any_element(),
-            Block::Code(code) => m(div().child(div().id(("pre", id * 1000 + i as u64)).overflow_x_scroll().px(px(15.)).py(px(13.)).rounded(px(7.)).bg(rgba(0xf6f5fcd9))
+            Block::Code(code) => m(div().child(div().id(("pre", id.wrapping_mul(1000).wrapping_add(i as u64))).overflow_x_scroll().px(px(15.)).py(px(13.)).rounded(px(7.)).bg(rgba(0xf6f5fcd9))
                 // pre 13px、行高 1.7；里面的 code 也吃到 `.agent-turn-text code { font: .9em … }`，字是 11.7px，行高仍是 pre 的 22.1。
                 .font_family(MONO).text_size(px(11.7)).line_height(px(22.1)).text_color(rgb(0x57677b)).whitespace_nowrap()
                 .child(code.clone())), 12., 12.).into_any_element(),

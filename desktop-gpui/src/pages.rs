@@ -41,16 +41,12 @@ pub fn services(_hub: &mut Hub, narrow: bool, _cx: &mut Context<Hub>) -> Div {
         .child(message_page("", "这一页正在迁移".into()))
 }
 
-/// 团队对话（main.ts 的 renderTeamFeed）。
-pub fn team(hub: &mut Hub, narrow: bool, _window: &mut Window, cx: &mut Context<Hub>) -> Div {
-    let title = hub.detail.as_ref().map(|d| d.conversation.title.clone()).unwrap_or_default();
-    placeholder(hub, narrow, title, "团队对话".into(), cx)
+/// 团队对话（main.ts 的 renderTeamFeed / syncProjectTeamTimeline）。
+pub fn team(hub: &mut Hub, narrow: bool, window: &mut Window, cx: &mut Context<Hub>) -> Div {
+    crate::team::page(hub, narrow, window, cx)
 }
 
 /// 私聊 / 群聊（main.ts 的 renderChat）。
-pub fn chat(hub: &mut Hub, narrow: bool, _window: &mut Window, _cx: &mut Context<Hub>) -> Div {
-    let title = hub.detail.as_ref().map(|d| d.conversation.title.clone()).unwrap_or_default();
-    div().flex_1().min_w_0().h_full().flex().flex_col()
-        .child(page_header(narrow, title_block(title, ""), div()))
-        .child(message_page("", "这一页正在迁移".into()))
+pub fn chat(hub: &mut Hub, narrow: bool, window: &mut Window, cx: &mut Context<Hub>) -> Div {
+    crate::chat::page(hub, narrow, window, cx)
 }
