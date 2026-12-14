@@ -1,0 +1,1979 @@
+//! 计划流程图：照 src/plan_layout.ts + src/project_brain_jobs.ts (planFlow / stepDetail / bindPlanFlow) 实现。
+//! 包含纯 Rust 分层拓扑布局 + 正交总线/轨道走线算法、可拖拽缩放画布、状态筛选、链路高亮与步骤详情卡。
+
+use std::{
+    cell::Cell,
+    collections::{HashMap, HashSet},
+    rc::Rc,
+};
+
+use gpui_kit::{prelude::FluentBuilder as _, *};
+
+use crate::{
+    types::{BrainJob, BrainOverview, PlanStep},
+    ui::{text_button, ACCENT2, INK},
+    Hub,
+};
+
+pub const NODE_W: f32 = 170.0;
+pub const NODE_H: f32 = 84.0;
+pub const GAP_X: f32 = 40.0;
+pub const GAP_Y: f32 = 14.0;
+
+const TRACK: f32 = 10.0;
+const PAD: f32 = 18.0;
+const RADIUS: f32 = 6.0;
+const PORT_GAP: f32 = 12.0;
+const PORT_EDGE: f32 = 14.0;
+const SEP: f32 = 8.0;
+const EPS: f32 = 0.5;
+const CORRIDOR_H: f32 = 18.0;
+
+pub const ZOOM_STEPS: [f32; 9] = [0.4, 0.5, 0.6, 0.75, 0.9, 1.0, 1.25, 1.5, 2.0];
+pub const ZOOM_MIN: f32 = ZOOM_STEPS[0];
+pub const ZOOM_MAX: f32 = ZOOM_STEPS[ZOOM_STEPS.len() - 1];
+
+#[derive(Clone, Debug)]
+pub struct LayoutNode {
+    pub id: String,
+    pub w: f32,
+    pub h: f32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Pos {
+    pub x: f32,
+    pub y: f32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum PathSeg {
+    MoveTo(f32, f32),
+    LineTo(f32, f32),
+    /// (ctrl_x, ctrl_y, to_x, to_y)
+    QuadTo(f32, f32, f32, f32),
+}
+
+#[derive(Clone, Debug)]
+pub struct RoutedEdge {
+    pub from: String,
+    pub to: String,
+    pub segments: Vec<PathSeg>,
+    pub end_x: f32,
+    pub end_y: f32,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct PlanLayout {
+    pub width: f32,
+    pub height: f32,
+    pub at: HashMap<String, Pos>,
+    pub edges: Vec<RoutedEdge>,
+}
+
+#[derive(Clone, Debug)]
+struct Net {
+    lefts: Vec<f32>,
+    rights: Vec<f32>,
+    lo: f32,
+    hi: f32,
+    track: isize,
+}
+
+impl Net {
+    fn vertical(&self) -> bool {
+        self.hi - self.lo > EPS
+    }
+}
+
+fn crossings(a: &Net, b: &Net) -> usize {
+    let inside = |y: f32, net: &Net| net.vertical() && y >= net.lo - EPS && y <= net.hi + EPS;
+    let bl = b.lefts.iter().filter(|&&y| inside(y, a)).count();
+    let ar = a.rights.iter().filter(|&&y| inside(y, b)).count();
+    bl + ar
+}
+
+fn arrange(nets: &mut [Net]) -> usize {
+    let n = nets.len();
+    if n == 0 {
+        return 0;
+    }
+    let cost: Vec<Vec<usize>> = (0..n)
+        .map(|a| (0..n).map(|b| if a == b { 0 } else { crossings(&nets[a], &nets[b]) }).collect())
+        .collect();
+    let placed = |seq: &[usize], item: usize| -> (usize, usize) {
+        let mut best = 0;
+        let mut least = usize::MAX;
+        for at in 0..=seq.len() {
+            let mut sum = 0;
+            for (k, &other) in seq.iter().enumerate() {
+                sum += if k < at { cost[other][item] } else { cost[item][other] };
+            }
+            if sum < least {
+                least = sum;
+                best = at;
+            }
+        }
+        (best, least)
+    };
+    let mut order: Vec<usize> = (0..n).collect();
+    order.sort_by(|&a, &b| {
+        (nets[b].hi - nets[b].lo)
+            .partial_cmp(&(nets[a].hi - nets[a].lo))
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+    let mut seq = Vec::with_capacity(n);
+    for item in order {
+        let (at, _) = placed(&seq, item);
+        seq.insert(at, item);
+    }
+    for _pass in 0..8 {
+        let mut moved = false;
+        for k in 0..n {
+            let item = seq[k];
+            let mut rest: Vec<usize> = seq.iter().copied().filter(|&o| o != item).collect();
+            let mut now = 0;
+            for (m, &other) in seq.iter().enumerate() {
+                if m != k {
+                    now += if m < k { cost[other][item] } else { cost[item][other] };
+                }
+            }
+            let (at, least) = placed(&rest, item);
+            if least < now {
+                rest.insert(at, item);
+                seq = rest;
+                moved = true;
+            }
+        }
+        if !moved {
+            break;
+        }
+    }
+    for k in 0..n {
+        let idx = seq[k];
+        if !nets[idx].vertical() {
+            continue;
+        }
+        let mut track = 0isize;
+        for m in 0..k {
+            let other_idx = seq[m];
+            if nets[other_idx].vertical()
+                && nets[idx].lo - SEP <= nets[other_idx].hi
+                && nets[other_idx].lo - SEP <= nets[idx].hi
+            {
+                track = track.max(nets[other_idx].track + 1);
+            }
+        }
+        nets[idx].track = track;
+    }
+    nets.iter().map(|net| (net.track + 1).max(0) as usize).max().unwrap_or(0)
+}
+
+fn rounded_segments(points: &[(f32, f32)]) -> Vec<PathSeg> {
+    if points.is_empty() {
+        return Vec::new();
+    }
+    let round = |v: f32| (v * 10.0).round() / 10.0;
+    let mut kept = Vec::with_capacity(points.len());
+    for (i, &pt) in points.iter().enumerate() {
+        if i == 0 || i == points.len() - 1 {
+            kept.push(pt);
+            continue;
+        }
+        let (px, py) = points[i - 1];
+        let (nx, ny) = points[i + 1];
+        if (pt.0 - px).abs() < EPS && (pt.1 - py).abs() < EPS {
+            continue;
+        }
+        let col_x = (px - pt.0).abs() < EPS && (nx - pt.0).abs() < EPS;
+        let col_y = (py - pt.1).abs() < EPS && (ny - pt.1).abs() < EPS;
+        if !(col_x || col_y) {
+            kept.push(pt);
+        }
+    }
+    let mut segs = Vec::with_capacity(kept.len() * 2);
+    segs.push(PathSeg::MoveTo(round(kept[0].0), round(kept[0].1)));
+    for i in 1..kept.len().saturating_sub(1) {
+        let (x0, y0) = kept[i - 1];
+        let (x, y) = kept[i];
+        let (x1, y1) = kept[i + 1];
+        let before = (x - x0).hypot(y - y0);
+        let after = (x1 - x).hypot(y1 - y);
+        let r = RADIUS.min(before / 2.0).min(after / 2.0);
+        if r < EPS {
+            segs.push(PathSeg::LineTo(round(x), round(y)));
+            continue;
+        }
+        let sx = x + (x0 - x) / before * r;
+        let sy = y + (y0 - y) / before * r;
+        let ex = x + (x1 - x) / after * r;
+        let ey = y + (y1 - y) / after * r;
+        segs.push(PathSeg::LineTo(round(sx), round(sy)));
+        segs.push(PathSeg::QuadTo(round(x), round(y), round(ex), round(ey)));
+    }
+    let &(lx, ly) = kept.last().unwrap();
+    segs.push(PathSeg::LineTo(round(lx), round(ly)));
+    segs
+}
+
+/// 分层拓扑布局 + 正交总线/轨道走线（对应 src/plan_layout.ts layoutPlan）。
+pub fn layout_plan(nodes: &[LayoutNode], edges: &[(String, String)], gap_node: f32, gap_rank: f32) -> PlanLayout {
+    let n = nodes.len();
+    if n == 0 {
+        return PlanLayout::default();
+    }
+    let id_to_idx: HashMap<&str, usize> = nodes.iter().enumerate().map(|(i, n)| (n.id.as_str(), i)).collect();
+
+    // 过滤自环与悬空边，并去重
+    let mut raw_edges: Vec<(usize, usize)> = Vec::new();
+    let mut edge_seen: HashSet<(usize, usize)> = HashSet::new();
+    for (from, to) in edges {
+        let (Some(&u), Some(&v)) = (id_to_idx.get(from.as_str()), id_to_idx.get(to.as_str())) else {
+            continue;
+        };
+        if u == v || !edge_seen.insert((u, v)) {
+            continue;
+        }
+        raw_edges.push((u, v));
+    }
+
+    // DFS 去环，保留 DAG 边与拓扑序
+    let mut adj: Vec<Vec<usize>> = vec![Vec::new(); n];
+    for &(u, v) in &raw_edges {
+        adj[u].push(v);
+    }
+    let mut state = vec![0u8; n]; // 0 unvisited, 1 visiting, 2 done
+    let mut back_edges: HashSet<(usize, usize)> = HashSet::new();
+    let mut post_order: Vec<usize> = Vec::with_capacity(n);
+    fn dfs(
+        u: usize,
+        adj: &[Vec<usize>],
+        state: &mut [u8],
+        back: &mut HashSet<(usize, usize)>,
+        post: &mut Vec<usize>,
+    ) {
+        state[u] = 1;
+        for &v in &adj[u] {
+            if state[v] == 1 {
+                back.insert((u, v));
+            } else if state[v] == 0 {
+                dfs(v, adj, state, back, post);
+            }
+        }
+        state[u] = 2;
+        post.push(u);
+    }
+    for i in 0..n {
+        if state[i] == 0 {
+            dfs(i, &adj, &mut state, &mut back_edges, &mut post_order);
+        }
+    }
+    post_order.reverse();
+
+    let dag_edges: Vec<(usize, usize)> = raw_edges.iter().copied().filter(|e| !back_edges.contains(e)).collect();
+    let mut dag_adj: Vec<Vec<usize>> = vec![Vec::new(); n];
+    for &(u, v) in &dag_edges {
+        dag_adj[u].push(v);
+    }
+
+    // 最长路径分层 + 尽量把前置拉近直接下游
+    let mut rank = vec![0usize; n];
+    for &u in &post_order {
+        for &v in &dag_adj[u] {
+            rank[v] = rank[v].max(rank[u] + 1);
+        }
+    }
+    for &u in post_order.iter().rev() {
+        if let Some(min_succ) = dag_adj[u].iter().map(|&v| rank[v]).min() {
+            if min_succ > rank[u] + 1 && !dag_edges.iter().any(|&(_, to)| to == u) {
+                rank[u] = min_succ - 1;
+            }
+        }
+    }
+
+    let max_rank = rank.iter().copied().max().unwrap_or(0);
+    let num_cols = max_rank + 1;
+
+    // 项：真节点或跨列长边的通道虚拟点
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+    enum Item {
+        Real(usize),
+        Dummy(usize, usize), // (dag_edge_idx, col)
+    }
+    impl Item {
+        fn height(self, nodes: &[LayoutNode]) -> f32 {
+            match self {
+                Item::Real(i) => nodes[i].h,
+                Item::Dummy(_, _) => CORRIDOR_H,
+            }
+        }
+    }
+
+    let mut cols: Vec<Vec<Item>> = vec![Vec::new(); num_cols];
+    for i in 0..n {
+        cols[rank[i]].push(Item::Real(i));
+    }
+    // 为跨列边插入虚拟通道点
+    let mut edge_dummies: Vec<Vec<(usize, Item)>> = vec![Vec::new(); dag_edges.len()];
+    for (ei, &(u, v)) in dag_edges.iter().enumerate() {
+        if rank[v] > rank[u] + 1 {
+            for c in (rank[u] + 1)..rank[v] {
+                let d = Item::Dummy(ei, c);
+                cols[c].push(d);
+                edge_dummies[ei].push((c, d));
+            }
+        }
+    }
+
+    // 建邻接表（跨列按相邻列拆段）
+    let mut prev_of: HashMap<Item, Vec<Item>> = HashMap::new();
+    let mut next_of: HashMap<Item, Vec<Item>> = HashMap::new();
+    for (ei, &(u, v)) in dag_edges.iter().enumerate() {
+        let mut chain = Vec::new();
+        chain.push(Item::Real(u));
+        for &(_, d) in &edge_dummies[ei] {
+            chain.push(d);
+        }
+        chain.push(Item::Real(v));
+        for w in chain.windows(2) {
+            next_of.entry(w[0]).or_default().push(w[1]);
+            prev_of.entry(w[1]).or_default().push(w[0]);
+        }
+    }
+
+    // 重心法减少列内交叉（往返 6 轮）
+    for _ in 0..6 {
+        for c in 1..num_cols {
+            let pos_prev: HashMap<Item, usize> = cols[c - 1].iter().enumerate().map(|(i, &it)| (it, i)).collect();
+            let orig: HashMap<Item, usize> = cols[c].iter().enumerate().map(|(i, &it)| (it, i)).collect();
+            cols[c].sort_by(|a, b| {
+                let bary = |it: &Item| -> f32 {
+                    let ps: Vec<usize> = prev_of
+                        .get(it)
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|p| pos_prev.get(p).copied())
+                        .collect();
+                    if ps.is_empty() {
+                        orig[it] as f32
+                    } else {
+                        ps.iter().sum::<usize>() as f32 / ps.len() as f32
+                    }
+                };
+                bary(a).partial_cmp(&bary(b)).unwrap_or(std::cmp::Ordering::Equal).then_with(|| orig[a].cmp(&orig[b]))
+            });
+        }
+        for c in (0..num_cols.saturating_sub(1)).rev() {
+            let pos_next: HashMap<Item, usize> = cols[c + 1].iter().enumerate().map(|(i, &it)| (it, i)).collect();
+            let orig: HashMap<Item, usize> = cols[c].iter().enumerate().map(|(i, &it)| (it, i)).collect();
+            cols[c].sort_by(|a, b| {
+                let bary = |it: &Item| -> f32 {
+                    let ns: Vec<usize> = next_of
+                        .get(it)
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|nx| pos_next.get(nx).copied())
+                        .collect();
+                    if ns.is_empty() {
+                        orig[it] as f32
+                    } else {
+                        ns.iter().sum::<usize>() as f32 / ns.len() as f32
+                    }
+                };
+                bary(a).partial_cmp(&bary(b)).unwrap_or(std::cmp::Ordering::Equal).then_with(|| orig[a].cmp(&orig[b]))
+            });
+        }
+    }
+
+    // Y 坐标初始化（每列居中叠放）+ 邻接对齐松弛
+    let col_total_h: Vec<f32> = cols
+        .iter()
+        .map(|col| {
+            let sum: f32 = col.iter().map(|it| it.height(nodes)).sum();
+            sum + gap_node * col.len().saturating_sub(1) as f32
+        })
+        .collect();
+    let max_col_h = col_total_h.iter().copied().fold(0.0f32, f32::max);
+
+    let mut centre_y: HashMap<Item, f32> = HashMap::new();
+    for (c, col) in cols.iter().enumerate() {
+        let mut y = (max_col_h - col_total_h[c]) / 2.0;
+        for &it in col {
+            let h = it.height(nodes);
+            centre_y.insert(it, y + h / 2.0);
+            y += h + gap_node;
+        }
+    }
+    // 对齐松弛：把节点往邻居平均 Y 拉近并保持列内不重叠
+    let relax_col = |col: &[Item], cy: &mut HashMap<Item, f32>, neighbors: &HashMap<Item, Vec<Item>>| {
+        let mut desired: Vec<f32> = col
+            .iter()
+            .map(|it| {
+                let ys: Vec<f32> = neighbors.get(it).into_iter().flatten().filter_map(|nb| cy.get(nb).copied()).collect();
+                if ys.is_empty() {
+                    cy[it]
+                } else {
+                    ys.iter().sum::<f32>() / ys.len() as f32
+                }
+            })
+            .collect();
+        for i in 1..col.len() {
+            let min_y = desired[i - 1] + col[i - 1].height(nodes) / 2.0 + gap_node + col[i].height(nodes) / 2.0;
+            if desired[i] < min_y {
+                desired[i] = min_y;
+            }
+        }
+        for i in (0..col.len().saturating_sub(1)).rev() {
+            let max_y = desired[i + 1] - col[i + 1].height(nodes) / 2.0 - gap_node - col[i].height(nodes) / 2.0;
+            if desired[i] > max_y {
+                desired[i] = max_y;
+            }
+        }
+        for (i, &it) in col.iter().enumerate() {
+            cy.insert(it, desired[i]);
+        }
+    };
+    for _ in 0..4 {
+        for c in 1..num_cols {
+            relax_col(&cols[c], &mut centre_y, &prev_of);
+        }
+        for c in (0..num_cols.saturating_sub(1)).rev() {
+            relax_col(&cols[c], &mut centre_y, &next_of);
+        }
+    }
+    // 归一化使最顶上边界 >= 0
+    let min_top = cols
+        .iter()
+        .flatten()
+        .map(|&it| centre_y[&it] - it.height(nodes) / 2.0)
+        .fold(f32::INFINITY, f32::min);
+    if min_top.is_finite() {
+        for val in centre_y.values_mut() {
+            *val -= min_top;
+        }
+    }
+
+    let wide: Vec<f32> = cols
+        .iter()
+        .map(|col| {
+            col.iter()
+                .filter_map(|it| match it {
+                    Item::Real(i) => Some(nodes[*i].w),
+                    Item::Dummy(_, _) => None,
+                })
+                .fold(0.0f32, f32::max)
+        })
+        .collect();
+
+    struct Route {
+        from: usize,
+        to: usize,
+        first: usize,
+        last: usize,
+        corridor: HashMap<usize, f32>,
+        port: f32,
+        net_refs: Vec<(usize, usize)>, // (gutter_idx, net_idx_in_gutter)
+    }
+
+    let mut routes: Vec<Route> = Vec::new();
+    for (ei, &(u, v)) in dag_edges.iter().enumerate() {
+        let first = rank[u];
+        let last = rank[v];
+        if last <= first {
+            continue;
+        }
+        let mut corridor = HashMap::new();
+        for c in (first + 1)..last {
+            let cy = centre_y[&Item::Dummy(ei, c)];
+            corridor.insert(c, cy);
+        }
+        routes.push(Route {
+            from: u,
+            to: v,
+            first,
+            last,
+            corridor,
+            port: centre_y[&Item::Real(v)],
+            net_refs: Vec::new(),
+        });
+    }
+
+    // 入口排序与间距分配（PORT_EDGE / PORT_GAP）
+    let arrival = |r: &Route| -> f32 {
+        if r.last - 1 == r.first {
+            centre_y[&Item::Real(r.from)]
+        } else {
+            r.corridor[&(r.last - 1)]
+        }
+    };
+    for node_idx in 0..n {
+        let mut incoming: Vec<usize> = (0..routes.len()).filter(|&ri| routes[ri].to == node_idx).collect();
+        if incoming.is_empty() {
+            continue;
+        }
+        incoming.sort_by(|&a, &b| {
+            arrival(&routes[a])
+                .partial_cmp(&arrival(&routes[b]))
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| {
+                    centre_y[&Item::Real(routes[a].from)]
+                        .partial_cmp(&centre_y[&Item::Real(routes[b].from)])
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                })
+        });
+        let cy = centre_y[&Item::Real(node_idx)];
+        let top = cy - nodes[node_idx].h / 2.0 + PORT_EDGE;
+        let bottom = cy + nodes[node_idx].h / 2.0 - PORT_EDGE;
+        let step = if incoming.len() > 1 {
+            PORT_GAP.min((bottom - top).max(0.0) / (incoming.len() - 1) as f32)
+        } else {
+            0.0
+        };
+        let mut ports: Vec<f32> = incoming
+            .iter()
+            .map(|&ri| arrival(&routes[ri]).max(top).min(bottom))
+            .collect();
+        for i in 1..ports.len() {
+            ports[i] = ports[i].max(ports[i - 1] + step);
+        }
+        for i in (0..ports.len()).rev() {
+            let cap = if i == ports.len() - 1 { bottom } else { ports[i + 1] - step };
+            ports[i] = ports[i].min(cap);
+        }
+        for (k, &ri) in incoming.iter().enumerate() {
+            routes[ri].port = ports[k];
+        }
+    }
+
+    // 每个空当里的竖线段；同一步出线合成一根总线
+    let mut gutters: Vec<Vec<Net>> = vec![Vec::new(); num_cols.saturating_sub(1)];
+    let mut buses: HashMap<usize, usize> = HashMap::new(); // from -> net_idx in gutters[first]
+    for route in &mut routes {
+        for g in route.first..route.last {
+            let left = if g == route.first {
+                centre_y[&Item::Real(route.from)]
+            } else {
+                route.corridor[&g]
+            };
+            let right = if g == route.last - 1 {
+                route.port
+            } else {
+                route.corridor[&(g + 1)]
+            };
+            let net_idx = if g == route.first {
+                if let Some(&idx) = buses.get(&route.from) {
+                    idx
+                } else {
+                    let idx = gutters[g].len();
+                    gutters[g].push(Net { lefts: vec![left], rights: Vec::new(), lo: left, hi: left, track: -1 });
+                    buses.insert(route.from, idx);
+                    idx
+                }
+            } else {
+                let idx = gutters[g].len();
+                gutters[g].push(Net { lefts: vec![left], rights: Vec::new(), lo: left, hi: left, track: -1 });
+                idx
+            };
+            let net = &mut gutters[g][net_idx];
+            net.rights.push(right);
+            net.lo = net.lo.min(right);
+            net.hi = net.hi.max(right);
+            route.net_refs.push((g, net_idx));
+        }
+    }
+
+    let widths: Vec<f32> = gutters
+        .iter_mut()
+        .map(|nets| {
+            let tracks = arrange(nets);
+            if tracks > 0 {
+                gap_rank.max(2.0 * PAD + (tracks - 1) as f32 * TRACK)
+            } else {
+                gap_rank
+            }
+        })
+        .collect();
+
+    let mut lefts = Vec::with_capacity(num_cols);
+    for c in 0..num_cols {
+        lefts.push(if c == 0 { 0.0 } else { lefts[c - 1] + wide[c - 1] + widths[c - 1] });
+    }
+
+    let gutter_tracks: Vec<usize> = gutters
+        .iter()
+        .map(|nets| nets.iter().map(|n| (n.track + 1).max(0) as usize).max().unwrap_or(0))
+        .collect();
+
+    let track_x = |g: usize, net_idx: usize| -> f32 {
+        let tracks = gutter_tracks[g];
+        let start = lefts[g] + wide[g] + (widths[g] - tracks.saturating_sub(1) as f32 * TRACK) / 2.0;
+        start + gutters[g][net_idx].track.max(0) as f32 * TRACK
+    };
+
+    let mut at: HashMap<String, Pos> = HashMap::with_capacity(n);
+    let mut at_idx: Vec<Pos> = Vec::with_capacity(n);
+    for i in 0..n {
+        let c = rank[i];
+        let pos = Pos {
+            x: lefts[c] + (wide[c] - nodes[i].w) / 2.0,
+            y: centre_y[&Item::Real(i)] - nodes[i].h / 2.0,
+        };
+        at.insert(nodes[i].id.clone(), pos);
+        at_idx.push(pos);
+    }
+
+    let mut bottom = at_idx
+        .iter()
+        .enumerate()
+        .map(|(i, p)| p.y + nodes[i].h)
+        .fold(0.0f32, f32::max);
+
+    let mut routed_edges = Vec::with_capacity(routes.len());
+    for route in &routes {
+        let source = at_idx[route.from];
+        let target = at_idx[route.to];
+        let mut pts = Vec::new();
+        pts.push((source.x + nodes[route.from].w, centre_y[&Item::Real(route.from)]));
+        for (k, &(g, net_idx)) in route.net_refs.iter().enumerate() {
+            let left = if k == 0 {
+                centre_y[&Item::Real(route.from)]
+            } else {
+                route.corridor[&g]
+            };
+            let right = if g == route.last - 1 {
+                route.port
+            } else {
+                route.corridor[&(g + 1)]
+            };
+            if !gutters[g][net_idx].vertical() {
+                continue;
+            }
+            let x = track_x(g, net_idx);
+            pts.push((x, left));
+            pts.push((x, right));
+        }
+        let end_x = target.x - 1.0;
+        let end_y = route.port;
+        pts.push((end_x, end_y));
+        for &(_, y) in &pts {
+            bottom = bottom.max(y);
+        }
+        routed_edges.push(RoutedEdge {
+            from: nodes[route.from].id.clone(),
+            to: nodes[route.to].id.clone(),
+            segments: rounded_segments(&pts),
+            end_x,
+            end_y,
+        });
+    }
+
+    let width = if lefts.is_empty() {
+        0.0
+    } else {
+        lefts[num_cols - 1] + wide[num_cols - 1]
+    };
+
+    PlanLayout {
+        width,
+        height: (bottom + 4.0).ceil(),
+        at,
+        edges: routed_edges,
+    }
+}
+
+// ---------------- 状态、视图与交互 ----------------
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ViewMode {
+    Auto,
+    Fit,
+    Manual,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct DragState {
+    start_x: f32,
+    start_y: f32,
+    start_pan_x: f32,
+    start_pan_y: f32,
+    moved: bool,
+}
+
+pub struct PlanGraphState {
+    pub filter: String,
+    pub pick: Option<i64>,
+    pub show_history: Option<i64>,
+    pub history_open: bool,
+    pub hovered: Option<i64>,
+    pub view_key: String,
+    pub mode: ViewMode,
+    pub scale: f32,
+    pub pan_x: f32,
+    pub pan_y: f32,
+    pub stage_bounds: Rc<Cell<Bounds<Pixels>>>,
+    pub drag: Option<DragState>,
+    pub suppress_click: bool,
+}
+
+impl Default for PlanGraphState {
+    fn default() -> Self {
+        Self {
+            filter: String::new(),
+            pick: None,
+            show_history: None,
+            history_open: false,
+            hovered: None,
+            view_key: String::new(),
+            mode: ViewMode::Auto,
+            scale: 1.0,
+            pan_x: 0.0,
+            pan_y: 0.0,
+            stage_bounds: Rc::new(Cell::new(Bounds::default())),
+            drag: None,
+            suppress_click: false,
+        }
+    }
+}
+
+/// 等用户答问题、或负责人就是用户的等待，都算「等你」（project_brain_jobs.ts stepKind）。
+pub fn step_kind(step: &PlanStep) -> &str {
+    if step.status == "waiting" && (step.wait_key.is_some() || step.owner.as_deref() == Some("你")) {
+        "you"
+    } else {
+        step.status.as_str()
+    }
+}
+
+pub fn step_look(kind: &str) -> (&'static str, &'static str, u32) {
+    match kind {
+        "doing" => ("●", "进行中", 0x4a9f7bff),
+        "review" => ("◐", "待审核", 0x6c86b6ff),
+        "you" => ("⏸", "待你处理", 0xb5873aff),
+        "waiting" => ("⏸", "等待中", 0x7f86a3ff),
+        "done" => ("✓", "已完成", 0x7f74b4ff),
+        _ => ("○", "未开始", 0x666d8cff),
+    }
+}
+
+/// 不选分类时，做完又不卡任何没做完步骤的收起来；选「全部」或「已完成」或全做完时都摆出来。
+pub fn visible_steps<'a>(all: &'a [PlanStep], filter: &str) -> (Vec<&'a PlanStep>, usize) {
+    let all_done = !all.is_empty() && all.iter().all(|s| s.status == "done");
+    if filter == "all" || filter == "done" || all_done {
+        return (all.iter().collect(), 0);
+    }
+    let feeds = |id: i64| all.iter().any(|next| next.depends.contains(&id) && next.status != "done");
+    let mut visible = Vec::new();
+    let mut folded = 0usize;
+    for s in all {
+        if s.status == "done" && !feeds(s.id) {
+            folded += 1;
+        } else {
+            visible.push(s);
+        }
+    }
+    (visible, folded)
+}
+
+/// 阻塞数：后面还没做完的步骤，全都要等它。
+pub fn blocked_count(steps: &[PlanStep], id: i64) -> usize {
+    fn visit(steps: &[PlanStep], id: i64, seen: &mut HashSet<i64>) {
+        for next in steps {
+            if next.depends.contains(&id) && next.status != "done" && seen.insert(next.id) {
+                visit(steps, next.id, seen);
+            }
+        }
+    }
+    let mut seen = HashSet::new();
+    visit(steps, id, &mut seen);
+    seen.len()
+}
+
+fn trace_chain(edges: &[RoutedEdge], start: &str) -> (HashSet<String>, HashSet<(String, String)>) {
+    let mut nodes = HashSet::from([start.to_string()]);
+    let mut paths = HashSet::new();
+    for up in [true, false] {
+        let mut queue = vec![start.to_string()];
+        while let Some(id) = queue.pop() {
+            for edge in edges {
+                let matches = if up { edge.to == id } else { edge.from == id };
+                if matches {
+                    let next = if up { &edge.from } else { &edge.to };
+                    paths.insert((edge.from.clone(), edge.to.clone()));
+                    if nodes.insert(next.clone()) {
+                        queue.push(next.clone());
+                    }
+                }
+            }
+        }
+    }
+    (nodes, paths)
+}
+
+fn tint_tone(tone: u32, pct: f32, white_alpha: f32) -> Hsla {
+    let base: Hsla = rgba(tone).into();
+    crate::inquiries::mix_btn_white(base, pct, white_alpha)
+}
+
+impl Hub {
+    fn fit_scale_for(&self, graph_w: f32, graph_h: f32) -> f32 {
+        let b = self.brain_jobs.plan.stage_bounds.get();
+        let vw = f32::from(b.size.width).max(320.0);
+        let pad = 24.0;
+        let tall = 520.0;
+        let fits = (vw - pad).max(60.0) / graph_w.max(1.0);
+        let fits_h = (tall - pad).max(60.0) / graph_h.max(1.0);
+        fits.min(fits_h).min(1.0).max(ZOOM_MIN)
+    }
+
+    fn auto_scale_for(&self, graph_w: f32, graph_h: f32) -> f32 {
+        self.fit_scale_for(graph_w, graph_h).max(0.6)
+    }
+
+    fn zoom_at(&mut self, next_scale: f32, cursor_x: f32, cursor_y: f32, cx: &mut Context<Self>) {
+        let next = next_scale.clamp(ZOOM_MIN, ZOOM_MAX);
+        let old = self.brain_jobs.plan.scale.max(0.01);
+        let b = self.brain_jobs.plan.stage_bounds.get();
+        let lx = cursor_x - f32::from(b.origin.x);
+        let ly = cursor_y - f32::from(b.origin.y);
+        let gx = (lx - self.brain_jobs.plan.pan_x) / old;
+        let gy = (ly - self.brain_jobs.plan.pan_y) / old;
+        self.brain_jobs.plan.scale = next;
+        self.brain_jobs.plan.pan_x = lx - gx * next;
+        self.brain_jobs.plan.pan_y = ly - gy * next;
+        cx.notify();
+    }
+
+    fn zoom_center(&mut self, next_scale: f32, mode: ViewMode, graph_w: f32, graph_h: f32, cx: &mut Context<Self>) {
+        let next = next_scale.clamp(ZOOM_MIN, ZOOM_MAX);
+        self.brain_jobs.plan.mode = mode;
+        let b = self.brain_jobs.plan.stage_bounds.get();
+        let vw = f32::from(b.size.width).max(320.0);
+        let vh = f32::from(b.size.height).max(150.0);
+        if mode == ViewMode::Fit {
+            self.brain_jobs.plan.scale = next;
+            self.brain_jobs.plan.pan_x = ((vw - graph_w * next) / 2.0).max(12.0);
+            self.brain_jobs.plan.pan_y = ((vh - graph_h * next) / 2.0).max(12.0);
+            cx.notify();
+        } else {
+            let cx_pt = f32::from(b.origin.x) + vw / 2.0;
+            let cy_pt = f32::from(b.origin.y) + vh / 2.0;
+            self.zoom_at(next, cx_pt, cy_pt, cx);
+        }
+    }
+
+    /// 渲染计划流程图区块（对应 planSection + planFlow）。
+    pub fn render_plan_section(&mut self, overview: &BrainOverview, group: &str, cx: &mut Context<Self>) -> AnyElement {
+        let old = self
+            .brain_jobs
+            .plan
+            .show_history
+            .and_then(|id| overview.history.iter().find(|h| h.id == id));
+        let all_steps: &[PlanStep] = old.map(|h| h.steps.as_slice()).unwrap_or(&overview.steps);
+
+        let key = format!("{group}|{}", self.brain_jobs.plan.show_history.map_or(String::new(), |v| v.to_string()));
+        if self.brain_jobs.plan.view_key != key {
+            self.brain_jobs.plan.view_key = key;
+            self.brain_jobs.plan.mode = ViewMode::Auto;
+            self.brain_jobs.plan.pan_x = 12.0;
+            self.brain_jobs.plan.pan_y = 12.0;
+            self.brain_jobs.plan.hovered = None;
+        }
+
+        let has_history = !overview.history.is_empty();
+        if all_steps.is_empty() && !has_history {
+            return div().into_any_element();
+        }
+
+        let count_kind = |kind: &str| all_steps.iter().filter(|s| step_kind(s) == kind).count();
+        let glance = if all_steps.is_empty() {
+            "当前没有计划".to_string()
+        } else {
+            let mut parts = vec![format!("已完成 {}/{}", count_kind("done"), all_steps.len())];
+            let doing = count_kind("doing");
+            if doing > 0 {
+                parts.push(format!("进行中 {doing}"));
+            }
+            let you = count_kind("you");
+            if you > 0 {
+                parts.push(format!("待你处理 {you}"));
+            }
+            parts.join(" · ")
+        };
+
+        let is_open = self.brain_jobs.is_open("section|plan");
+        let leader = self.leader.clone();
+
+        // 历史计划选择器与删除旧计划按钮
+        let picker = has_history.then(|| {
+            let label = match old {
+                Some(h) => format!("{} 换下的计划（{} 步）", crate::brain_jobs::when(h.archived_at), h.steps.len()),
+                None => format!("当前计划（{} 步）", overview.steps.len()),
+            };
+            let drop_one = old.map(|h| {
+                self.armed_remove_button(
+                    group,
+                    "plans",
+                    vec![h.id.to_string()],
+                    "删了找不回，确认？",
+                    "删除这份",
+                    true,
+                    cx,
+                )
+            });
+            let drop_all = (old.is_some() && overview.history.len() > 1).then(|| {
+                let ids: Vec<String> = overview.history.iter().map(|h| h.id.to_string()).collect();
+                let prompt = format!("{} 份旧计划都删，找不回，确认？", ids.len());
+                self.armed_remove_button(group, "plans", ids, &prompt, "删除全部旧计划", true, cx)
+            });
+            let dropdown_open = self.brain_jobs.plan.history_open;
+            let history_items = overview.history.clone();
+            let current_count = overview.steps.len();
+            let current_show = self.brain_jobs.plan.show_history;
+
+            div()
+                .flex()
+                .items_center()
+                .gap(px(6.))
+                .relative()
+                .child(
+                    div()
+                        .id("plan-history-select")
+                        .max_w(px(260.))
+                        .h(px(28.))
+                        .px(px(10.))
+                        .rounded(px(8.))
+                        .border_1()
+                        .border_color(rgba(0xcdcde4cc))
+                        .bg(rgba(0xffffffd9))
+                        .flex()
+                        .items_center()
+                        .gap(px(6.))
+                        .text_size(px(12.))
+                        .text_color(rgb(0x44506a))
+                        .cursor_pointer()
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.brain_jobs.plan.history_open = !this.brain_jobs.plan.history_open;
+                            cx.notify();
+                        }))
+                        .child(div().flex_1().min_w_0().truncate().child(label))
+                        .child(div().text_color(rgba(ACCENT2)).text_size(px(10.)).child("▾")),
+                )
+                .when(dropdown_open, |d| {
+                    d.child(
+                        deferred(
+                            div()
+                                .id("plan-history-menu")
+                                .absolute()
+                                .top(px(32.))
+                                .left_0()
+                                .min_w(px(230.))
+                                .max_h(px(260.))
+                                .overflow_y_scroll()
+                                .p(px(5.))
+                                .rounded(px(12.))
+                                .border_1()
+                                .border_color(rgba(0xfffffff2))
+                                .bg(rgba(0xfbfbfffa))
+                                .shadow(vec![BoxShadow {
+                                    color: rgba(0x464a8238).into(),
+                                    offset: point(px(0.), px(12.)),
+                                    blur_radius: px(28.),
+                                    spread_radius: px(0.),
+                                    inset: false,
+                                }])
+                                .flex()
+                                .flex_col()
+                                .gap(px(2.))
+                                .child(
+                                    div()
+                                        .id("plan-hist-current")
+                                        .px(px(10.))
+                                        .py(px(6.))
+                                        .rounded(px(6.))
+                                        .text_size(px(12.))
+                                        .cursor_pointer()
+                                        .when(current_show.is_none(), |d| d.bg(rgba(0xa598d838)).font_weight(FontWeight::MEDIUM).text_color(rgba(INK)))
+                                        .when(current_show.is_some(), |d| d.text_color(rgb(0x4b5373)).hover(|d| d.bg(rgba(0xa598d824))))
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.brain_jobs.plan.show_history = None;
+                                            this.brain_jobs.plan.filter.clear();
+                                            this.brain_jobs.plan.pick = None;
+                                            this.brain_jobs.plan.history_open = false;
+                                            cx.notify();
+                                        }))
+                                        .child(format!("当前计划（{current_count} 步）")),
+                                )
+                                .children(history_items.into_iter().map(|h| {
+                                    let on = current_show == Some(h.id);
+                                    let hid = h.id;
+                                    div()
+                                        .id(SharedString::from(format!("plan-hist-{hid}")))
+                                        .px(px(10.))
+                                        .py(px(6.))
+                                        .rounded(px(6.))
+                                        .text_size(px(12.))
+                                        .cursor_pointer()
+                                        .when(on, |d| d.bg(rgba(0xa598d838)).font_weight(FontWeight::MEDIUM).text_color(rgba(INK)))
+                                        .when(!on, |d| d.text_color(rgb(0x4b5373)).hover(|d| d.bg(rgba(0xa598d824))))
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.brain_jobs.plan.show_history = Some(hid);
+                                            this.brain_jobs.plan.filter.clear();
+                                            this.brain_jobs.plan.pick = None;
+                                            this.brain_jobs.plan.history_open = false;
+                                            cx.notify();
+                                        }))
+                                        .child(format!("{} 换下的计划（{} 步）", crate::brain_jobs::when(h.archived_at), h.steps.len()))
+                                })),
+                        )
+                        .with_priority(2),
+                    )
+                })
+                .children(drop_one)
+                .children(drop_all)
+        });
+
+        let body = if all_steps.is_empty() {
+            div()
+                .pt(px(10.))
+                .flex()
+                .flex_col()
+                .gap(px(8.))
+                .children(picker)
+                .child(
+                    div()
+                        .py(px(22.))
+                        .px(px(4.))
+                        .text_size(px(13.))
+                        .text_color(rgb(0x666d8c))
+                        .child(format!("{}当前没有计划，可切换查看以前的计划。", crate::inquiries::ld(&leader, false, true))),
+                )
+                .into_any_element()
+        } else {
+            self.render_plan_flow(all_steps, &overview.jobs, group, picker, cx)
+        };
+
+        crate::brain_jobs::section_block("section|plan", "计划", glance, is_open, body, cx)
+    }
+
+    fn render_plan_flow(
+        &mut self,
+        all: &[PlanStep],
+        jobs: &[BrainJob],
+        group: &str,
+        picker: Option<Div>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let filter = self.brain_jobs.plan.filter.clone();
+        let (vis_refs, folded_count) = visible_steps(all, &filter);
+        let steps: Vec<PlanStep> = vis_refs.into_iter().cloned().collect();
+        let by_id: HashMap<i64, &PlanStep> = steps.iter().map(|s| (s.id, s)).collect();
+
+        let layout_nodes: Vec<LayoutNode> = steps
+            .iter()
+            .map(|s| LayoutNode { id: s.id.to_string(), w: NODE_W, h: NODE_H })
+            .collect();
+        let layout_edges: Vec<(String, String)> = steps
+            .iter()
+            .flat_map(|s| {
+                s.depends
+                    .iter()
+                    .filter(|id| by_id.contains_key(id))
+                    .map(move |id| (id.to_string(), s.id.to_string()))
+            })
+            .collect();
+        let layout = layout_plan(&layout_nodes, &layout_edges, GAP_Y, GAP_X);
+        let graph_w = layout.width.max(1.0);
+        let graph_h = layout.height.max(1.0);
+
+        let auto_scale = self.auto_scale_for(graph_w, graph_h);
+        let fit_scale = self.fit_scale_for(graph_w, graph_h);
+        let scale = match self.brain_jobs.plan.mode {
+            ViewMode::Auto => auto_scale,
+            ViewMode::Fit => fit_scale,
+            ViewMode::Manual => self.brain_jobs.plan.scale,
+        };
+        self.brain_jobs.plan.scale = scale;
+
+        let stage_h = (graph_h * auto_scale + 24.0).clamp(150.0, 520.0);
+        let b = self.brain_jobs.plan.stage_bounds.get();
+        let stage_w = f32::from(b.size.width);
+        if stage_w > 1.0 && self.brain_jobs.plan.mode != ViewMode::Manual {
+            // 居中（graph 小于视口时居中，大于时留 12px 边距）
+            self.brain_jobs.plan.pan_x = ((stage_w - graph_w * scale) / 2.0).max(12.0);
+            self.brain_jobs.plan.pan_y = ((stage_h - graph_h * scale) / 2.0).max(12.0);
+        }
+        let pan_x = self.brain_jobs.plan.pan_x;
+        let pan_y = self.brain_jobs.plan.pan_y;
+
+        // 筛选栏
+        let kinds = ["doing", "review", "you", "waiting", "todo", "done"];
+        let mut filter_pills: Vec<AnyElement> = Vec::new();
+        {
+            let on = filter == "all";
+            filter_pills.push(
+                div()
+                    .id("plan-filter-all")
+                    .px(px(11.))
+                    .py(px(3.))
+                    .rounded_full()
+                    .border_1()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .text_size(px(11.5))
+                    .cursor_pointer()
+                    .when(on, |d| d.bg(white()).border_color(rgba(0x3940578c)).text_color(rgba(INK)))
+                    .when(!on, |d| {
+                        d.bg(rgba(0x3940571a))
+                            .border_color(transparent_black())
+                            .text_color(rgba(INK))
+                            .hover(|d| d.bg(rgba(0x39405729)))
+                    })
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.brain_jobs.plan.filter = if this.brain_jobs.plan.filter == "all" { String::new() } else { "all".into() };
+                        cx.notify();
+                    }))
+                    .child(div().size(px(6.)).rounded_full().bg(rgba(ACCENT2)))
+                    .child(format!("全部 {}", all.len()))
+                    .into_any_element(),
+            );
+        }
+        for kind in kinds {
+            let count = all.iter().filter(|s| step_kind(s) == kind).count();
+            if count == 0 {
+                continue;
+            }
+            let (_, word, tone) = step_look(kind);
+            let on = filter == kind;
+            let k_str = kind.to_string();
+            filter_pills.push(
+                div()
+                    .id(SharedString::from(format!("plan-filter-{kind}")))
+                    .px(px(11.))
+                    .py(px(3.))
+                    .rounded_full()
+                    .border_1()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .text_size(px(11.5))
+                    .text_color(rgba(tone))
+                    .cursor_pointer()
+                    .when(on, |d| d.bg(white()).border_color(rgba((tone & 0xffffff00) | 0x8c)))
+                    .when(!on, |d| {
+                        d.bg(tint_tone(tone, 0.11, 0.5))
+                            .border_color(transparent_black())
+                            .hover(|d| d.bg(tint_tone(tone, 0.18, 0.7)))
+                    })
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.brain_jobs.plan.filter = if this.brain_jobs.plan.filter == k_str { String::new() } else { k_str.clone() };
+                        cx.notify();
+                    }))
+                    .child(div().size(px(6.)).rounded_full().bg(rgba(tone)))
+                    .child(format!("{word} {count}"))
+                    .into_any_element(),
+            );
+        }
+
+        // 缩放工具栏
+        let zoom_out_disabled = scale <= ZOOM_MIN + 1e-3;
+        let zoom_in_disabled = scale >= ZOOM_MAX - 1e-3;
+        let zoom_toolbar = div()
+            .ml_auto()
+            .p(px(2.))
+            .rounded_full()
+            .border_1()
+            .border_color(rgba(0xfffffff2))
+            .bg(rgba(0xffffff99))
+            .flex()
+            .items_center()
+            .gap(px(1.))
+            .child(
+                div()
+                    .id("plan-zoom-out")
+                    .min_w(px(24.))
+                    .h(px(24.))
+                    .px(px(6.))
+                    .rounded_full()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_size(px(15.))
+                    .text_color(rgb(0x666d8c))
+                    .when(zoom_out_disabled, |d| d.opacity(0.35))
+                    .when(!zoom_out_disabled, |d| {
+                        d.cursor_pointer().hover(|d| d.bg(rgba(0xa598d829)).text_color(rgba(ACCENT2))).on_click(cx.listener(move |this, _, _, cx| {
+                            let target = ZOOM_STEPS.iter().rev().copied().find(|&s| s < this.brain_jobs.plan.scale - 0.01).unwrap_or(ZOOM_MIN);
+                            this.zoom_center(target, ViewMode::Manual, graph_w, graph_h, cx);
+                        }))
+                    })
+                    .child("−"),
+            )
+            .child(
+                div()
+                    .id("plan-zoom-reset")
+                    .min_w(px(44.))
+                    .h(px(24.))
+                    .px(px(6.))
+                    .rounded_full()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_size(px(12.))
+                    .text_color(rgb(0x666d8c))
+                    .cursor_pointer()
+                    .hover(|d| d.bg(rgba(0xa598d829)).text_color(rgba(ACCENT2)))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.zoom_center(1.0, ViewMode::Manual, graph_w, graph_h, cx);
+                    }))
+                    .child(format!("{}%", (scale * 100.0).round() as i32)),
+            )
+            .child(
+                div()
+                    .id("plan-zoom-in")
+                    .min_w(px(24.))
+                    .h(px(24.))
+                    .px(px(6.))
+                    .rounded_full()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_size(px(15.))
+                    .text_color(rgb(0x666d8c))
+                    .when(zoom_in_disabled, |d| d.opacity(0.35))
+                    .when(!zoom_in_disabled, |d| {
+                        d.cursor_pointer().hover(|d| d.bg(rgba(0xa598d829)).text_color(rgba(ACCENT2))).on_click(cx.listener(move |this, _, _, cx| {
+                            let target = ZOOM_STEPS.iter().copied().find(|&s| s > this.brain_jobs.plan.scale + 0.01).unwrap_or(ZOOM_MAX);
+                            this.zoom_center(target, ViewMode::Manual, graph_w, graph_h, cx);
+                        }))
+                    })
+                    .child("+"),
+            )
+            .child(
+                div()
+                    .id("plan-zoom-fit")
+                    .min_w(px(24.))
+                    .h(px(24.))
+                    .px(px(6.))
+                    .rounded_full()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_size(px(12.))
+                    .text_color(rgb(0x666d8c))
+                    .cursor_pointer()
+                    .hover(|d| d.bg(rgba(0xa598d829)).text_color(rgba(ACCENT2)))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.zoom_center(fit_scale, ViewMode::Fit, graph_w, graph_h, cx);
+                    }))
+                    .child("⛶"),
+            );
+
+        let filters_bar = div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap(px(6.))
+            .children(picker)
+            .children(filter_pills)
+            .when(folded_count > 0, |d| {
+                d.child(
+                    div()
+                        .id("plan-folded-hint")
+                        .px(px(4.))
+                        .py(px(2.))
+                        .text_size(px(11.5))
+                        .text_color(rgb(0x7f86a3))
+                        .cursor_pointer()
+                        .hover(|d| d.text_color(rgba(ACCENT2)))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.brain_jobs.plan.filter = "all".into();
+                            cx.notify();
+                        }))
+                        .child(format!("已折叠 {folded_count} 个不影响后续的已完成步骤 ▸")),
+                )
+            })
+            .child(zoom_toolbar);
+
+        // 链路高亮集合
+        let hovered_id = self.brain_jobs.plan.hovered;
+        let traced = hovered_id.map(|hid| trace_chain(&layout.edges, &hid.to_string()));
+        let is_dim = |step: &PlanStep| !filter.is_empty() && filter != "all" && step_kind(step) != filter;
+
+        // 绘制背景点阵 + 正交边 + 箭头
+        let stage_bounds_cell = self.brain_jobs.plan.stage_bounds.clone();
+        let hub_weak = cx.weak_entity();
+        let auto_or_fit = self.brain_jobs.plan.mode != ViewMode::Manual;
+        let edges_for_paint = layout.edges.clone();
+        let edge_meta: HashMap<String, (bool, bool, bool)> = steps
+            .iter()
+            .map(|s| (s.id.to_string(), (s.status == "done", step_kind(s) == "doing", is_dim(s))))
+            .collect();
+        let traced_edges = traced.as_ref().map(|(_, p)| p.clone());
+
+        let bg_and_edges = canvas(
+            move |bounds, window, _| {
+                let prev = stage_bounds_cell.get();
+                stage_bounds_cell.set(bounds);
+                if auto_or_fit && (f32::from(prev.size.width) - f32::from(bounds.size.width)).abs() > 1.0 {
+                    let hub = hub_weak.clone();
+                    window.on_next_frame(move |_, cx| {
+                        let _ = hub.update(cx, |_, cx| cx.notify());
+                    });
+                }
+            },
+            move |bounds, _, window, _| {
+                let ox = f32::from(bounds.origin.x) + pan_x;
+                let oy = f32::from(bounds.origin.y) + pan_y;
+                let bw = f32::from(bounds.size.width);
+                let bh = f32::from(bounds.size.height);
+
+                // 点阵底纹（18px * scale 间距）
+                let step_grid = (18.0 * scale).max(7.0);
+                let start_gx = (pan_x.rem_euclid(step_grid)) + f32::from(bounds.origin.x);
+                let start_gy = (pan_y.rem_euclid(step_grid)) + f32::from(bounds.origin.y);
+                let dot_color = rgba(0x7f74b438);
+                let mut gy = start_gy;
+                while gy < f32::from(bounds.origin.y) + bh {
+                    let mut gx = start_gx;
+                    while gx < f32::from(bounds.origin.x) + bw {
+                        window.paint_quad(fill(
+                            Bounds::new(point(px(gx), px(gy)), size(px(2.0), px(2.0))),
+                            dot_color,
+                        ));
+                        gx += step_grid;
+                    }
+                    gy += step_grid;
+                }
+
+                // 边与箭头
+                for edge in &edges_for_paint {
+                    let (from_done, _, from_dim) = edge_meta.get(&edge.from).copied().unwrap_or((false, false, false));
+                    let (_, to_doing, to_dim) = edge_meta.get(&edge.to).copied().unwrap_or((false, false, false));
+                    let lit = traced_edges.as_ref().map(|p| p.contains(&(edge.from.clone(), edge.to.clone())));
+
+                    let mut color: Hsla = if lit == Some(true) {
+                        rgba(ACCENT2).into()
+                    } else if to_doing {
+                        rgb(0x4a9f7b).into()
+                    } else if from_done {
+                        rgb(0xc4bce5).into()
+                    } else {
+                        rgb(0xc9cbe0).into()
+                    };
+                    if lit == Some(false) {
+                        color.a *= 0.14;
+                    } else if from_dim && to_dim {
+                        color.a *= 0.25;
+                    }
+
+                    let stroke_w = if lit == Some(true) { 2.2 * scale } else { 1.6 * scale }.max(1.0);
+                    let mut pb = PathBuilder::stroke(px(stroke_w));
+                    if to_doing || lit == Some(true) {
+                        pb = pb.dash_array(&[px((5.0 * scale).max(3.0)), px((7.0 * scale).max(3.0))]);
+                    }
+                    for seg in &edge.segments {
+                        match *seg {
+                            PathSeg::MoveTo(x, y) => pb.move_to(point(px(ox + x * scale), px(oy + y * scale))),
+                            PathSeg::LineTo(x, y) => pb.line_to(point(px(ox + x * scale), px(oy + y * scale))),
+                            PathSeg::QuadTo(cx, cy, x, y) => pb.curve_to(
+                                point(px(ox + x * scale), px(oy + y * scale)),
+                                point(px(ox + cx * scale), px(oy + cy * scale)),
+                            ),
+                        }
+                    }
+                    if let Ok(path) = pb.build() {
+                        window.paint_path(path, color);
+                    }
+
+                    // 箭头（沿水平入端向右）
+                    let ax = ox + edge.end_x * scale;
+                    let ay = oy + edge.end_y * scale;
+                    let aw = 5.2 * scale;
+                    let ah = 3.2 * scale;
+                    let mut arrow = PathBuilder::stroke((1.4 * scale).max(1.0).into());
+                    arrow.move_to(point(px(ax - aw), px(ay - ah)));
+                    arrow.line_to(point(px(ax), px(ay)));
+                    arrow.line_to(point(px(ax - aw), px(ay + ah)));
+                    if let Ok(path) = arrow.build() {
+                        let mut a_color: Hsla = if lit == Some(true) { rgba(ACCENT2).into() } else { rgb(0xb4b9c6).into() };
+                        if lit == Some(false) {
+                            a_color.a *= 0.14;
+                        } else if from_dim && to_dim {
+                            a_color.a *= 0.25;
+                        }
+                        window.paint_path(path, a_color);
+                    }
+                }
+            },
+        )
+        .size_full();
+
+        // 节点卡片
+        let far = scale < 0.85;
+        let tiny = scale < 0.6;
+        let pick = self.brain_jobs.plan.pick;
+        let leader = self.leader.clone();
+        let node_elements: Vec<AnyElement> = steps
+            .iter()
+            .filter_map(|step| {
+                let pos = layout.at.get(&step.id.to_string())?;
+                let kind = step_kind(step);
+                let (icon_glyph, _, tone) = step_look(kind);
+                let dim = is_dim(step);
+                let lit = traced.as_ref().map(|(nodes, _)| nodes.contains(&step.id.to_string()));
+                let picked = pick == Some(step.id);
+
+                let job = step.job.as_deref().and_then(|jid| jobs.iter().find(|j| j.id == jid));
+                let who = step.name.as_deref().or(step.owner.as_deref()).unwrap_or("");
+                let line = match kind {
+                    "doing" => match job {
+                        Some(j) => format!("{who} · {}", crate::brain_jobs::span(j.created_at, chrono::Local::now().timestamp_millis())),
+                        None => who.to_string(),
+                    },
+                    "review" => format!("{who} 已提交，{}审核中", crate::inquiries::ld(&leader, false, true)),
+                    "you" => {
+                        if step.wait_key.is_some() {
+                            match &step.note {
+                                Some(n) if !n.is_empty() => format!("待你在协作问答中回答：{n}"),
+                                _ => "待你在协作问答中回答".into(),
+                            }
+                        } else {
+                            format!("待你处理：{}", step.note.as_deref().unwrap_or("—"))
+                        }
+                    }
+                    "waiting" => format!("等待：{}", step.note.as_deref().unwrap_or("—")),
+                    _ => step.note.clone().unwrap_or_else(|| who.to_string()),
+                };
+                let held = if step.status == "done" { 0 } else { blocked_count(&steps, step.id) };
+
+                let node_bg = if kind == "done" {
+                    rgba(0xffffff80).into()
+                } else {
+                    tint_tone(tone, 0.11, 0.90)
+                };
+                let title_size = if far { (12.5f32 * 0.85).min(26.0 * scale) } else { 12.5 * scale };
+                let foot_size = (11.5 * scale).max(9.0);
+                let pad_x = (12.0 * scale).max(5.0);
+                let pad_y = (9.0 * scale).max(4.0);
+                let step_id = step.id;
+
+                let mut opacity = 1.0f32;
+                if lit == Some(false) {
+                    opacity = 0.32;
+                } else if dim {
+                    opacity = 0.30;
+                }
+
+                Some(
+                    div()
+                        .id(SharedString::from(format!("plan-node-{step_id}")))
+                        .absolute()
+                        .left(px(pan_x + pos.x * scale))
+                        .top(px(pan_y + pos.y * scale))
+                        .w(px(NODE_W * scale))
+                        .h(px(NODE_H * scale))
+                        .px(px(pad_x))
+                        .py(px(pad_y))
+                        .rounded(px((12.0 * scale).max(6.0)))
+                        .bg(node_bg)
+                        .border_1()
+                        .border_color(if picked {
+                            rgb(0xa598d8)
+                        } else if kind == "doing" {
+                            rgba(0x4a9f7b8c)
+                        } else if kind == "you" {
+                            rgba(0xb5873a8c)
+                        } else {
+                            rgba(0xfffffff2)
+                        })
+                        .when(picked, |d| d.shadow(vec![crate::ui::ring(rgb(0xa598d8).into(), 2.0)]))
+                        .when(!picked && kind != "done", |d| {
+                            d.shadow(vec![BoxShadow {
+                                color: rgba(0x6064a017).into(),
+                                offset: point(px(0.), px(4.)),
+                                blur_radius: px(14.),
+                                spread_radius: px(0.),
+                                inset: false,
+                            }])
+                        })
+                        .opacity(opacity)
+                        .overflow_hidden()
+                        .flex()
+                        .flex_col()
+                        .when(far, |d| d.justify_center())
+                        .when(!far, |d| d.justify_between())
+                        .cursor_pointer()
+                        .on_hover(cx.listener(move |this, hovering: &bool, _, cx| {
+                            let next = if *hovering { Some(step_id) } else if this.brain_jobs.plan.hovered == Some(step_id) { None } else { this.brain_jobs.plan.hovered };
+                            if this.brain_jobs.plan.hovered != next {
+                                this.brain_jobs.plan.hovered = next;
+                                cx.notify();
+                            }
+                        }))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            if this.brain_jobs.plan.suppress_click {
+                                return;
+                            }
+                            this.brain_jobs.plan.pick = if this.brain_jobs.plan.pick == Some(step_id) { None } else { Some(step_id) };
+                            cx.notify();
+                        }))
+                        .child(
+                            div()
+                                .flex()
+                                .items_start()
+                                .gap(px((6.0 * scale).max(3.0)))
+                                .when(!tiny, |d| {
+                                    d.child(
+                                        div()
+                                            .mt(px(1.))
+                                            .size(px((17.0 * scale).max(11.0)))
+                                            .flex_none()
+                                            .rounded_full()
+                                            .bg(tint_tone(tone, 0.17, 1.0))
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .text_size(px((9.0 * scale).max(7.0)))
+                                            .text_color(rgba(tone))
+                                            .child(icon_glyph),
+                                    )
+                                })
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .text_size(px(title_size.max(10.0)))
+                                        .line_height(px((title_size * 1.4).max(13.0)))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(if kind == "done" { rgb(0x666d8c) } else { rgba(INK) })
+                                        .child(step.title.clone()),
+                                ),
+                        )
+                        .when(!far, |d| {
+                            d.child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.))
+                                    .min_w_0()
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .truncate()
+                                            .text_size(px(foot_size))
+                                            .text_color(rgb(0x666d8c))
+                                            .child(line),
+                                    )
+                                    .when(held > 0, |d| {
+                                        d.child(
+                                            div()
+                                                .flex_none()
+                                                .px(px((7.0 * scale).max(4.0)))
+                                                .rounded_full()
+                                                .bg(rgba(0xb0634f1a))
+                                                .text_size(px((10.5 * scale).max(8.5)))
+                                                .text_color(rgb(0xb0634f))
+                                                .child(format!("阻塞 {held} 项")),
+                                        )
+                                    }),
+                            )
+                        })
+                        .into_any_element(),
+                )
+            })
+            .collect();
+
+        // 悬停气泡（缩小时或信息被截断时显示完整标题与状态说明）
+        let hover_tip = hovered_id.and_then(|hid| steps.iter().find(|s| s.id == hid)).map(|step| {
+            let kind = step_kind(step);
+            let (_, word, _) = step_look(kind);
+            let who = step.name.as_deref().or(step.owner.as_deref()).unwrap_or("");
+            let foot = [word, who, step.note.as_deref().unwrap_or("")].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" · ");
+            div()
+                .absolute()
+                .left(px(12.))
+                .bottom(px(10.))
+                .max_w(px(320.))
+                .px(px(11.))
+                .py(px(8.))
+                .rounded(px(11.))
+                .border_1()
+                .border_color(rgba(0xfffffff2))
+                .bg(rgba(0xffffffeb))
+                .shadow(vec![BoxShadow {
+                    color: rgba(0x5a609629).into(),
+                    offset: point(px(0.), px(8.)),
+                    blur_radius: px(22.),
+                    spread_radius: px(0.),
+                    inset: false,
+                }])
+                .flex()
+                .flex_col()
+                .gap(px(2.))
+                .child(div().text_size(px(12.5)).font_weight(FontWeight::SEMIBOLD).text_color(rgba(INK)).child(format!("#{} {}", step.id, step.title)))
+                .when(!foot.is_empty(), |d| d.child(div().text_size(px(11.5)).text_color(rgb(0x666d8c)).child(foot)))
+        });
+
+        let panning = self.brain_jobs.plan.drag.as_ref().is_some_and(|d| d.moved);
+        let stage = div()
+            .id("plan-stage")
+            .w_full()
+            .h(px(stage_h))
+            .relative()
+            .overflow_hidden()
+            .rounded(px(12.))
+            .border_1()
+            .border_color(rgba(0xffffffd9))
+            .bg(rgba(0xf7f6fd8c))
+            .when(panning, |d| d.cursor_grabbing())
+            .when(!panning, |d| d.cursor_grab())
+            .on_mouse_down(MouseButton::Left, cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                this.brain_jobs.plan.suppress_click = false;
+                if ev.click_count == 2 && this.brain_jobs.plan.hovered.is_none() {
+                    this.zoom_center(fit_scale, ViewMode::Fit, graph_w, graph_h, cx);
+                    return;
+                }
+                this.brain_jobs.plan.drag = Some(DragState {
+                    start_x: f32::from(ev.position.x),
+                    start_y: f32::from(ev.position.y),
+                    start_pan_x: this.brain_jobs.plan.pan_x,
+                    start_pan_y: this.brain_jobs.plan.pan_y,
+                    moved: false,
+                });
+            }))
+            .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _, cx| {
+                let Some(mut drag) = this.brain_jobs.plan.drag else { return };
+                let dx = f32::from(ev.position.x) - drag.start_x;
+                let dy = f32::from(ev.position.y) - drag.start_y;
+                if !drag.moved && dx.hypot(dy) < 4.0 {
+                    return;
+                }
+                drag.moved = true;
+                this.brain_jobs.plan.drag = Some(drag);
+                this.brain_jobs.plan.mode = ViewMode::Manual;
+                this.brain_jobs.plan.pan_x = drag.start_pan_x + dx;
+                this.brain_jobs.plan.pan_y = drag.start_pan_y + dy;
+                cx.notify();
+            }))
+            .on_mouse_up(MouseButton::Left, cx.listener(|this, _, _, cx| {
+                if let Some(drag) = this.brain_jobs.plan.drag.take() {
+                    if drag.moved {
+                        this.brain_jobs.plan.suppress_click = true;
+                    }
+                    cx.notify();
+                }
+            }))
+            .on_mouse_up_out(MouseButton::Left, cx.listener(|this, _, _, cx| {
+                if this.brain_jobs.plan.drag.take().is_some() {
+                    cx.notify();
+                }
+            }))
+            .on_scroll(cx.listener(|this, ev: &ScrollEvent, _, cx| {
+                cx.stop_propagation();
+                let dy = match ev.delta {
+                    ScrollDelta::Lines(p) => p.y * 28.0,
+                    ScrollDelta::Pixels(p) => f32::from(p.y),
+                };
+                if dy.abs() < 0.01 {
+                    return;
+                }
+                this.brain_jobs.plan.mode = ViewMode::Manual;
+                let factor = (dy * 0.002).exp();
+                let next = this.brain_jobs.plan.scale * factor;
+                this.zoom_at(next, f32::from(ev.position.x), f32::from(ev.position.y), cx);
+            }))
+            .child(bg_and_edges)
+            .children(node_elements)
+            .children(hover_tip);
+
+        let picked_detail = pick
+            .and_then(|pid| all.iter().find(|s| s.id == pid))
+            .map(|step| self.render_step_detail(step, all, jobs, group, cx));
+
+        div()
+            .pt(px(10.))
+            .flex()
+            .flex_col()
+            .gap(px(8.))
+            .child(filters_bar)
+            .child(stage)
+            .children(picked_detail)
+            .into_any_element()
+    }
+
+    fn render_step_detail(
+        &mut self,
+        step: &PlanStep,
+        all: &[PlanStep],
+        jobs: &[BrainJob],
+        group: &str,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let kind = step_kind(step);
+        let (icon_glyph, word, tone) = step_look(kind);
+        let job = step.job.as_deref().and_then(|jid| jobs.iter().find(|j| j.id == jid));
+        let held = if step.status == "done" { 0 } else { blocked_count(all, step.id) };
+        let step_id = step.id;
+
+        let owner_val = step.name.as_deref().or(step.owner.as_deref()).map(str::to_string);
+        let dep_items: Vec<(i64, String)> = step
+            .depends
+            .iter()
+            .map(|&id| {
+                let title = all.iter().find(|s| s.id == id).map(|s| s.title.clone()).unwrap_or_default();
+                (id, title)
+            })
+            .collect();
+        let usage_text = job.and_then(|j| j.usage.as_ref()).map(|u| crate::brain_jobs::job_bill(u, &self.leader));
+
+        let detail_row = |label: &'static str, content: AnyElement| -> AnyElement {
+            div()
+                .flex()
+                .items_start()
+                .gap(px(12.))
+                .text_size(px(12.))
+                .line_height(px(20.4))
+                .child(div().w(px(52.)).flex_none().font_weight(FontWeight::MEDIUM).text_color(rgb(0x666d8c)).child(label))
+                .child(div().flex_1().min_w_0().text_color(rgb(0x4b5373)).child(content))
+                .into_any_element()
+        };
+
+        let mut rows: Vec<AnyElement> = Vec::new();
+        if let Some(who) = owner_val {
+            rows.push(detail_row("负责人", div().child(who).into_any_element()));
+        }
+        if !dep_items.is_empty() {
+            rows.push(detail_row(
+                "前置步骤",
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .gap(px(6.))
+                    .children(dep_items.into_iter().map(|(did, dtitle)| {
+                        div()
+                            .id(SharedString::from(format!("plan-ref-{did}")))
+                            .px(px(9.))
+                            .py(px(1.))
+                            .rounded_full()
+                            .bg(rgba(0xa598d824))
+                            .text_size(px(12.))
+                            .text_color(rgba(ACCENT2))
+                            .cursor_pointer()
+                            .hover(|d| d.bg(rgba(0xa598d842)))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.brain_jobs.plan.pick = Some(did);
+                                cx.notify();
+                            }))
+                            .child(format!("#{did} {dtitle}"))
+                    }))
+                    .into_any_element(),
+            ));
+        }
+        if let Some(ut) = usage_text {
+            rows.push(detail_row("用量", div().child(ut).into_any_element()));
+        }
+        if held > 0 {
+            rows.push(detail_row("阻塞", div().child(format!("{held} 个未完成的后续步骤依赖此步骤")).into_any_element()));
+        }
+
+        let actions = job.map(|j| {
+            let jid = j.id.clone();
+            let seat = j.seat.clone();
+            let seat_name = j.name.clone();
+            let group_owned = group.to_string();
+            let hidden = j.hidden;
+            div()
+                .flex()
+                .items_center()
+                .gap(px(12.))
+                .pt(px(2.))
+                .when(!hidden, |d| {
+                    d.child(
+                        div()
+                            .id(SharedString::from(format!("plan-show-job-{jid}")))
+                            .px(px(14.))
+                            .py(px(6.))
+                            .rounded(px(8.))
+                            .text_size(px(12.))
+                            .text_color(rgb(0x4b5373))
+                            .cursor_pointer()
+                            .hover(|d| d.bg(rgba(0xffffff8c)))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.jump_to_job(&jid, cx);
+                            }))
+                            .child("查看任务"),
+                    )
+                })
+                .child(
+                    text_button(SharedString::from(format!("plan-open-seat-{seat}")), format!("打开 {seat_name} 的会话"))
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.select_module(group_owned.clone(), seat.clone(), window, cx);
+                        })),
+                )
+        });
+
+        div()
+            .rounded(px(12.))
+            .border_1()
+            .border_color(rgba(0xfffffff2))
+            .bg(rgba(0xffffffcc))
+            .px(px(16.))
+            .py(px(12.))
+            .flex()
+            .flex_col()
+            .gap(px(10.))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(10.))
+                    .child(
+                        div()
+                            .px(px(10.))
+                            .py(px(2.))
+                            .rounded_full()
+                            .bg(tint_tone(tone, 0.14, 1.0))
+                            .flex()
+                            .items_center()
+                            .gap(px(5.))
+                            .text_size(px(12.))
+                            .text_color(rgba(tone))
+                            .child(icon_glyph)
+                            .child(word),
+                    )
+                    .child(div().flex_1().min_w_0().text_size(px(13.5)).font_weight(FontWeight::SEMIBOLD).text_color(rgba(INK)).child(format!("#{} {}", step.id, step.title)))
+                    .child(
+                        div()
+                            .id(SharedString::from(format!("plan-detail-close-{step_id}")))
+                            .size(px(28.))
+                            .rounded(px(8.))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_size(px(16.))
+                            .text_color(rgb(0x666d8c))
+                            .cursor_pointer()
+                            .hover(|d| d.bg(rgba(0xffffff8c)))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.brain_jobs.plan.pick = None;
+                                cx.notify();
+                            }))
+                            .child("×"),
+                    ),
+            )
+            .when_some(step.note.clone().filter(|n| !n.is_empty()), |d, note| {
+                d.child(div().text_size(px(12.5)).line_height(px(22.5)).text_color(rgb(0x4b5373)).child(note))
+            })
+            .when(!rows.is_empty(), |d| d.child(div().flex().flex_col().gap(px(6.)).children(rows)))
+            .children(actions)
+            .into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{layout_plan, visible_steps, LayoutNode, GAP_X, GAP_Y, NODE_H, NODE_W, PORT_GAP};
+    use crate::types::PlanStep;
+
+    fn node(id: &str) -> LayoutNode {
+        LayoutNode { id: id.into(), w: NODE_W, h: NODE_H }
+    }
+
+    #[test]
+    fn empty_graph_has_zero_size() {
+        let layout = layout_plan(&[], &[], GAP_Y, GAP_X);
+        assert_eq!(layout.width, 0.0);
+        assert!(layout.at.is_empty());
+        assert!(layout.edges.is_empty());
+    }
+
+    #[test]
+    fn linear_chain_places_columns_left_to_right_without_overlap() {
+        let nodes = vec![node("1"), node("2"), node("3")];
+        let edges = vec![("1".into(), "2".into()), ("2".into(), "3".into())];
+        let layout = layout_plan(&nodes, &edges, GAP_Y, GAP_X);
+        let p1 = layout.at["1"];
+        let p2 = layout.at["2"];
+        let p3 = layout.at["3"];
+        assert!(p1.x + NODE_W < p2.x);
+        assert!(p2.x + NODE_W < p3.x);
+        assert!((p1.y - p2.y).abs() < 1.0);
+        assert!((p2.y - p3.y).abs() < 1.0);
+        assert_eq!(layout.edges.len(), 2);
+    }
+
+    #[test]
+    fn diamond_graph_uses_shared_bus_and_separated_ports() {
+        let nodes = vec![node("1"), node("2"), node("3"), node("4")];
+        let edges = vec![
+            ("1".into(), "2".into()),
+            ("1".into(), "3".into()),
+            ("2".into(), "4".into()),
+            ("3".into(), "4".into()),
+        ];
+        let layout = layout_plan(&nodes, &edges, GAP_Y, GAP_X);
+        let p1 = layout.at["1"];
+        let p2 = layout.at["2"];
+        let p3 = layout.at["3"];
+        let p4 = layout.at["4"];
+        // 列 0 -> 列 1 -> 列 2
+        assert!(p1.x < p2.x && p2.x < p4.x);
+        assert!((p2.x - p3.x).abs() < 0.1);
+        // 同列节点不重叠
+        assert!((p2.y - p3.y).abs() >= NODE_H + GAP_Y - 0.1);
+        // 进节点 4 的两个口分开至少 PORT_GAP
+        let ports: Vec<f32> = layout.edges.iter().filter(|e| e.to == "4").map(|e| e.end_y).collect();
+        assert_eq!(ports.len(), 2);
+        assert!((ports[0] - ports[1]).abs() >= PORT_GAP - 0.1);
+    }
+
+    #[test]
+    fn long_edge_routes_around_middle_column_nodes() {
+        let nodes = vec![node("1"), node("2"), node("3")];
+        let edges = vec![
+            ("1".into(), "2".into()),
+            ("2".into(), "3".into()),
+            ("1".into(), "3".into()),
+        ];
+        let layout = layout_plan(&nodes, &edges, GAP_Y, GAP_X);
+        assert_eq!(layout.edges.len(), 3);
+        let long_edge = layout.edges.iter().find(|e| e.from == "1" && e.to == "3").unwrap();
+        assert!(long_edge.segments.len() >= 4);
+        // 所有节点 x/y 合法有限
+        for p in layout.at.values() {
+            assert!(p.x.is_finite() && p.y.is_finite());
+        }
+    }
+
+    #[test]
+    fn cycle_and_dangling_edges_do_not_panic() {
+        let nodes = vec![node("1"), node("2")];
+        let edges = vec![
+            ("1".into(), "2".into()),
+            ("2".into(), "1".into()),
+            ("1".into(), "1".into()),
+            ("1".into(), "999".into()),
+        ];
+        let layout = layout_plan(&nodes, &edges, GAP_Y, GAP_X);
+        assert_eq!(layout.at.len(), 2);
+        assert_eq!(layout.edges.len(), 1);
+    }
+
+    #[test]
+    fn visible_steps_folds_completed_leaves_only_in_default_filter() {
+        let s1 = PlanStep { id: 1, title: "done leaf".into(), status: "done".into(), depends: vec![], ..Default::default() };
+        let s2 = PlanStep { id: 2, title: "done blocker".into(), status: "done".into(), depends: vec![], ..Default::default() };
+        let s3 = PlanStep { id: 3, title: "doing".into(), status: "doing".into(), depends: vec![2], ..Default::default() };
+        let all = vec![s1, s2, s3];
+
+        let (vis_default, folded) = visible_steps(&all, "");
+        assert_eq!(folded, 1);
+        assert_eq!(vis_default.iter().map(|s| s.id).collect::<Vec<_>>(), vec![2, 3]);
+
+        let (vis_all, folded_all) = visible_steps(&all, "all");
+        assert_eq!(folded_all, 0);
+        assert_eq!(vis_all.len(), 3);
+    }
+}

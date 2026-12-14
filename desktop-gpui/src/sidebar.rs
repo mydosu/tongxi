@@ -116,9 +116,10 @@ impl Hub {
                 .on_click({ let id = id.clone(); cx.listener(move |this, _, _, cx| { cx.stop_propagation(); this.expanded = if this.expanded.as_deref() == Some(&id) { None } else { Some(id.clone()) }; cx.notify(); }) })));
         if !expanded { return div().child(row).into_any_element(); }
         let leader = self.leader.clone();
+        let live_jobs = self.live_brain_jobs.get(&id).copied().unwrap_or(0);
         let (current, btn) = (self.module.clone(), self.btn);
         let module_on = |m: &str| active && current.as_deref() == Some(m);
-        let module = |key: &'static str, glyph: &'static str, label: String, on: bool, cx: &mut Context<Self>| {
+        let module = |key: &'static str, glyph: &'static str, label: String, on: bool, badge: Option<Div>, cx: &mut Context<Self>| {
             let group = id.clone();
             div().id(SharedString::from(format!("{key}-{group}"))).h(px(32.)).flex().items_center().gap(px(7.)).px(px(7.)).rounded(px(8.)).text_size(px(12.)).cursor_pointer()
                 .when(on, |d| d.bg(btn.opacity(0.14)).font_weight(FontWeight::MEDIUM).text_color(rgba(INK)))
@@ -126,11 +127,14 @@ impl Hub {
                 .on_click(cx.listener(move |this, _, window, cx| this.select_module(group.clone(), key.to_string(), window, cx)))
                 .child(div().size(px(19.)).rounded(px(6.)).bg(rgba(0xffffff99)).flex().items_center().justify_center().text_size(px(13.)).text_color(rgba(ACCENT2)).child(glyph))
                 .child(label)
+                .children(badge)
         };
+        let inq_badge = (inquiries > 0).then(|| div().ml_auto().px(px(6.)).rounded_full().bg(rgba(0xb5873a21)).text_size(px(11.)).line_height(px(17.)).text_color(rgb(0xb5873a)).child(inquiries.to_string()));
+        let jobs_badge = (live_jobs > 0).then(|| div().ml_auto().text_size(px(11.)).text_color(rgb(0x4a9f7b)).child(format!("{live_jobs} 进行中")));
         let mut kids: Vec<AnyElement> = vec![
-            module("team", "☷", "团队对话".into(), module_on("team"), cx).into_any_element(),
-            module("inquiries", "?", "协作问答".into(), module_on("inquiries"), cx).into_any_element(),
-            module("brain-jobs", "⇄", format!("{leader} 任务"), module_on("brain-jobs"), cx).into_any_element(),
+            module("team", "☷", "团队对话".into(), module_on("team"), None, cx).into_any_element(),
+            module("inquiries", "?", "协作问答".into(), module_on("inquiries"), inq_badge, cx).into_any_element(),
+            module("brain-jobs", "⇄", format!("{leader} 任务"), module_on("brain-jobs"), jobs_badge, cx).into_any_element(),
         ];
         for (r, chat) in rooms.iter().enumerate() {
             let on = module_on(&chat.agent_id);

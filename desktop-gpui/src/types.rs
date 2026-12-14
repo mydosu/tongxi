@@ -247,3 +247,177 @@ pub struct Background { pub id: String, pub name: String, pub mode: String, pub 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct PendingChatQuestion { pub kind: Option<String>, pub id: String, pub conversation_id: String, pub agent_id: String, pub group_id: Option<String> }
+
+fn null_default<'de, D, T>(d: D) -> Result<T, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Default + serde::Deserialize<'de>,
+{
+    Ok(Option::<T>::deserialize(d)?.unwrap_or_default())
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct JobUsageTokens {
+    pub input_tokens: i64,
+    pub cached_read_tokens: i64,
+    pub cached_write_tokens: i64,
+    pub output_tokens: i64,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct JobUsage {
+    pub usage: JobUsageTokens,
+    pub cost: Option<f64>,
+    pub brain_cost: Option<f64>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct UsageSum {
+    pub turns: i64,
+    pub input: i64,
+    pub cache_read: i64,
+    pub cache_write: i64,
+    pub output: i64,
+    pub cost: Option<f64>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct BrainJob {
+    pub hidden: bool,
+    pub id: String,
+    pub seat: String,
+    pub name: String,
+    pub chat: String,
+    pub content: String,
+    pub model: Option<String>,
+    pub effort: Option<String>,
+    pub worktree: Option<String>,
+    pub branch: Option<String>,
+    /// pending | running | done | failed
+    pub status: String,
+    pub error: Option<String>,
+    pub run_status: Option<String>,
+    pub result: Option<String>,
+    pub created_at: i64,
+    pub finished_at: Option<i64>,
+    pub usage: Option<JobUsage>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PlanDoc {
+    pub name: String,
+    pub file: String,
+    pub brief: bool,
+    pub text: String,
+    pub modified: i64,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PlanStep {
+    pub id: i64,
+    pub title: String,
+    /// todo | doing | review | waiting | done
+    pub status: String,
+    pub owner: Option<String>,
+    pub name: Option<String>,
+    #[serde(deserialize_with = "null_default")]
+    pub depends: Vec<i64>,
+    pub note: Option<String>,
+    pub wait_key: Option<String>,
+    pub job: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PlanHistory {
+    pub id: i64,
+    pub archived_at: i64,
+    #[serde(deserialize_with = "null_default")]
+    pub steps: Vec<PlanStep>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct BrainUsage {
+    pub brain_today: UsageSum,
+    pub brain_total: UsageSum,
+    pub context: Option<i64>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LedgerRow {
+    pub day: String,
+    pub name: String,
+    pub model: String,
+    pub turns: i64,
+    pub input: i64,
+    pub output: i64,
+    pub cost: f64,
+    pub priced: i64,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ProjectRequest {
+    pub id: String,
+    /// in | out
+    pub direction: String,
+    pub project: String,
+    /// approving | open | done | declined | cancelled
+    pub status: String,
+    pub rounds: i64,
+    pub content: String,
+    pub last: Option<String>,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct BrainWatch {
+    pub id: String,
+    pub note: String,
+    pub every_minutes: Option<i64>,
+    pub next_at: i64,
+    pub until_at: Option<i64>,
+    pub check_cmd: Option<String>,
+    pub member: Option<String>,
+    pub member_name: Option<String>,
+    pub once: bool,
+    /// active | paused | done
+    pub status: String,
+    pub last_at: Option<i64>,
+    pub last_result: Option<String>,
+    pub fired: i64,
+    pub created_at: i64,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct BrainOverview {
+    pub seat: String,
+    pub chat: Option<String>,
+    pub waiting: i64,
+    #[serde(deserialize_with = "null_default")]
+    pub jobs: Vec<BrainJob>,
+    #[serde(deserialize_with = "null_default")]
+    pub plans: Vec<PlanDoc>,
+    #[serde(deserialize_with = "null_default")]
+    pub steps: Vec<PlanStep>,
+    #[serde(deserialize_with = "null_default")]
+    pub history: Vec<PlanHistory>,
+    pub usage: BrainUsage,
+    #[serde(deserialize_with = "null_default")]
+    pub ledger: Vec<LedgerRow>,
+    #[serde(deserialize_with = "null_default")]
+    pub requests: Vec<ProjectRequest>,
+    #[serde(deserialize_with = "null_default")]
+    pub watches: Vec<BrainWatch>,
+}

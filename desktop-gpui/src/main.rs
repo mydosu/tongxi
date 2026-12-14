@@ -6,9 +6,12 @@
 #![windows_subsystem = "windows"]
 
 mod backdrop;
+mod brain_jobs;
 mod data;
+mod inquiries;
 mod md;
 mod pages;
+mod plan_graph;
 mod prefs;
 mod room;
 mod sidebar;
@@ -126,6 +129,9 @@ pub struct Hub {
     pub rooms_by_group: HashMap<String, Vec<ProjectAgentChat>>,
     pub projects: HashMap<String, String>,
     pub open_inquiries: HashMap<String, usize>,
+    pub live_brain_jobs: HashMap<String, usize>,
+    pub inquiries: inquiries::InquiriesState,
+    pub brain_jobs: brain_jobs::BrainJobsState,
     pub runtimes: HashMap<String, RuntimeSnapshot>,
     pub detail: Option<ConversationDetail>,
     pub room: Option<Room>,
@@ -186,7 +192,8 @@ impl Hub {
         ];
         let mut hub = Self {
             agents: Vec::new(), info: AppInfo::default(), leader: "Leader".into(), conversations: Vec::new(), own: OwnAvatars::default(),
-            rooms_by_group: HashMap::new(), projects: HashMap::new(), open_inquiries: HashMap::new(), runtimes: HashMap::new(), detail: None, room: None,
+            rooms_by_group: HashMap::new(), projects: HashMap::new(), open_inquiries: HashMap::new(), live_brain_jobs: HashMap::new(),
+            inquiries: Default::default(), brain_jobs: Default::default(), runtimes: HashMap::new(), detail: None, room: None,
             screen: Screen::Chat, selected: prefs::get("hub.selected"), module: None, expanded: None, filter: Filter::All, booted: false, boot_error: None,
             toast: None, shared: Default::default(), wrapping: Default::default(),
             thumbs, scroller, input, search, sidebar_scroll: ScrollHandle::new(), sidebar_scrolled: false, faces: HashMap::new(),
@@ -284,16 +291,19 @@ impl Hub {
             let groups: Vec<String> = conversations.iter().filter(|c| c.kind == "group").map(|c| c.id.clone()).collect();
             let Ok(tasks) = this.update(cx, |_, cx| groups.iter().map(|id| (id.clone(),
                 invoke::<ConversationDetail>(cx, "get_conversation", json!({ "id": id })),
-                invoke::<Vec<Inquiry>>(cx, "project_inquiries", json!({ "conversationId": id })))).collect::<Vec<_>>()) else { return };
+                invoke::<Vec<Inquiry>>(cx, "project_inquiries", json!({ "conversationId": id })),
+                invoke::<i64>(cx, "brain_live_jobs", json!({ "conversationId": id })))).collect::<Vec<_>>()) else { return };
             let mut rooms = HashMap::new();
             let mut projects = HashMap::new();
             let mut inquiries = HashMap::new();
-            for (id, detail, asks) in tasks {
+            let mut live_jobs = HashMap::new();
+            for (id, detail, asks, live) in tasks {
                 if let Ok(d) = detail.await { if let Some(p) = &d.project { projects.insert(id.clone(), p.name.clone()); } rooms.insert(id.clone(), d.project_agent_chats); }
-                if let Ok(a) = asks.await { inquiries.insert(id, a.iter().filter(|q| q.status == "open").count()); }
+                if let Ok(a) = asks.await { inquiries.insert(id.clone(), a.iter().filter(|q| q.status == "open").count()); }
+                if let Ok(n) = live.await { live_jobs.insert(id, n.max(0) as usize); }
             }
             let _ = this.update_in(cx, |this, window, cx| {
-                (this.conversations, this.rooms_by_group, this.projects, this.open_inquiries) = (conversations, rooms, projects, inquiries);
+                (this.conversations, this.rooms_by_group, this.projects, this.open_inquiries, this.live_brain_jobs) = (conversations, rooms, projects, inquiries, live_jobs);
                 if initial {
                     this.booted = true;
                     // 测量：--open 指定的成员会话；否则上次选的会话，再否则第一个群（boot 的 initial）。
@@ -336,6 +346,8 @@ impl Hub {
                     this.detail = Some(detail);
                     match this.module.clone() {
                         Some(m) if project && !matches!(m.as_str(), "team" | "inquiries" | "brain-jobs") => this.open_room(group, m, window, cx),
+                        Some(m) if project && m == "inquiries" => { this.room = None; this.refresh_inquiries(group, cx); this.page_ready(); }
+                        Some(m) if project && m == "brain-jobs" => { this.room = None; this.refresh_brain_jobs(group, cx); this.page_ready(); }
                         _ => { this.room = None; this.page_ready(); }
                     }
                     cx.notify();
@@ -352,7 +364,12 @@ impl Hub {
         self.switching = Some(Instant::now());
         self.module = Some(module.clone());
         self.expanded = Some(group.clone());
-        if matches!(module.as_str(), "team" | "inquiries" | "brain-jobs") { self.room = None; self.page_ready(); } else { self.open_room(group, module, window, cx); }
+        if matches!(module.as_str(), "team" | "inquiries" | "brain-jobs") {
+            self.room = None;
+            if module == "inquiries" { self.refresh_inquiries(group, cx); }
+            else if module == "brain-jobs" { self.refresh_brain_jobs(group, cx); }
+            self.page_ready();
+        } else { self.open_room(group, module, window, cx); }
         cx.notify();
     }
 
@@ -405,12 +422,13 @@ impl Hub {
     }
 
     fn brain_state(&mut self, group: String, cx: &mut Context<Self>) {
-        let asks = invoke::<Vec<Inquiry>>(cx, "project_inquiries", json!({ "conversationId": group }));
+        self.schedule_inquiries_refresh(group.clone(), cx);
+        self.schedule_brain_jobs_refresh(group.clone(), cx);
         let refresh_team = self.selected.as_deref() == Some(&group) && self.module.as_deref() == Some("team");
-        let detail = refresh_team.then(|| invoke::<ConversationDetail>(cx, "get_conversation", json!({ "id": group })));
+        if !refresh_team { return; }
+        let detail = invoke::<ConversationDetail>(cx, "get_conversation", json!({ "id": group }));
         cx.spawn(async move |this, cx| {
-            if let Ok(a) = asks.await { let _ = this.update(cx, |this, cx| { this.open_inquiries.insert(group.clone(), a.iter().filter(|q| q.status == "open").count()); cx.notify(); }); }
-            if let Some(Ok(d)) = match detail { Some(t) => Some(t.await), None => None } {
+            if let Ok(d) = detail.await {
                 let _ = this.update(cx, |this, cx| if this.selected.as_deref() == Some(&d.conversation.id) { this.detail = Some(d); cx.notify(); });
             }
         }).detach();
@@ -586,8 +604,8 @@ impl Hub {
         if detail.project.is_some() {
             match self.module.as_deref() {
                 Some("team") => return pages::team(self, narrow, window, cx).into_any_element(),
-                Some("inquiries") => return pages::inquiries(self, narrow, cx).into_any_element(),
-                Some("brain-jobs") => return pages::brain_jobs(self, narrow, cx).into_any_element(),
+                Some("inquiries") => return pages::inquiries(self, narrow, window, cx).into_any_element(),
+                Some("brain-jobs") => return pages::brain_jobs(self, narrow, window, cx).into_any_element(),
                 Some(_) if self.room.is_some() => return self.room_page(narrow, window, cx).into_any_element(),
                 _ => return pages::message_page("", "正在载入会话…".into()).into_any_element(),
             }

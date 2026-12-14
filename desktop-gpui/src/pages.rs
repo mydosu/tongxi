@@ -22,16 +22,16 @@ fn placeholder(hub: &mut Hub, narrow: bool, title: String, subtitle: String, cx:
         .child(message_page("", "这一页正在迁移".into()))
 }
 
-/// 协作问答（project_inquiries.ts 的页头）。正文由 Antigravity 做。
-pub fn inquiries(hub: &mut Hub, narrow: bool, cx: &mut Context<Hub>) -> Div {
-    let (project, ld) = (project_name(hub), hub.leader.clone());
-    placeholder(hub, narrow, "协作问答".into(), format!("{project} · {ld}需要你确认的事项，可随时回答"), cx)
+/// 协作问答（project_inquiries.ts）。
+pub fn inquiries(hub: &mut Hub, narrow: bool, window: &mut Window, cx: &mut Context<Hub>) -> Div {
+    let project = project_name(hub);
+    hub.inquiries_page(narrow, project, window, cx)
 }
 
-/// Leader 任务（project_brain_jobs.ts 的页头）。正文由 Antigravity 做。
-pub fn brain_jobs(hub: &mut Hub, narrow: bool, cx: &mut Context<Hub>) -> Div {
-    let (project, ld) = (project_name(hub), hub.leader.clone());
-    placeholder(hub, narrow, format!("{ld}任务"), format!("{project} · {ld}的计划与分配给成员的任务"), cx)
+/// Leader 任务（project_brain_jobs.ts）。
+pub fn brain_jobs(hub: &mut Hub, narrow: bool, window: &mut Window, cx: &mut Context<Hub>) -> Div {
+    let project = project_name(hub);
+    hub.brain_jobs_page(narrow, project, window, cx)
 }
 
 /// 成员与服务（main.ts 的 renderServices）。
