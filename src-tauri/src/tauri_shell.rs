@@ -343,3 +343,65 @@ pub(crate) fn focus_main_window(app: &tauri::AppHandle) {
         let _ = window.set_focus();
     }
 }
+
+/// Tauri 过渡期静态资源提供器：委托给 `AppHandle::asset_resolver()`，保持原 MIME 与路径语义不变。
+pub struct TauriAssets(tauri::AppHandle);
+
+impl TauriAssets {
+    pub fn new(app: tauri::AppHandle) -> Arc<Self> {
+        Arc::new(Self(app))
+    }
+}
+
+impl crate::web_assets::AssetProvider for TauriAssets {
+    fn get(&self, path: &str) -> Option<crate::web_assets::Asset> {
+        let asset = self.0.asset_resolver().get(path.to_owned())?;
+        Some(crate::web_assets::Asset {
+            mime_type: static_mime(&asset.mime_type, path),
+            bytes: std::borrow::Cow::Owned(asset.bytes),
+        })
+    }
+}
+
+fn static_mime(mime: &str, path: &str) -> &'static str {
+    let base = mime.split(';').next().unwrap_or(mime).trim();
+    match base {
+        "text/html" => "text/html",
+        "text/javascript" => "text/javascript",
+        "application/javascript" => "application/javascript",
+        "text/css" => "text/css",
+        "application/json" => "application/json",
+        "image/svg+xml" => "image/svg+xml",
+        "image/png" => "image/png",
+        "image/jpeg" => "image/jpeg",
+        "image/webp" => "image/webp",
+        "image/gif" => "image/gif",
+        "image/x-icon" => "image/x-icon",
+        "image/vnd.microsoft.icon" => "image/vnd.microsoft.icon",
+        "font/woff2" => "font/woff2",
+        "font/woff" => "font/woff",
+        "font/ttf" => "font/ttf",
+        "application/font-woff" => "application/font-woff",
+        "application/font-woff2" => "application/font-woff2",
+        "application/wasm" => "application/wasm",
+        "text/plain" => "text/plain",
+        "text/xml" => "text/xml",
+        "application/xml" => "application/xml",
+        _ => match path.rsplit('.').next() {
+            Some("html") => "text/html",
+            Some("js" | "mjs") => "text/javascript",
+            Some("css") => "text/css",
+            Some("json") => "application/json",
+            Some("svg") => "image/svg+xml",
+            Some("png") => "image/png",
+            Some("jpg" | "jpeg") => "image/jpeg",
+            Some("webp") => "image/webp",
+            Some("ico") => "image/x-icon",
+            Some("woff2") => "font/woff2",
+            Some("woff") => "font/woff",
+            Some("ttf") => "font/ttf",
+            Some("wasm") => "application/wasm",
+            _ => "application/octet-stream",
+        },
+    }
+}

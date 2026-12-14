@@ -34,6 +34,7 @@ pub enum ExecMode {
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Caller {
+    #[cfg_attr(not(test), allow(dead_code))] // S8 GPUI 进程内直连切换前仅单测调用
     Desktop,
     RemoteGateway,
 }
@@ -49,6 +50,7 @@ pub enum DispatchError {
 pub struct CommandEntry {
     pub name: &'static str,
     pub access: Access,
+    #[cfg_attr(not(test), allow(dead_code))] // S8 GPUI 进程内直连调度前仅单测读取
     pub exec: ExecMode,
     pub max_body: u64,
     pub handler: fn(&Core, Value) -> Result<Value, DispatchError>,

@@ -9,7 +9,7 @@ use crate::{
 };
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 pub struct Core {
@@ -29,6 +29,7 @@ pub struct Core {
 
     pub discussion: Arc<discussion::Runtime>,
     pub courier: Arc<project_brain::Courier>,
+    pub gateway: OnceLock<crate::remote_gateway::Gateway>,
     pub shutdown: Arc<AtomicBool>,
     quitting: AtomicBool,
 }
@@ -96,6 +97,7 @@ impl Core {
             antigravity,
             discussion,
             courier,
+            gateway: OnceLock::new(),
             shutdown,
             quitting: AtomicBool::new(false),
         }))
@@ -184,9 +186,12 @@ impl Core {
         });
     }
 
-    /// 进程真正退出前停掉后台循环、讨论与全部成员运行时。
+    /// 进程真正退出前停掉后台循环、讨论、远程网关与全部成员运行时。
     pub fn shutdown(&self) {
         self.shutdown.store(true, Ordering::SeqCst);
+        if let Some(gateway) = self.gateway.get() {
+            gateway.stop();
+        }
         self.discussion.stop();
         self.codex.stop();
         self.hermes.stop();
