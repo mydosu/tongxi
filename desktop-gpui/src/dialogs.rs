@@ -1344,7 +1344,7 @@ impl Hub {
             out.push(el);
         }
         if let Some(el) = self.render_services_modals(cx) {
-            out.push(el);
+            out.push(div().absolute().inset_0().occlude().child(el).into_any_element());
         }
         if let Some(el) = self.render_native_sessions_modal(cx) {
             out.push(el);
@@ -1377,6 +1377,7 @@ impl Hub {
                 .id("conv-context-backdrop")
                 .absolute()
                 .inset_0()
+                .occlude()
                 .on_click(cx.listener(|this, _, _, cx| this.close_context_menu(cx)))
                 .on_mouse_down(MouseButton::Right, cx.listener(|this, _, _, cx| this.close_context_menu(cx)))
                 .child(
@@ -1477,6 +1478,7 @@ impl Hub {
             .id(id)
             .absolute()
             .inset_0()
+            .occlude()
             .bg(rgba(0x403e6433))
             .flex()
             .items_center()
@@ -1755,6 +1757,7 @@ impl Hub {
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         if let Some(ActiveDialog::NewConversation(m)) = this.dialogs.active.as_mut() {
                                             m.project_dropdown_open = !m.project_dropdown_open;
+                                            m.coordinator_dropdown_open = false;
                                             cx.notify();
                                         }
                                     }))
@@ -1896,6 +1899,7 @@ impl Hub {
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         if let Some(ActiveDialog::NewConversation(m)) = this.dialogs.active.as_mut() {
                                             m.coordinator_dropdown_open = !m.coordinator_dropdown_open;
+                                            m.project_dropdown_open = false;
                                             cx.notify();
                                         }
                                     }))
@@ -2109,6 +2113,7 @@ impl Hub {
                             .on_click(cx.listener(|this, _, _, cx| {
                                 if let Some(ActiveDialog::ProjectBinding(m)) = this.dialogs.active.as_mut() {
                                     m.project_dropdown_open = !m.project_dropdown_open;
+                                    m.coordinator_dropdown_open = false;
                                     cx.notify();
                                 }
                             }))
@@ -2279,6 +2284,7 @@ impl Hub {
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     if let Some(ActiveDialog::ProjectBinding(m)) = this.dialogs.active.as_mut() {
                                         m.coordinator_dropdown_open = !m.coordinator_dropdown_open;
+                                        m.project_dropdown_open = false;
                                         cx.notify();
                                     }
                                 }))
@@ -3116,16 +3122,16 @@ impl Hub {
                             _ => return,
                         };
                         if let Some(d) = this.detail.as_ref().filter(|d| d.conversation.id == cid) {
-                            if let Some(s) = d.sessions.iter().find(|s| s.agent_id == val) {
-                                let models = this.runtimes.get(&val).map(|r| r.models.clone()).unwrap_or_default();
-                                let def = this.runtimes.get(&val).and_then(|r| r.default_model.clone());
-                                let prov = selected_provider(&models, s.model.as_deref().or(def.as_deref()));
-                                if let Some(ActiveDialog::SessionModel(m)) = this.dialogs.active.as_mut() {
-                                    m.agent_id = val;
-                                    m.provider = prov;
-                                    m.model = s.model.clone().unwrap_or_default();
-                                    m.effort = s.reasoning_effort.clone().unwrap_or_default();
-                                }
+                            let s = d.sessions.iter().find(|s| s.agent_id == val).cloned().unwrap_or_default();
+                            let base = crate::snapshot::base_agent(&val);
+                            let models = this.runtimes.get(base).map(|r| r.models.clone()).unwrap_or_default();
+                            let def = this.runtimes.get(base).and_then(|r| r.default_model.clone());
+                            let prov = selected_provider(&models, s.model.as_deref().or(def.as_deref()));
+                            if let Some(ActiveDialog::SessionModel(m)) = this.dialogs.active.as_mut() {
+                                m.agent_id = val;
+                                m.provider = prov;
+                                m.model = s.model.unwrap_or_default();
+                                m.effort = s.reasoning_effort.unwrap_or_default();
                             }
                         }
                     }),
@@ -3210,7 +3216,8 @@ impl Hub {
                                     cx.spawn_in(window, async move |this, cx| {
                                         if let Ok(snap) = task.await {
                                             let _ = this.update_in(cx, |this, window, cx| {
-                                                this.adopt_runtime(&aid_c, snap, cx);
+                                                let base = crate::snapshot::base_agent(&aid_c).to_string();
+                                                this.adopt_runtime(&base, snap, cx);
                                                 this.open_session_model_modal(cid_c, Some(aid_c), window, cx);
                                             });
                                         }

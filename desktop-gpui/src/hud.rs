@@ -525,12 +525,19 @@ fn open_hud(
             rt.hud_hwnd = hwnd;
         }
         let rt_close = Rc::clone(&runtime_for_win);
-        window.on_window_should_close(cx, move |_, cx| {
+        window.on_window_should_close(cx, move |_, _| {
             if shell_for_close.is_exiting() {
                 true
             } else {
-                let _ = close_hud(&rt_close, cx);
-                false
+                let (core, shell) = {
+                    let mut rt = rt_close.borrow_mut();
+                    rt.hud_hwnd = 0;
+                    rt.hud_window = None;
+                    (Arc::clone(&rt.core), Arc::clone(&rt.shell))
+                };
+                shell.focus_main_window();
+                core.events.emit("hud:active", &false);
+                true
             }
         });
         shell_for_open.hide_main_window();
@@ -804,7 +811,7 @@ impl Render for HudView {
                 spread_radius: px(0.),
                 inset: false,
             }])
-            // 拖动手柄：可按住拖动 HUD 浮窗
+            // 拖动手柄：可按住拖动 HUD 浮窗（独立非按钮区域）
             .child(
                 div()
                     .id("hud-drag-grip")
@@ -817,6 +824,7 @@ impl Render for HudView {
                     .justify_center()
                     .text_size(px(13.))
                     .text_color(rgb(0x8d939c))
+                    .cursor_grab()
                     .hover(|d| d.bg(rgb(0xeef0f2)).text_color(rgb(0x4b5059)))
                     .window_control_area(WindowControlArea::Drag)
                     .child("⋮⋮"),

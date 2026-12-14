@@ -1238,6 +1238,7 @@ impl Hub {
                 .id("member-panel-backdrop")
                 .absolute()
                 .inset_0()
+                .occlude()
                 .on_click(cx.listener(|this, _, _, cx| {
                     if let Some(p) = this.member_panel.project_draft.as_mut() {
                         if p.open_dropdown.is_some() {
@@ -1625,22 +1626,24 @@ impl Hub {
                             .child(div().flex_1().min_w_0().child(Input::new(&seat.rename_input).appearance(false).text_size(px(12.)))),
                     )
                     .child(div().text_size(px(11.)).text_color(rgb(0x8a90a8)).child(format!("{global_n} 的会话")))
-                    .when(extra_seat, |d| {
-                        let sid_rm = sid.clone();
-                        d.child(
-                            panel_secondary_button(
-                                SharedString::from(format!("rm-seat-{sid}")),
-                                btn,
-                                "撤掉",
-                                saving,
+                        .when(extra_seat, |d| {
+                            let sid_rm = sid.clone();
+                            d.child(
+                                panel_secondary_button(
+                                    SharedString::from(format!("rm-seat-{sid}")),
+                                    btn,
+                                    "撤掉",
+                                    saving,
+                                )
+                                .h(px(24.))
+                                .px(px(6.))
+                                .when(!saving, |d| {
+                                    d.on_click(cx.listener(move |this, _, window, cx| {
+                                        this.remove_project_seat_cmd(sid_rm.clone(), window, cx);
+                                    }))
+                                }),
                             )
-                            .h(px(24.))
-                            .px(px(6.))
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                this.remove_project_seat_cmd(sid_rm.clone(), window, cx);
-                            })),
-                        )
-                    }),
+                        }),
             );
 
             if providers.len() > 1 {
@@ -1905,7 +1908,9 @@ impl Hub {
                         .child(div().flex().flex_col().gap(px(6.)).children(roster_rows))
                         .child(
                             panel_secondary_button("roster-save-btn", btn, "更新成员", saving)
-                                .on_click(cx.listener(|this, _, window, cx| this.update_project_roster_cmd(window, cx))),
+                                .when(!saving, |d| {
+                                    d.on_click(cx.listener(|this, _, window, cx| this.update_project_roster_cmd(window, cx)))
+                                }),
                         )
                         .child(div().text_size(px(11.5)).line_height(px(18.)).text_color(rgb(0x8a90a8)).child("勾选参加这个项目的成员（至少一位）。新加入的成员会自动建好专属会话；移出的成员会话和历史都保留，加回来就恢复。")),
                 )
@@ -1942,7 +1947,9 @@ impl Hub {
                         )
                         .child(
                             panel_secondary_button("seat-add-btn", btn, "再开一个会话", saving)
-                                .on_click(cx.listener(|this, _, window, cx| this.add_project_seat_cmd(window, cx))),
+                                .when(!saving, |d| {
+                                    d.on_click(cx.listener(|this, _, window, cx| this.add_project_seat_cmd(window, cx)))
+                                }),
                         )
                         .child(div().text_size(px(11.5)).line_height(px(18.)).text_color(rgb(0x8a90a8)).child(format!("同一成员最多开 4 个会话，彼此平行、不分主次，{}把它们当作不同成员派活。", ld(&leader, false, true)))),
                 )

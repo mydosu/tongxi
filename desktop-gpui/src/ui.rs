@@ -115,10 +115,11 @@ pub fn face(f: &Face, size: f32, radius: f32, ring_w: f32) -> AnyElement {
 }
 
 /// 页头（chat-header）：高 68、下边一道细线；左边 h1 17px + p 12px，右边动作按钮。窗口 ≤980 时左内边距 18。
+/// 只有左侧非交互标题空白区挂 `WindowControlArea::Drag`；右侧 `actions` 与最右 184px 窗口按钮预留区绝不挂 Drag，避免 Windows `WM_NCHITTEST` 吞掉点击。
 pub fn page_header(narrow: bool, heading: impl IntoElement, actions: impl IntoElement) -> Stateful<Div> {
     div().id("chat-header").h(px(68.)).flex_none().flex().items_center().gap(px(14.)).pl(px(if narrow { 18. } else { 24. })).pr(px(184.))
-        .border_b_1().border_color(rgba(LINE)).window_control_area(WindowControlArea::Drag)
-        .child(div().flex().items_center().gap(px(13.)).flex_1().min_w_0().child(heading))
+        .border_b_1().border_color(rgba(LINE))
+        .child(div().id("chat-header-drag").flex().items_center().gap(px(13.)).flex_1().min_w_0().h_full().window_control_area(WindowControlArea::Drag).child(heading))
         .child(actions)
 }
 
