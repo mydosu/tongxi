@@ -1,6 +1,7 @@
 # 依赖与构建产物
 node_modules/
 dist/
+/target/
 src-tauri/target/
 
 # 本机运行数据与验收证据

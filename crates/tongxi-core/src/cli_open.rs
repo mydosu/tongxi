@@ -138,7 +138,7 @@ fn cli_session(directory: &Path, agent: &str, native: &str) -> Result<String> {
 }
 
 /// CLI 所在的终端窗口（其中 PowerShell 的进程）。
-pub(crate) struct Window {
+pub struct Window {
     handle: windows_sys::Win32::Foundation::HANDLE,
 }
 // 进程句柄只用来等待退出，可以跨线程交给等待线程。
@@ -146,7 +146,7 @@ unsafe impl Send for Window {}
 
 impl Window {
     /// 同席重启后重新认领还开着的 CLI 窗口：进程还在且确实是 PowerShell 才算（防进程号被复用）。
-    pub(crate) fn attach(pid: u32) -> Option<Window> {
+    pub fn attach(pid: u32) -> Option<Window> {
         use windows_sys::Win32::Foundation::CloseHandle;
         use windows_sys::Win32::System::Threading::{
             OpenProcess, QueryFullProcessImageNameW, PROCESS_QUERY_LIMITED_INFORMATION,
@@ -250,7 +250,7 @@ pub(crate) fn launch(
 
 /// CLI 窗口关闭后收回会话：把移交期间 CLI 里新增的对话补进同席，再解除暂停。
 /// 读原生会话库（DSH 还要解压）不占同席的存储锁。返回补进来的条数。
-pub(crate) fn finish(store: &std::sync::Mutex<Store>, conversation_id: &str, agent: &str) -> usize {
+pub fn finish(store: &std::sync::Mutex<Store>, conversation_id: &str, agent: &str) -> usize {
     let saved = store
         .lock()
         .ok()

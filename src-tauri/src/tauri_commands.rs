@@ -2,10 +2,10 @@
 //!
 //! 约束：函数名、业务参数名与参数类型全部冻结，阻塞命令走 `async fn` + `spawn_blocking`。
 
-use crate::codex::RuntimeSnapshot;
-use crate::core::Core;
-use crate::store::{Agent, Conversation, ConversationDetail, Message, RunRecord};
-use crate::{commands, remote_gateway};
+use tongxi_core::codex::RuntimeSnapshot;
+use tongxi_core::core::Core;
+use tongxi_core::store::{Agent, Conversation, ConversationDetail, Message, RunRecord};
+use tongxi_core::{commands, remote_gateway};
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use tauri::State;
@@ -41,7 +41,7 @@ pub async fn set_hud_enabled(core: State<'_, Arc<Core>>, enabled: bool) -> Resul
 #[tauri::command]
 pub fn list_backgrounds(
     core: State<'_, Arc<Core>>,
-) -> Result<Vec<crate::backgrounds::Background>, String> {
+) -> Result<Vec<tongxi_core::backgrounds::Background>, String> {
     commands::desktop::list_backgrounds(&core)
 }
 
@@ -85,7 +85,7 @@ pub fn remove_background(core: State<'_, Arc<Core>>, id: String) -> Result<(), S
 }
 
 #[tauri::command]
-pub fn own_avatars(core: State<'_, Arc<Core>>) -> Result<crate::avatars::OwnAvatars, String> {
+pub fn own_avatars(core: State<'_, Arc<Core>>) -> Result<tongxi_core::avatars::OwnAvatars, String> {
     commands::desktop::own_avatars(&core)
 }
 
@@ -110,22 +110,22 @@ pub fn set_agent_avatar(
 #[tauri::command]
 pub fn companion_config(
     core: State<'_, Arc<Core>>,
-) -> Result<crate::companion::CompanionView, String> {
+) -> Result<tongxi_core::companion::CompanionView, String> {
     commands::desktop::companion_config(&core)
 }
 
 #[tauri::command]
 pub fn save_companion(
     core: State<'_, Arc<Core>>,
-    config: crate::companion::CompanionInput,
-) -> Result<crate::companion::CompanionView, String> {
+    config: tongxi_core::companion::CompanionInput,
+) -> Result<tongxi_core::companion::CompanionView, String> {
     commands::desktop::save_companion(&core, config)
 }
 
 #[tauri::command]
 pub async fn test_companion(
     core: State<'_, Arc<Core>>,
-    config: crate::companion::CompanionInput,
+    config: tongxi_core::companion::CompanionInput,
 ) -> Result<Vec<String>, String> {
     blocking!(core, "测试陪伴连接异常", |c| {
         commands::desktop::test_companion(&c, config)
@@ -133,7 +133,7 @@ pub async fn test_companion(
 }
 
 #[tauri::command(async)]
-pub fn scan_agents(core: State<'_, Arc<Core>>) -> Vec<crate::agent_setup::AgentEnv> {
+pub fn scan_agents(core: State<'_, Arc<Core>>) -> Vec<tongxi_core::agent_setup::AgentEnv> {
     commands::desktop::scan_agents(&core)
 }
 
@@ -148,14 +148,14 @@ pub fn setup_agent(agent_id: String) -> Result<String, String> {
 }
 
 #[tauri::command]
-pub async fn check_app_update() -> Result<Option<crate::updater::Update>, String> {
+pub async fn check_app_update() -> Result<Option<tongxi_core::updater::Update>, String> {
     blocking!("检查更新异常", commands::desktop::check_app_update())
 }
 
 #[tauri::command]
 pub async fn apply_app_update(
     core: State<'_, Arc<Core>>,
-    update: crate::updater::Update,
+    update: tongxi_core::updater::Update,
 ) -> Result<(), String> {
     blocking!(core, "更新任务异常", |c| {
         commands::desktop::apply_app_update(&c, update)
@@ -213,7 +213,7 @@ pub fn reset_remote_gateway_token(
 #[tauri::command]
 pub fn list_projects(
     core: State<'_, Arc<Core>>,
-) -> Result<Vec<crate::project_store::Project>, String> {
+) -> Result<Vec<tongxi_core::project_store::Project>, String> {
     commands::projects::list_projects(&core)
 }
 
@@ -222,7 +222,7 @@ pub fn register_project(
     core: State<'_, Arc<Core>>,
     name: String,
     root: String,
-) -> Result<crate::project_store::Project, String> {
+) -> Result<tongxi_core::project_store::Project, String> {
     commands::projects::register_project(&core, &name, &root)
 }
 
@@ -239,7 +239,7 @@ pub fn bind_project(
 pub fn release_project(
     core: State<'_, Arc<Core>>,
     project_id: String,
-) -> Result<Vec<crate::project_store::Project>, String> {
+) -> Result<Vec<tongxi_core::project_store::Project>, String> {
     commands::projects::release_project(&core, &project_id)
 }
 
@@ -248,7 +248,7 @@ pub fn set_project_summary(
     core: State<'_, Arc<Core>>,
     project_id: String,
     enabled: bool,
-) -> Result<crate::project_store::Project, String> {
+) -> Result<tongxi_core::project_store::Project, String> {
     commands::projects::set_project_summary(&core, &project_id, enabled)
 }
 
@@ -256,7 +256,7 @@ pub fn set_project_summary(
 pub fn set_project_coordinator(
     core: State<'_, Arc<Core>>,
     conversation_id: String,
-    coordinator: crate::project_store::RoleChoice,
+    coordinator: tongxi_core::project_store::RoleChoice,
 ) -> Result<ConversationDetail, String> {
     commands::projects::set_project_coordinator(&core, &conversation_id, &coordinator)
 }
@@ -301,7 +301,7 @@ pub fn set_project_grants(
 pub fn project_session_bindings(
     core: State<'_, Arc<Core>>,
     conversation_id: String,
-) -> Result<Vec<crate::project_sessions::SessionBinding>, String> {
+) -> Result<Vec<tongxi_core::project_sessions::SessionBinding>, String> {
     commands::projects::project_session_bindings(&core, &conversation_id)
 }
 
@@ -355,15 +355,15 @@ pub fn rename_project_seat(
 pub fn bind_project_sessions(
     core: State<'_, Arc<Core>>,
     conversation_id: String,
-    bindings: Vec<crate::project_sessions::BindingChoice>,
-) -> Result<Vec<crate::project_sessions::SessionBinding>, String> {
+    bindings: Vec<tongxi_core::project_sessions::BindingChoice>,
+) -> Result<Vec<tongxi_core::project_sessions::SessionBinding>, String> {
     commands::projects::bind_project_sessions(&core, &conversation_id, &bindings)
 }
 
 #[tauri::command]
 pub fn discussion_status(
     core: State<'_, Arc<Core>>,
-) -> Result<Option<crate::group_store::Discussion>, String> {
+) -> Result<Option<tongxi_core::group_store::Discussion>, String> {
     commands::projects::discussion_status(&core)
 }
 
@@ -375,7 +375,7 @@ pub fn start_discussion(
     content: String,
     participants: Vec<String>,
     rounds: u32,
-) -> Result<crate::group_store::Discussion, String> {
+) -> Result<tongxi_core::group_store::Discussion, String> {
     commands::projects::start_discussion(
         &core,
         &conversation_id,
@@ -390,7 +390,7 @@ pub fn start_discussion(
 pub async fn cancel_discussion(
     core: State<'_, Arc<Core>>,
     id: String,
-) -> Result<crate::group_store::Discussion, String> {
+) -> Result<tongxi_core::group_store::Discussion, String> {
     blocking!(core, "停止讨论任务异常", |c| {
         commands::projects::cancel_discussion(&c, &id)
     })
@@ -399,7 +399,7 @@ pub async fn cancel_discussion(
 // ── 服务更新与 Albion / OpenCode / Antigravity 运行时（24 条）──
 
 #[tauri::command]
-pub fn service_inventory(core: State<'_, Arc<Core>>) -> Vec<crate::services::ServiceInfo> {
+pub fn service_inventory(core: State<'_, Arc<Core>>) -> Vec<tongxi_core::services::ServiceInfo> {
     commands::services::service_inventory(&core)
 }
 
@@ -407,7 +407,7 @@ pub fn service_inventory(core: State<'_, Arc<Core>>) -> Vec<crate::services::Ser
 pub async fn check_service_update(
     core: State<'_, Arc<Core>>,
     service_id: String,
-) -> Result<crate::services::CheckResult, String> {
+) -> Result<tongxi_core::services::CheckResult, String> {
     blocking!(core, "检查任务未正常完成，请重试", |c| {
         commands::services::check_service_update(&c, &service_id)
     })
@@ -417,7 +417,7 @@ pub async fn check_service_update(
 pub async fn prepare_service_update(
     core: State<'_, Arc<Core>>,
     service_id: String,
-) -> Result<crate::services::PlanResult, String> {
+) -> Result<tongxi_core::services::PlanResult, String> {
     blocking!(core, "准备任务未正常完成，请重试", |c| {
         commands::services::prepare_service_update(&c, &service_id)
     })
@@ -427,7 +427,7 @@ pub async fn prepare_service_update(
 pub async fn service_update_status(
     core: State<'_, Arc<Core>>,
     service_id: String,
-) -> Result<crate::services::UpdateStatus, String> {
+) -> Result<tongxi_core::services::UpdateStatus, String> {
     blocking!(core, "读取更新状态异常", |c| {
         commands::services::service_update_status(&c, &service_id)
     })
@@ -911,7 +911,7 @@ pub fn share_project_agent_message(
     group_id: String,
     agent_chat_id: String,
     message_id: String,
-) -> Result<crate::project_store::TeamMessage, String> {
+) -> Result<tongxi_core::project_store::TeamMessage, String> {
     commands::chat::share_project_agent_message(&core, &group_id, &agent_chat_id, &message_id)
 }
 
@@ -921,14 +921,14 @@ pub fn remove_conversation_item(
     conversation_id: String,
     kind: String,
     id: String,
-) -> Result<crate::conversation_cleanup::RemovedItem, String> {
+) -> Result<tongxi_core::conversation_cleanup::RemovedItem, String> {
     commands::chat::remove_conversation_item(&core, &conversation_id, &kind, &id)
 }
 
 #[tauri::command]
 pub fn pending_chat_questions(
     core: State<'_, Arc<Core>>,
-) -> Result<Vec<crate::chat_questions::Pending>, String> {
+) -> Result<Vec<tongxi_core::chat_questions::Pending>, String> {
     commands::chat::pending_chat_questions(&core)
 }
 
@@ -948,7 +948,7 @@ pub fn stage_attachment(
     name: String,
     mime: String,
     data: String,
-) -> Result<crate::attachments::Attachment, String> {
+) -> Result<tongxi_core::attachments::Attachment, String> {
     commands::chat::stage_attachment(&core, &conversation_id, &name, &mime, &data)
 }
 
@@ -975,7 +975,7 @@ pub fn reveal_file(path: String) -> Result<(), String> {
 pub fn paste_clipboard_files(
     core: State<'_, Arc<Core>>,
     conversation_id: String,
-) -> Result<Vec<crate::attachments::Attachment>, String> {
+) -> Result<Vec<tongxi_core::attachments::Attachment>, String> {
     commands::chat::paste_clipboard_files(&core, &conversation_id)
 }
 
@@ -985,7 +985,7 @@ pub fn answer_chat_question(
     conversation_id: String,
     question_id: String,
     content: String,
-) -> Result<crate::chat_questions::Question, String> {
+) -> Result<tongxi_core::chat_questions::Question, String> {
     commands::chat::answer_chat_question(&core, &conversation_id, &question_id, &content)
 }
 
@@ -993,7 +993,7 @@ pub fn answer_chat_question(
 pub async fn project_inquiries(
     core: State<'_, Arc<Core>>,
     conversation_id: String,
-) -> Result<Vec<crate::project_inquiries::Inquiry>, String> {
+) -> Result<Vec<tongxi_core::project_inquiries::Inquiry>, String> {
     blocking!(core, "获取项目提问异常", |c| {
         commands::chat::project_inquiries(&c, &conversation_id)
     })
@@ -1005,7 +1005,7 @@ pub fn answer_project_inquiry(
     conversation_id: String,
     inquiry_id: String,
     answer: String,
-) -> Result<crate::project_inquiries::Inquiry, String> {
+) -> Result<tongxi_core::project_inquiries::Inquiry, String> {
     commands::chat::answer_project_inquiry(&core, &conversation_id, &inquiry_id, &answer)
 }
 
@@ -1023,7 +1023,7 @@ pub async fn brain_live_jobs(
 pub async fn brain_overview(
     core: State<'_, Arc<Core>>,
     conversation_id: String,
-) -> Result<crate::project_brain::BrainOverview, String> {
+) -> Result<tongxi_core::project_brain::BrainOverview, String> {
     blocking!(core, "获取主脑概览异常", |c| {
         commands::chat::brain_overview(&c, &conversation_id)
     })
@@ -1129,7 +1129,7 @@ pub async fn native_sessions(
     core: State<'_, Arc<Core>>,
     agent_id: String,
     conversation_id: Option<String>,
-) -> Result<Vec<crate::codex::NativeSession>, String> {
+) -> Result<Vec<tongxi_core::codex::NativeSession>, String> {
     blocking!(core, "获取原生会话异常", |c| {
         commands::chat::native_sessions(&c, &agent_id, conversation_id.as_deref())
     })

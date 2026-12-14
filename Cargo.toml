@@ -1,0 +1,15 @@
+[workspace]
+resolver = "2"
+members = ["crates/tongxi-core", "src-tauri"]
+exclude = ["desktop-gpui", "mobile"]
+
+[workspace.package]
+version = "3.9.15"
+edition = "2021"
+
+[profile.release]
+strip = true
+lto = true
+codegen-units = 1
+opt-level = "s"
+panic = "abort"

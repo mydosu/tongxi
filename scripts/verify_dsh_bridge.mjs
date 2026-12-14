@@ -9,7 +9,7 @@ import { join, dirname } from 'node:path';
 import { tmpdir } from 'node:os';
 import { fileURLToPath } from 'node:url';
 
-const src = join(dirname(fileURLToPath(import.meta.url)), '../src-tauri/src');
+const src = join(dirname(fileURLToPath(import.meta.url)), '../crates/tongxi-core/src');
 const bridge = readFileSync(join(src, 'dsh_bridge.mjs'), 'utf8');
 const MODES = [
   ['私聊', {}],

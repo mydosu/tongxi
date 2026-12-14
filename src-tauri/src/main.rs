@@ -1,68 +1,11 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-mod folder_picker;
-mod quota;
-mod commands;
-mod core;
-mod events;
-mod shell;
-mod tauri_shell;
-mod web_assets;
-mod project_inquiries;
-mod project_brain;
-mod brain_watch;
-mod project_requests;
-mod prompts;
-mod quota_reset;
-mod cli_open;
-mod cli_transcript;
-mod acp_transport;
-mod agent_setup;
-mod albion;
-mod albion_openai;
-#[cfg(test)]
-mod attachment_tests;
-mod attachments;
-mod avatars;
-mod backgrounds;
-#[cfg(test)]
-mod chat_question_tests;
-mod chat_questions;
-mod chat_text;
-mod claude;
-mod clients;
-mod companion;
-mod codex;
-mod conversation_cleanup;
-mod goat;
-mod discussion;
-mod dsh;
-mod group_store;
-mod hermes;
-mod opencode;
-mod antigravity;
-mod updater;
-mod diagnostics;
-mod models;
-mod process_scope;
-mod project_memory;
-mod project_sessions;
-mod project_store;
-mod project_tools;
-mod project_worktree;
-mod pricing;
-mod remote_gateway;
-mod rpc;
-mod service_apply;
-mod service_install;
-mod service_plans;
-mod service_updates;
-mod services;
-mod store;
 mod tauri_commands;
+mod tauri_shell;
 
 use std::sync::Arc;
 use tauri::Manager;
+use tongxi_core::{cli_open, commands, core, events, project_tools, remote_gateway};
 
 /// 关同席：有主脑正在回复就先让它写交接，写完（最多两分钟）再退出；等的时候再关一次直接退出。
 fn quit(app: &tauri::AppHandle) {

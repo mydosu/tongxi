@@ -8,7 +8,7 @@ const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const destination = resolve(root, 'release', 'Agent Hub.exe');
 const version = JSON.parse(await readFile(resolve(root, 'package.json'), 'utf8')).version;
 const archive = resolve(root, 'release', `v${version}`);
-const source = resolve(root, 'src-tauri', 'target', 'release', 'local-agent-hub.exe');
+const source = resolve(root, 'target', 'release', 'local-agent-hub.exe');
 const binary = await readFile(source);
 const manifest = {
   version,

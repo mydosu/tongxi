@@ -1,8 +1,8 @@
 //! Tauri 桌面壳实现：窗口、HUD、托盘唤起、快捷键查询与直接退出。
 
-use crate::core::Core;
-use crate::events::EventBus;
-use crate::shell::Shell;
+use tongxi_core::core::Core;
+use tongxi_core::events::EventBus;
+use tongxi_core::shell::Shell;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use tauri::Manager;
@@ -353,10 +353,10 @@ impl TauriAssets {
     }
 }
 
-impl crate::web_assets::AssetProvider for TauriAssets {
-    fn get(&self, path: &str) -> Option<crate::web_assets::Asset> {
+impl tongxi_core::web_assets::AssetProvider for TauriAssets {
+    fn get(&self, path: &str) -> Option<tongxi_core::web_assets::Asset> {
         let asset = self.0.asset_resolver().get(path.to_owned())?;
-        Some(crate::web_assets::Asset {
+        Some(tongxi_core::web_assets::Asset {
             mime_type: static_mime(&asset.mime_type, path),
             bytes: std::borrow::Cow::Owned(asset.bytes),
         })

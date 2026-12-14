@@ -1498,7 +1498,7 @@ impl Store {
     }
 
     /// 移交记录：(会话, 成员, 原生会话, CLI 窗口进程号, 移交时刻毫秒)。
-    pub(crate) fn saved_cli_handoffs(&self) -> Result<Vec<(String, String, String, u32, i64)>> {
+    pub fn saved_cli_handoffs(&self) -> Result<Vec<(String, String, String, u32, i64)>> {
         let mut statement = self
             .connection
             .prepare("SELECT conversation_id,agent_id,native_session_id,pid,since FROM cli_handoffs")

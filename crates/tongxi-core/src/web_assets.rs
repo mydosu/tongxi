@@ -53,7 +53,7 @@ pub fn mime_type_for(path: &str) -> &'static str {
 #[cfg(feature = "embedded-assets")]
 #[allow(dead_code)]
 static DIST_DIR: include_dir::Dir<'static> =
-    include_dir::include_dir!("$CARGO_MANIFEST_DIR/../dist");
+    include_dir::include_dir!("$CARGO_MANIFEST_DIR/../../dist");
 
 /// 编译期嵌入 `dist/` 构建产物的静态资源提供器（由 `embedded-assets` feature 门控）。
 #[cfg(feature = "embedded-assets")]

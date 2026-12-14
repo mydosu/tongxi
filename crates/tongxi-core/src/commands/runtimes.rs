@@ -511,11 +511,11 @@ pub(crate) fn cli_handoffs_from(store: &Arc<Mutex<Store>>) -> Vec<Value> {
         .collect()
 }
 
-pub(crate) fn emit_cli_handoffs_with(store: &Arc<Mutex<Store>>, events: &EventBus) {
+pub fn emit_cli_handoffs_with(store: &Arc<Mutex<Store>>, events: &EventBus) {
     events.emit("cli-handoffs", &cli_handoffs_from(store));
 }
 
-pub(crate) fn watch_cli(
+pub fn watch_cli(
     store: Arc<Mutex<Store>>,
     events: Arc<EventBus>,
     window: cli_open::Window,
