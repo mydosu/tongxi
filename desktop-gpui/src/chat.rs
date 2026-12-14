@@ -3,26 +3,27 @@
 //! 数值取自 Chromium 计算样式（_tmp/gpui/ref/ref-direct.json）与 theme.css 里非 HUD 的那一套。
 
 use std::{
+    cell::{Cell, RefCell},
     collections::{HashMap, HashSet},
     rc::Rc,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use gpui_kit::{
-    component::{input::Textarea, message_scroller::MessageScroller},
+    component::{input::{Textarea, TextareaState}, message_scroller::MessageScroller},
     prelude::FluentBuilder as _, *,
 };
 use serde_json::json;
 
 use crate::{
     data::{self, entry_busy, Attachment, Entry},
-    harness_key, md, prefs,
+    harness_key, inquiries::IGNORED_ANSWER, md, prefs,
     snapshot::base_agent,
     text::{Kind as TextKind, Paragraph, Span},
     thumb,
     transport::invoke,
     types::{ChatQuestion, ConversationDetail, Discussion, Message, ModelOption, RunRecord, RunToolEvent, RuntimeSnapshot, Session},
-    ui::{self, icon, page_header, primary_button, title_block, Face, INK, LINE},
+    ui::{self, icon, page_header, primary_button, Face, INK, LINE},
     Hub, Thumbs,
 };
 
@@ -41,8 +42,6 @@ pub struct Chat {
     pub sig: String,
     pub entries: Rc<Vec<Entry>>,
     pub sending: bool,
-    /// 展开着思考过程的条目。
-    pub open_thoughts: HashSet<String>,
     /// 模型 / 思考强度面板、群聊设置面板。
     pub model_open: bool,
     pub discussion_open: bool,
@@ -64,7 +63,6 @@ impl Chat {
             sig: String::new(),
             entries: Rc::new(Vec::new()),
             sending: false,
-            open_thoughts: HashSet::new(),
             model_open: false,
             discussion_open: false,
             participants: gp.participants,
@@ -85,38 +83,409 @@ impl Chat {
     }
 }
 
+// ---------------- 展开状态 / 右键菜单 / 问答弹窗（私聊、成员会话共用） ----------------
+
+/// 要删的、要复制的那条消息（message_menu.ts 的 MessageTarget 加上正文）。
+#[derive(Clone)]
+pub struct MsgTarget { pub conversation: String, pub kind: &'static str, pub id: String, pub text: String }
+struct MsgMenu { at: Point<Pixels>, target: MsgTarget }
+struct AnswerState { q: ChatQuestion, input: Entity<TextareaState>, busy: bool, error: String }
+/// 拖动输入框顶边：（按下时的 y，按下时的高度，现在的高度）。
+struct ComposerDrag { y: f32, from: f32, now: f32 }
+
+thread_local! {
+    // 思考 / 工具的展开：用户点过的记下来，没点过的按默认（思考中展开、其余收起）。
+    static CHOSEN: RefCell<HashMap<String, bool>> = RefCell::new(HashMap::new());
+    static SCROLLS: RefCell<HashMap<String, ScrollHandle>> = RefCell::new(HashMap::new());
+    static MENU: RefCell<Option<MsgMenu>> = RefCell::new(None);
+    static ANSWER: RefCell<Option<AnswerState>> = RefCell::new(None);
+    static RECLAIM: RefCell<Option<(String, String)>> = RefCell::new(None);
+    static OVERLAY_FOCUS: RefCell<Option<FocusHandle>> = RefCell::new(None);
+    static OPENING_CLIENT: Cell<bool> = Cell::new(false);
+    static DRAG: RefCell<Option<ComposerDrag>> = RefCell::new(None);
+    // 失败重试复用同一个 messageId（后端据此幂等）；正在停下上一条回复、停下后再发的会话。
+    static RETRY: RefCell<HashMap<String, String>> = RefCell::new(HashMap::new());
+    static WAITING: RefCell<HashSet<String>> = RefCell::new(HashSet::new());
+    static BACKDROP_CLOSED: Cell<Option<Instant>> = Cell::new(None);
+}
+
+/// 同一个会话里同样内容的消息重发，沿用上次的 messageId；发成功了再 forget。
+pub fn message_id_for(room: &str, content: &str) -> String {
+    RETRY.with(|m| m.borrow_mut().entry(format!("{room}\u{0}{content}")).or_insert_with(|| uuid::Uuid::new_v4().to_string()).clone())
+}
+pub fn forget_message_id(room: &str, content: &str) { RETRY.with(|m| { m.borrow_mut().remove(&format!("{room}\u{0}{content}")); }); }
+
+/// 输入框 maxlength=16000。
+pub const MAX_CHARS: usize = 16000;
+pub fn too_long(text: &str) -> bool { text.chars().count() > MAX_CHARS }
+
+/// 点遮罩关掉面板和点开面板的按钮是同一下点击：刚被遮罩关掉的 300ms 内，按钮不要再把它打开。
+pub fn recently_closed_by_backdrop() -> bool { BACKDROP_CLOSED.with(|b| b.get().is_some_and(|t| t.elapsed() < Duration::from_millis(300))) }
+
+pub fn disclosed(key: &str, default: bool) -> bool { CHOSEN.with(|m| m.borrow().get(key).copied().unwrap_or(default)) }
+
+fn scroll_handle(key: &str) -> ScrollHandle { SCROLLS.with(|m| m.borrow_mut().entry(key.to_string()).or_default().clone()) }
+
+fn overlay_focus(cx: &mut App) -> FocusHandle {
+    OVERLAY_FOCUS.with(|f| f.borrow_mut().get_or_insert_with(|| cx.focus_handle()).clone())
+}
+
+/// 把一个铺满父元素的浮层放到整个窗口上（页面只占右侧，弹窗要盖住侧栏）。
+fn window_overlay(window: &Window, child: AnyElement) -> AnyElement {
+    let vp = window.viewport_size();
+    deferred(anchored().position(point(px(0.), px(0.))).child(div().relative().w(vp.width).h(vp.height).child(child))).with_priority(5).into_any_element()
+}
+
+impl Hub {
+    /// 展开 / 收起一块（思考、工具）；行高变了，通知虚拟列表重新量这一行。
+    pub fn toggle_disclosure(&mut self, key: String, now: bool, ix: usize, cx: &mut Context<Self>) {
+        CHOSEN.with(|m| m.borrow_mut().insert(key, !now));
+        self.scroller.update(cx, |s, cx| s.remeasure_items(ix..ix + 1, cx));
+        cx.notify();
+    }
+
+    pub fn open_message_menu(&mut self, target: MsgTarget, at: Point<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
+        MENU.with(|m| *m.borrow_mut() = Some(MsgMenu { at, target }));
+        let focus = overlay_focus(cx);
+        window.focus(&focus, cx);
+        cx.notify();
+    }
+
+    pub fn close_message_menu(&mut self, cx: &mut Context<Self>) {
+        if MENU.with(|m| m.borrow_mut().take()).is_some() { cx.notify(); }
+    }
+
+    /// message_menu 的「删除消息」：只删本机这一条，成功后重载列表和当前会话。
+    pub fn delete_message(&mut self, target: MsgTarget, window: &mut Window, cx: &mut Context<Self>) {
+        let task = invoke::<serde_json::Value>(cx, "remove_conversation_item", json!({ "conversationId": target.conversation, "kind": target.kind, "id": target.id }));
+        cx.spawn_in(window, async move |this, cx| {
+            match task.await {
+                Ok(_) => {
+                    let _ = this.update(cx, |this, cx| {
+                        this.refresh_list_via_window(false, cx);
+                        this.reload_detail(cx);
+                        this.reload_room(cx);
+                        this.toast("本机记录已删除", false, cx);
+                    });
+                }
+                Err(e) => { let _ = this.update(cx, |this, cx| this.toast(e, true, cx)); }
+            }
+        }).detach();
+    }
+
+    /// 回答私聊 / 成员会话里的提问：弹出作答窗（chat_questions.ts 的 answerDialog）。
+    pub fn open_answer(&mut self, q: ChatQuestion, window: &mut Window, cx: &mut Context<Self>) {
+        let input = cx.new(|cx| TextareaState::new(window, cx));
+        input.update(cx, |s, cx| { s.set_placeholder("选择一个选项，或输入你的回答；可粘贴或拖入文件…", window, cx); s.focus(window, cx); });
+        ANSWER.with(|a| *a.borrow_mut() = Some(AnswerState { q, input, busy: false, error: String::new() }));
+        let focus = overlay_focus(cx);
+        window.focus(&focus, cx);
+        cx.notify();
+    }
+
+    pub fn close_answer(&mut self, cx: &mut Context<Self>) {
+        if ANSWER.with(|a| a.borrow_mut().take()).is_some() { cx.notify(); }
+    }
+
+    /// 提交回答（content 为空串时取输入框；「忽略」传 IGNORED_ANSWER）。
+    pub fn submit_answer(&mut self, ignore: bool, cx: &mut Context<Self>) {
+        let Some((q, content)) = ANSWER.with(|a| {
+            let mut a = a.borrow_mut();
+            let st = a.as_mut()?;
+            if st.busy { return None; }
+            let content = if ignore { IGNORED_ANSWER.to_string() } else { st.input.read(cx).value().to_string() };
+            if content.trim().is_empty() { st.error = "请先选择一个选项或输入回答".into(); return None; }
+            st.busy = true;
+            st.error.clear();
+            Some((st.q.clone(), content))
+        }) else { cx.notify(); return };
+        let task = invoke::<serde_json::Value>(cx, "answer_chat_question", json!({ "conversationId": q.conversation_id, "questionId": q.id, "content": content }));
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            let _ = this.update(cx, |this, cx| {
+                match result {
+                    Ok(_) => { ANSWER.with(|a| *a.borrow_mut() = None); this.after_question_change(cx); }
+                    Err(e) => ANSWER.with(|a| if let Some(st) = a.borrow_mut().as_mut() { st.busy = false; st.error = e; }),
+                }
+                cx.notify();
+            });
+        }).detach();
+    }
+
+    /// 取消等待（mode == deferred 的提问）。
+    pub fn cancel_question(&mut self, q: ChatQuestion, cx: &mut Context<Self>) {
+        let task = invoke::<serde_json::Value>(cx, "cancel_chat_question", json!({ "conversationId": q.conversation_id, "questionId": q.id }));
+        cx.spawn(async move |this, cx| {
+            match task.await {
+                Ok(_) => { let _ = this.update(cx, |this, cx| this.after_question_change(cx)); }
+                Err(e) => { let _ = this.update(cx, |this, cx| this.toast(e, true, cx)); }
+            }
+        }).detach();
+    }
+
+    /// 回答 / 取消后：刷新待答角标和当前会话里的问答卡（main.ts 的 refreshQuestionState）。
+    fn after_question_change(&mut self, cx: &mut Context<Self>) {
+        self.poll_pending_questions_once(cx);
+        self.reload_detail(cx);
+        self.reload_room(cx);
+    }
+
+    /// 「在 CLI 中打开」；已交给 CLI 时是「收回到同席」，先问一句（它会结束 CLI 窗口）。
+    pub fn toggle_cli(&mut self, agent: String, conv: String, window: &mut Window, cx: &mut Context<Self>) {
+        let name = self.member_name(&agent);
+        if self.is_handed_off(&agent, &conv) {
+            RECLAIM.with(|r| *r.borrow_mut() = Some((agent, conv)));
+            let focus = overlay_focus(cx);
+            window.focus(&focus, cx);
+            cx.notify();
+            return;
+        }
+        let task = invoke::<serde_json::Value>(cx, "open_in_cli", json!({ "conversationId": conv, "agentId": base_agent(&agent) }));
+        cx.spawn(async move |this, cx| {
+            match task.await {
+                Ok(_) => { let _ = this.update(cx, |this, cx| this.toast(format!("已交给 {name} 的 CLI；同席暂停这条会话，关闭 CLI 窗口后自动收回"), false, cx)); }
+                Err(e) => { let _ = this.update(cx, |this, cx| this.toast(e, true, cx)); }
+            }
+        }).detach();
+    }
+
+    fn reclaim_cli(&mut self, cx: &mut Context<Self>) {
+        let Some((agent, conv)) = RECLAIM.with(|r| r.borrow_mut().take()) else { return };
+        let task = invoke::<serde_json::Value>(cx, "reclaim_cli_session", json!({ "conversationId": conv, "agentId": base_agent(&agent) }));
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            if let Err(e) = task.await { let _ = this.update(cx, |this, cx| this.toast(e, true, cx)); }
+        }).detach();
+    }
+
+    /// 打开成员自己的客户端；一次只放一个请求。
+    pub fn open_client(&mut self, agent: String, cx: &mut Context<Self>) {
+        if OPENING_CLIENT.with(|b| b.replace(true)) { return; }
+        let name = self.member_name(&agent);
+        let task = invoke::<String>(cx, "open_agent_client", json!({ "agentId": base_agent(&agent) }));
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            let _ = this.update(cx, |this, cx| {
+                OPENING_CLIENT.with(|b| b.set(false));
+                match result {
+                    Ok(msg) => this.toast(msg, false, cx),
+                    Err(e) => this.toast(format!("{name}：{e}"), false, cx),
+                }
+                cx.notify();
+            });
+        }).detach();
+    }
+}
+
+/// 接口里的「在 CLI 中打开」「打开客户端」只给支持的成员露出（main.ts 的 clientAgents / albion 例外）。
+pub const CLIENT_AGENTS: [&str; 4] = ["hermes-win", "codex-win", "dsh-win", "claude-win"];
+pub fn shows_cli_button(base: &str) -> bool { base != "albion-wsl" }
+pub fn shows_client_button(member: &str) -> bool { CLIENT_AGENTS.contains(&member) }
+
+/// 页面底部要叠上去的浮层：右键菜单、作答弹窗、收回确认。
+pub fn overlays(window: &Window, cx: &mut Context<Hub>) -> Vec<AnyElement> {
+    let mut out = Vec::new();
+    let esc = |ev: &KeyDownEvent| ev.keystroke.key.eq_ignore_ascii_case("escape");
+    if let Some((at, target)) = MENU.with(|m| m.borrow().as_ref().map(|m| (m.at, m.target.clone()))) {
+        let vp = window.viewport_size();
+        let (x, y) = (f32::from(at.x).min(f32::from(vp.width) - 202.).max(8.), f32::from(at.y).min(f32::from(vp.height) - 110.).max(8.));
+        let (copy_text, del) = (target.text.clone(), target.clone());
+        let item = |id: &'static str, label: &'static str, color: u32, hover: u32| div().id(id).w_full().px(px(10.)).py(px(9.)).rounded(px(5.)).text_size(px(13.)).text_color(rgb(color)).cursor_pointer().hover(move |d| d.bg(rgb(hover))).child(label);
+        let menu = div().id("msg-menu").absolute().left(px(x)).top(px(y)).w(px(190.)).p(px(6.)).rounded(px(12.)).bg(rgba(0xffffffe0)).border_1().border_color(rgba(0xffffffeb))
+            .shadow(vec![BoxShadow { color: rgba(0x28344826).into(), offset: point(px(0.), px(8.)), blur_radius: px(28.), spread_radius: px(0.), inset: false }])
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation()).on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+            .child(item("msg-copy", "复制", 0x536277, 0xeef1f6).on_click(cx.listener(move |this, _, _, cx| {
+                cx.write_to_clipboard(ClipboardItem::new_string(copy_text.clone()));
+                this.close_message_menu(cx);
+            })))
+            .child(item("msg-delete", "删除消息", 0xab6659, 0xfaf1ef).on_click(cx.listener(move |this, _, window, cx| {
+                this.close_message_menu(cx);
+                this.delete_message(del.clone(), window, cx);
+            })))
+            .child(div().px(px(10.)).pt(px(2.)).pb(px(6.)).text_size(px(10.)).text_color(rgb(0x96a0ae)).child("删除本机的这条消息"));
+        let focus = overlay_focus(cx);
+        out.push(window_overlay(window, div().id("msg-menu-bg").absolute().inset_0().occlude().track_focus(&focus)
+            .on_key_down(cx.listener(move |this, ev: &KeyDownEvent, _, cx| if esc(ev) { this.close_message_menu(cx); cx.stop_propagation(); }))
+            .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| this.close_message_menu(cx)))
+            .on_mouse_down(MouseButton::Right, cx.listener(|this, _, _, cx| this.close_message_menu(cx)))
+            .child(menu).into_any_element()));
+    }
+    if let Some((q, input, busy, error)) = ANSWER.with(|a| a.borrow().as_ref().map(|s| (s.q.clone(), s.input.clone(), s.busy, s.error.clone()))) {
+        let focus = overlay_focus(cx);
+        let options = (!q.options.is_empty()).then(|| {
+            let mut row = div().flex().items_center().flex_wrap().gap(px(6.));
+            for (i, opt) in q.options.iter().enumerate() {
+                let (input, text) = (input.clone(), opt.clone());
+                row = row.child(option_chip(SharedString::from(format!("answer-opt-{i}")), opt.clone(), false)
+                    .on_click(cx.listener(move |_, _, window, cx| input.update(cx, |s, cx| s.set_value(text.clone(), window, cx)))));
+            }
+            row
+        });
+        let (group, drop_input) = (q.conversation_id.clone(), input.clone());
+        let body = div().flex().flex_col().gap(px(12.))
+            .when_some(options, |d, o| d.child(o))
+            .child(div().flex().flex_col().gap(px(6.)).child(div().text_size(px(11.)).text_color(rgb(FAINT)).child("回答"))
+                .child(div().id("answer-box").h(px(84.)).px(px(12.)).py(px(8.)).rounded(px(10.)).bg(rgba(0xffffff8c)).border_1().border_color(rgba(0xffffffd9))
+                    .on_drop(cx.listener(move |this, paths: &ExternalPaths, window, cx| this.stage_external_paths_for_answer(group.clone(), drop_input.clone(), paths.paths().to_vec(), window, cx)))
+                    .child(Textarea::new(&input).appearance(false).h(px(66.)))))
+            .when(!error.is_empty(), |d| d.child(div().text_size(px(12.)).text_color(rgb(0xb0634f)).child(error)))
+            .child(div().flex().items_center().gap(px(10.)).child(div().flex_1().text_size(px(12.)).text_color(rgb(FAINT)).child("提交后继续此私聊"))
+                .child(small_button("answer-ignore", "忽略").on_click(cx.listener(|this, _, _, cx| this.submit_answer(true, cx))))
+                .child(primary_button("answer-submit", Hsla::from(rgb(0x8c84c2)), "提交回答并继续", busy).on_click(cx.listener(|this, _, _, cx| this.submit_answer(false, cx)))));
+        let name = cx.entity().read(cx).member_name(&q.agent_id);
+        let modal = ui::modal_shell("answer-modal", 520., format!("{name} 等待你的回答"), q.prompt.clone(), 1., ui::ModalBackdropGuard::default(), body.into_any_element(),
+            cx.listener(|this, _, _, cx| this.close_answer(cx)));
+        out.push(window_overlay(window, div().id("answer-focus").absolute().inset_0().track_focus(&focus)
+            .on_key_down(cx.listener(move |this, ev: &KeyDownEvent, _, cx| if esc(ev) { this.close_answer(cx); cx.stop_propagation(); }))
+            .child(modal).into_any_element()));
+    }
+    if let Some((agent, conv)) = RECLAIM.with(|r| r.borrow().clone()) {
+        let focus = overlay_focus(cx);
+        let name = cx.entity().read(cx).member_name(&agent);
+        let _ = conv;
+        let body = div().flex().flex_col().gap(px(14.))
+            .child(div().text_size(px(13.)).line_height(px(21.)).text_color(rgb(0x4b5373)).child(format!("收回到同席会结束 {name} 的 CLI 窗口（CLI 里已说的内容都保存在会话里）。继续？")))
+            .child(div().flex().justify_end().gap(px(10.))
+                .child(small_button("reclaim-no", "取消").on_click(cx.listener(|_, _, _, cx| { RECLAIM.with(|r| *r.borrow_mut() = None); cx.notify(); })))
+                .child(primary_button("reclaim-yes", Hsla::from(rgb(0x8c84c2)), "继续", false).on_click(cx.listener(|this, _, _, cx| this.reclaim_cli(cx)))));
+        let modal = ui::modal_shell("reclaim-modal", 420., "收回到同席", "", 1., ui::ModalBackdropGuard::default(), body.into_any_element(),
+            cx.listener(|_, _, _, cx| { RECLAIM.with(|r| *r.borrow_mut() = None); cx.notify(); }));
+        out.push(window_overlay(window, div().id("reclaim-focus").absolute().inset_0().track_focus(&focus)
+            .on_key_down(cx.listener(move |_, ev: &KeyDownEvent, _, cx| if esc(ev) { RECLAIM.with(|r| *r.borrow_mut() = None); cx.stop_propagation(); cx.notify(); }))
+            .child(modal).into_any_element()));
+    }
+    out
+}
+
+// ---------------- 输入框高度（自动增高 + 顶边拖动，G-027） ----------------
+
+/// 输入框现在的高度：随内容长高（到 200 封顶），拖过的取更大的；拖动中用实时值。
+pub fn composer_h(hub: &Hub, window: &Window, cx: &App, min: f32, line: f32) -> f32 {
+    if let Some(h) = DRAG.with(|d| d.borrow().as_ref().map(|d| d.now)) { return h.clamp(min, ui::COMPOSER_DRAG_MAX_H); }
+    let value = hub.input.read(cx).value().to_string();
+    let width = (f32::from(window.viewport_size().width) - 360.).max(240.);
+    ui::estimate_textarea_height(&value, width, line, min, ui::COMPOSER_AUTO_MAX_H, hub.composer_height)
+}
+
+/// 输入框顶边的 9px 拖动把手。
+pub fn composer_handle(hub: &Hub, current: f32, cx: &mut Context<Hub>) -> Stateful<Div> {
+    let dragging = DRAG.with(|d| d.borrow().is_some());
+    ui::composer_resizer("composer-resizer", hub.btn, dragging,
+        move |ev, _, _| DRAG.with(|d| *d.borrow_mut() = Some(ComposerDrag { y: f32::from(ev.position.y), from: current, now: current })),
+        { let hub = cx.weak_entity(); move |_, _, cx| { let _ = hub.update(cx, |this, cx| this.set_composer_height(None, cx)); } })
+}
+
+/// 页面根上接住拖动：移动时改实时高度，松手存进 hub.composerHeight。
+pub fn composer_drag_root(root: Div, cx: &mut Context<Hub>) -> Div {
+    root
+        .on_mouse_move(cx.listener(|_, ev: &MouseMoveEvent, _, cx| {
+            if DRAG.with(|d| d.borrow_mut().as_mut().map(|d| d.now = d.from + (d.y - f32::from(ev.position.y))).is_some()) { cx.notify(); }
+        }))
+        .on_mouse_up(MouseButton::Left, cx.listener(|this, _, _, cx| {
+            if let Some(d) = DRAG.with(|d| d.borrow_mut().take()) { this.set_composer_height(Some(d.now.clamp(ui::COMPOSER_MIN_H, ui::COMPOSER_DRAG_MAX_H)), cx); }
+        }))
+}
+
+// ---------------- 思考 / 工具的展开视图（私聊 chat 与成员会话 room 各一套数值） ----------------
+
+/// 思考：收起一行「› 已思考 / 思考中」，点开看全文。chat 的数值照 .thought（11px/18.15、最高 220），
+/// room 照 .agent-turn-thought（等宽 12px/1.85、最高 250、左 2px 线）。流式贴底：已经在底部才继续跟。
+pub fn thought_view(key: String, text: &str, live: bool, ix: usize, member: bool, hub: &WeakEntity<Hub>) -> AnyElement {
+    let open = disclosed(&key, live);
+    let handle = scroll_handle(&key);
+    if open && live {
+        let max = handle.max_offset().y;
+        if max <= px(0.) || (-handle.offset().y + px(8.)) >= max { handle.scroll_to_bottom(); }
+    }
+    let (toggle_key, hub) = (key.clone(), hub.clone());
+    let pill = div().id(SharedString::from(format!("thought-{key}"))).flex().items_center().gap(px(6.)).px(px(8.)).py(px(if member { 2. } else { 3. })).rounded_full()
+        .bg(rgba(0xffffff61)).border_1().border_color(rgba(0xffffffa8)).cursor_pointer().hover(|d| d.bg(rgba(0xffffffb3)))
+        .text_size(px(if member { 12. } else { 11. })).text_color(rgb(if member { 0x8993a2 } else { 0x7b838d }))
+        .on_click(move |_, _, cx| { let (k, h) = (toggle_key.clone(), hub.clone()); let _ = h.update(cx, |this, cx| this.toggle_disclosure(k, open, ix, cx)); })
+        .child(div().text_size(px(12.)).child(if open { "⌄" } else { "›" }))
+        .child(if live { "思考中…" } else { "已思考" });
+    let body = open.then(|| {
+        let base = div().id(SharedString::from(format!("thought-body-{key}"))).track_scroll(&handle).overflow_y_scroll().mt(px(if member { 10. } else { 6. }));
+        if member {
+            base.max_h(px(250.)).pl(px(14.)).py(px(4.)).border_l_2().border_color(rgb(0xe7ebf1)).font_family(ui::MONO).text_size(px(12.)).line_height(px(22.2)).text_color(rgb(0x8490a2)).child(text.to_string())
+        } else {
+            base.max_h(px(220.)).px(px(11.)).py(px(9.)).rounded_tr(px(8.)).rounded_br(px(8.)).border_l_2().border_color(rgb(0xdfe2e6)).bg(rgba(0xffffff4d))
+                .child(Paragraph::new(vec![Span { text: text.to_string(), kind: TextKind::Plain }], 11., 18.15, rgb(0x6a727c).into()))
+        }
+    });
+    div().flex().flex_col().items_start().mt(px(if member { 0. } else { 8. })).mb(px(if member { 14. } else { 6. })).child(pill).children(body).into_any_element()
+}
+
+fn tool_pre(text: &str, member: bool, key: &str) -> Stateful<Div> {
+    let (size, line, max, bg, color) = if member { (12., 20.4, 280., rgb(0xf7f8fa), rgb(0x748195)) } else { (10., 16., 180., rgb(0xffffff), rgb(0x737d89)) };
+    div().id(SharedString::from(key.to_string())).overflow_y_scroll().max_h(px(max)).mt(px(8.)).mb(px(8.)).px(px(12.)).py(px(10.)).rounded(px(6.)).bg(bg).font_family(ui::MONO)
+        .text_size(px(size)).line_height(px(line)).text_color(color).child(text.to_string())
+}
+
+/// 穿插在回复里的单次工具调用（tool_activity.ts 的 toolLine）：「›_ 标题 [进行中/失败]」，点开看输入输出。
+pub fn tool_line(entry_id: &str, e: &RunToolEvent, ix: usize, hub: &WeakEntity<Hub>) -> AnyElement {
+    let key = format!("tool:{entry_id}:{}", e.event_id);
+    let open = disclosed(&key, false);
+    let status = match e.status.as_str() { "running" => "进行中", "failed" => "失败", _ => "" };
+    let glyph_bg = match e.status.as_str() { "running" => 0x6f8fb8, "failed" => 0xc46a6a, _ => 0x9aa3ad };
+    let (k, hub) = (key.clone(), hub.clone());
+    div().flex().flex_col().mx(px(2.)).my(px(4.)).text_size(px(12.)).text_color(rgb(0x7b838d)).min_w_0()
+        .child(div().id(SharedString::from(key.clone())).flex().items_center().gap(px(8.)).px(px(4.)).py(px(3.)).rounded(px(6.)).cursor_pointer().hover(|d| d.bg(rgb(0xf0f2f4)))
+            .on_click(move |_, _, cx| { let (k, h) = (k.clone(), hub.clone()); let _ = h.update(cx, |this, cx| this.toggle_disclosure(k, open, ix, cx)); })
+            .child(div().flex_none().px(px(3.)).py(px(1.)).rounded(px(3.)).bg(rgb(glyph_bg)).font_family(ui::MONO).text_size(px(10.)).font_weight(FontWeight::SEMIBOLD).text_color(white()).child("›_"))
+            .child(div().min_w_0().truncate().child(if e.title.is_empty() { e.kind.clone() } else { e.title.clone() }))
+            .when(!status.is_empty(), |d| d.child(div().flex_none().text_color(rgb(0xa0a8b2)).child(status))))
+        .when(open, |d| d.child(div().ml(px(26.)).children(
+            [e.input.as_deref(), e.output.as_deref()].into_iter().flatten().filter(|t| !t.is_empty()).enumerate()
+                .map(|(i, t)| tool_pre(t, false, &format!("{key}-pre{i}"))))))
+        .into_any_element()
+}
+
+/// 没有位置标记的工具调用汇总（tool_activity.ts 的 toolActivity）：「› 最近一项  完成 · N 项」，点开逐项看。
+pub fn tool_summary(entry_id: &str, events: &[RunToolEvent], ix: usize, member: bool, hub: &WeakEntity<Hub>) -> Option<AnyElement> {
+    let last = events.last()?;
+    let key = format!("tools:{entry_id}");
+    let open = disclosed(&key, false);
+    let (k, hub2) = (key.clone(), hub.clone());
+    let head = div().id(SharedString::from(key.clone())).flex().items_center().gap(px(7.)).max_w_full().px(px(10.)).py(px(5.)).rounded(px(8.)).bg(rgba(0xffffff4d)).cursor_pointer()
+        .hover(|d| d.bg(rgba(0xffffff80))).text_size(px(12.)).text_color(rgb(MUTED))
+        .on_click(move |_, _, cx| { let (k, h) = (k.clone(), hub2.clone()); let _ = h.update(cx, |this, cx| this.toggle_disclosure(k, open, ix, cx)); })
+        .child(div().flex_none().text_color(rgb(FAINT)).child(if open { "⌄" } else { "›" }))
+        .child(div().min_w_0().truncate().child(if last.title.is_empty() { last.kind.clone() } else { last.title.clone() }))
+        .child(div().flex_none().text_size(px(11.)).text_color(rgb(0x8491a1)).child(format!("{} · {} 项", data::tool_status(&last.status), events.len())));
+    let history = open.then(|| {
+        let handle = scroll_handle(&format!("{key}-history"));
+        let mut list = div().id(SharedString::from(format!("{key}-history"))).track_scroll(&handle).overflow_y_scroll().max_h(px(240.)).ml(px(if member { 15. } else { 4. })).mt(px(4.)).flex().flex_col();
+        for ev in events {
+            let ek = format!("tooldetail:{entry_id}:{}", ev.event_id);
+            let eopen = disclosed(&ek, false);
+            let (k, hub3) = (ek.clone(), hub.clone());
+            let title = if ev.title.is_empty() { ev.kind.clone() } else { ev.title.clone() };
+            list = list.child(div().mt(px(if member { 9. } else { 5. })).px(px(if member { 0. } else { 8. })).py(px(if member { 0. } else { 6. })).text_color(rgb(0x748195))
+                .when(!member, |d| d.border_l_2().border_color(rgb(0xdfe3e8)).bg(rgba(0xffffff4d)))
+                .child(div().id(SharedString::from(ek.clone())).flex().items_center().justify_between().gap(px(10.)).text_size(px(12.)).cursor_pointer()
+                    .on_click(move |_, _, cx| { let (k, h) = (k.clone(), hub3.clone()); let _ = h.update(cx, |this, cx| this.toggle_disclosure(k, eopen, ix, cx)); })
+                    .child(div().min_w_0().truncate().child(title)).child(div().flex_none().text_color(rgb(0x9ca6b3)).child(data::tool_status(&ev.status))))
+                .when(eopen, |d| d.child(div().children([ev.input.as_deref(), ev.output.as_deref()].into_iter().flatten().filter(|t| !t.is_empty()).enumerate()
+                    .map(|(i, t)| tool_pre(t, member, &format!("{ek}-pre{i}")))))));
+        }
+        list
+    });
+    Some(div().flex().flex_col().items_start().my(px(6.)).child(head).children(history).into_any_element())
+}
+
+/// 回复里还没被「穿插」带走的工具调用（旧消息没有位置标记）。
+pub fn loose_tools(e: &Entry, flow: Option<&[data::FlowPart]>) -> Vec<RunToolEvent> {
+    let placed: HashSet<&str> = flow.into_iter().flatten().filter(|p| p.kind == data::FlowKind::Tool).map(|p| p.text.as_str()).collect();
+    e.tools.iter().filter(|t| !placed.contains(t.event_id.as_str())).cloned().collect()
+}
+
 // ---------------- 记录组装 ----------------
 
 fn tools_of(events: &[RunToolEvent]) -> Vec<RunToolEvent> {
     events.iter().filter(|e| !matches!(e.kind.as_str(), "userMessage" | "hookPrompt" | "plan" | "functionCallOutput")).cloned().collect()
-}
-
-const QUESTION_OPEN: &str = "```tongxi-question";
-
-/// chat_questions.ts 的 visibleQuestionReply：提问块本身不画（卡片另有位置），流式里还没写完的那段也先藏起来。
-pub fn strip_question_blocks(text: &str, streaming: bool) -> String {
-    let mut out = String::new();
-    let mut rest = text;
-    while let Some(start) = rest.find(QUESTION_OPEN) {
-        out.push_str(&rest[..start]);
-        let after = &rest[start + QUESTION_OPEN.len()..];
-        match after.find("```") {
-            Some(end) => {
-                let block = &rest[start..start + QUESTION_OPEN.len() + end + 3];
-                let valid = serde_json::from_str::<serde_json::Value>(after[..end].trim())
-                    .ok().is_some_and(|v| v.get("question").is_some_and(|q| q.is_string()));
-                if !valid { out.push_str(block); }
-                rest = &after[end + 3..];
-            }
-            None => {
-                if streaming { return out.trim_end().to_string(); }
-                out.push_str(&rest[start..]);
-                return out.trim_end().to_string();
-            }
-        }
-    }
-    out.push_str(rest);
-    out.trim_end().to_string()
 }
 
 /// 聊天记录：存下的消息，加上各成员在这个会话里正在进行（或刚结束、还没落库）的那次运行。
@@ -125,7 +494,7 @@ pub fn entries(detail: &ConversationDetail, runtimes: &HashMap<String, RuntimeSn
     let room = detail.conversation.id.as_str();
     let mut rows: Vec<Entry> = detail.messages.iter().map(|m| {
         let (body, attachments) = data::strip_attachments(&m.content);
-        let body = if m.sender_id == "user" { body } else { strip_question_blocks(&body, m.status == "streaming") };
+        let body = if m.sender_id == "user" { body } else { data::visible_question_reply(&body, m.status == "streaming") };
         Entry {
             id: format!("message:{}", m.id), at: m.created_at, agent: m.sender_id != "user", author: m.sender_id.clone(), body,
             thought: m.thought.clone(), tools: tools_of(&m.tool_events), status: m.status.clone(), error: None,
@@ -141,11 +510,12 @@ pub fn entries(detail: &ConversationDetail, runtimes: &HashMap<String, RuntimeSn
                 .or_else(|| detail.messages.iter().find(|m| m.id == run.record.user_message_id).map(|m| m.created_at))
                 .unwrap_or(detail.conversation.updated_at);
             let (body, attachments) = data::strip_attachments(&run.text);
-            let body = strip_question_blocks(&body, run.record.status == "streaming");
+            let body = data::visible_question_reply(&body, run.record.status == "streaming");
             let entry = Entry {
                 id: key, at, agent: true, author: agent.clone(), body, thought: run.thought.clone(), tools: tools_of(&run.tool_events),
-                status: run.record.status.clone(), error: run.record.error.clone(),
-                message_id: Some(run.record.assistant_message_id.clone()), attachments,
+                // 刚发出还没出字的 starting / running / cancelling 一律按「正在等待或接收回复」显示（main.ts 的 streaming 映射）。
+                status: if matches!(run.record.status.as_str(), "starting" | "running" | "cancelling") { "streaming".into() } else { run.record.status.clone() },
+                error: run.record.error.clone(), message_id: Some(run.record.assistant_message_id.clone()), attachments,
             };
             match saved { Some(i) => rows[i] = entry, None => rows.push(entry) }
         }
@@ -171,6 +541,8 @@ pub fn signature(detail: &ConversationDetail, runtimes: &HashMap<String, Runtime
         sig.push_str(&format!("|{}={:?}/{:?}", session.agent_id, session.model, session.reasoning_effort));
     }
     for job in detail.discussions.iter().take(1) { sig.push_str(&format!("|{}:{}:{}", job.id, job.status, job.turns.len())); }
+    // 问答卡回答 / 取消后状态变了，要重排。
+    for q in detail.chat_questions.iter() { sig.push_str(&format!("|q{}:{}:{}", q.id, q.status, q.answer.is_some())); }
     sig
 }
 
@@ -247,7 +619,8 @@ pub fn member_stack(hub: &mut Hub, conv_id: String, roster: &[String], id: &'sta
     for agent in roster.iter().take(5) {
         let face = hub.agent_face(agent);
         let online = hub.runtimes.get(base_agent(agent)).is_some_and(|s| s.connection == "connected");
-        items.push(div().relative().ml(px(-7.)).child(ui::face(&face, 26., 13., 2.)).child(
+        let seat = hub.seat_number(agent);
+        items.push(div().relative().ml(px(-7.)).child(ui::face_with_badge(&face, 26., 13., 2., seat.as_deref(), hub.btn)).child(
             div().absolute().right(px(-1.)).bottom(px(-1.)).size(px(7.)).rounded_full()
                 .bg(if online { rgb(0x7fc4a0) } else { rgb(0xc4c8d2) }).shadow(vec![ui::ring(white().into(), 2.)])));
     }
@@ -293,11 +666,9 @@ impl Hub {
             _ => {
                 fresh = true;
                 let draft = prefs::get(&format!("hub.draft.{room}")).unwrap_or_default();
-                let name = self.member_name(&detail.conversation.members.first().cloned().unwrap_or_default());
-                let direct = detail.conversation.kind == "direct";
                 self.input.update(cx, |s, cx| {
                     s.set_value(draft, window, cx);
-                    s.set_placeholder(if direct { format!("发消息给 {name}…") } else { "写下你的需求、问题，或今天的想法…".into() }, window, cx);
+                    s.set_placeholder(if detail.conversation.archived { "恢复会话后，可以继续记录。" } else { "写下你的需求、问题，或今天的想法…" }, window, cx);
                 });
                 Chat::new(&detail)
             }
@@ -310,16 +681,11 @@ impl Hub {
         // 换了会话就整列重排（旧的测量值对不上）；同一个会话里只追加 / 截断。
         if fresh { self.scroller.update(cx, |s, cx| s.reset(n, cx)); }
         else if n != have { self.scroller.update(cx, |s, cx| if n > have { s.append(n - have, cx); } else { s.reset(n, cx); }); }
-    }
-
-    pub fn toggle_thought(&mut self, id: String, cx: &mut Context<Self>) {
-        if let Some(chat) = self.chat.as_mut() {
-            if !chat.open_thoughts.remove(&id) { chat.open_thoughts.insert(id); }
-        }
-        cx.notify();
+        else if n > 0 { self.scroller.update(cx, |s, cx| s.remeasure_items(n - 1..n, cx)); }
     }
 
     pub fn toggle_tools(&mut self, cx: &mut Context<Self>) {
+        if recently_closed_by_backdrop() { return; }
         if let Some(chat) = self.chat.as_mut() {
             chat.model_open = !chat.model_open;
             if chat.model_open { chat.discussion_open = false; }
@@ -328,6 +694,7 @@ impl Hub {
     }
 
     pub fn toggle_discussion_panel(&mut self, cx: &mut Context<Self>) {
+        if recently_closed_by_backdrop() { return; }
         if let Some(chat) = self.chat.as_mut() {
             chat.discussion_open = !chat.discussion_open;
             if chat.discussion_open { chat.model_open = false; }
@@ -412,8 +779,19 @@ impl Hub {
         let text = self.input.read(cx).value().trim().to_string();
         let staged = self.staged_for(&room).to_vec();
         if text.is_empty() && staged.is_empty() { return; }
+        if self.is_staging(&room) { return self.toast("附件还在保存中，稍等片刻再发送", true, cx); }
+        if too_long(&text) { return self.toast(format!("消息不能超过 {MAX_CHARS} 个字符"), true, cx); }
         if detail.conversation.kind == "direct" {
             let agent = detail.conversation.members.first().cloned().unwrap_or_default();
+            if self.is_handed_off(&agent, &room) {
+                let name = self.member_name(&agent);
+                return self.toast(format!("这条会话已交给 {name} 的 CLI，收回到同席后才能发送"), true, cx);
+            }
+            // 没连接时按 Enter 存成本机草稿（main.ts 的 sendDirect 未连接分支）。
+            if self.runtimes.get(base_agent(&agent)).map_or(true, |r| r.connection != "connected") { return self.save_chat_draft(window, cx); }
+            if data::busy_in(self.runtimes.get(base_agent(&agent)), &room) && !data::runs_in(self.runtimes.get(base_agent(&agent)), &room).iter().any(|r| entry_busy(&r.record.status) && r.record.status != "cancelling") {
+                return; // 正在取消：等停稳了再发
+            }
             self.send_direct(agent, room, text, staged, window, cx);
         } else {
             self.start_discussion(room, text, staged, window, cx);
@@ -428,8 +806,9 @@ impl Hub {
         let live = data::runs_in(runtime.as_ref(), &chat).iter().any(|r| entry_busy(&r.record.status) && r.record.status != "cancelling");
         if live { return self.steer_direct(agent, chat, text, staged, window, cx); }
         let content = crate::attachments::compose_message(&staged, &text);
+        let message_id = message_id_for(&chat, &content);
         let send = invoke::<RunRecord>(cx, format!("send_{}_message", harness_key(&agent)),
-            json!({ "conversationId": chat, "messageId": uuid::Uuid::new_v4().to_string(), "content": content }));
+            json!({ "conversationId": chat, "messageId": message_id, "content": content }));
         if let Some(c) = self.chat.as_mut() { c.sending = true; }
         cx.notify();
         cx.spawn_in(window, async move |this, cx| {
@@ -438,8 +817,9 @@ impl Hub {
                 if let Some(c) = this.chat.as_mut() { c.sending = false; }
                 match result {
                     Ok(_) => {
+                        forget_message_id(&chat, &crate::attachments::compose_message(&staged, &text));
                         if this.input.read(cx).value().trim() == text { this.input.update(cx, |s, cx| s.set_value("", window, cx)); }
-                        prefs::set(&format!("hub.draft.{chat}"), "");
+                        prefs::remove(&format!("hub.draft.{chat}"));
                         this.clear_sent_attachments(&chat, &staged);
                         this.reload_detail(cx);
                     }
@@ -457,7 +837,7 @@ impl Hub {
         if NATIVE_STEER.contains(&base.as_str()) {
             let content = crate::attachments::compose_message(&staged, &text);
             let task = invoke::<Message>(cx, "steer_agent_message",
-                json!({ "agentId": base, "conversationId": chat, "messageId": uuid::Uuid::new_v4().to_string(), "content": content }));
+                json!({ "agentId": base, "conversationId": chat, "messageId": message_id_for(&chat, &content), "content": content }));
             cx.spawn_in(window, async move |this, cx| {
                 match task.await {
                     Ok(_) => {
@@ -474,15 +854,17 @@ impl Hub {
             }).detach();
             return;
         }
+        if !WAITING.with(|w| w.borrow_mut().insert(chat.clone())) { return self.toast("正在停止上一条回复，停下后会发出", false, cx); }
         self.toast(format!("{name} 不支持中途插话，先停下这次回复再发出你的消息"), false, cx);
         let cancel = invoke::<RuntimeSnapshot>(cx, format!("cancel_{}_run", harness_key(&agent)), json!({ "conversationId": chat }));
         cx.spawn_in(window, async move |this, cx| {
-            if let Err(e) = cancel.await { let _ = this.update(cx, |this, cx| this.toast(e, true, cx)); return; }
+            if let Err(e) = cancel.await { WAITING.with(|w| w.borrow_mut().remove(&chat)); let _ = this.update(cx, |this, cx| this.toast(e, true, cx)); return; }
             for _ in 0..100 {
                 cx.background_executor().timer(Duration::from_millis(300)).await;
                 let busy = this.update(cx, |this, _| data::busy_in(this.runtimes.get(&base), &chat)).unwrap_or(false);
-                if !busy { let _ = this.update_in(cx, |this, window, cx| this.send_chat(window, cx)); return; }
+                if !busy { WAITING.with(|w| w.borrow_mut().remove(&chat)); let _ = this.update_in(cx, |this, window, cx| this.send_chat(window, cx)); return; }
             }
+            WAITING.with(|w| w.borrow_mut().remove(&chat));
             let _ = this.update(cx, |this, cx| this.toast(format!("{name} 还没停下，稍后再发"), true, cx));
         }).detach();
     }
@@ -497,7 +879,7 @@ impl Hub {
         }
         let content = crate::attachments::compose_message(&staged, &text);
         let job = invoke::<Discussion>(cx, "start_discussion",
-            json!({ "conversationId": room, "messageId": uuid::Uuid::new_v4().to_string(), "content": content, "participants": chat.participants, "rounds": chat.rounds }));
+            json!({ "conversationId": room, "messageId": message_id_for(&room, &content), "content": content, "participants": chat.participants, "rounds": chat.rounds }));
         if let Some(c) = self.chat.as_mut() { c.sending = true; }
         cx.notify();
         cx.spawn_in(window, async move |this, cx| {
@@ -553,6 +935,7 @@ impl Hub {
         let staged = self.staged_for(&room).to_vec();
         if text.is_empty() && staged.is_empty() { return; }
         let content = crate::attachments::compose_message(&staged, &text);
+        if self.is_staging(&room) { return self.toast("附件还在保存中，稍等片刻再保存", true, cx); }
         let task = invoke::<Message>(cx, "save_local_message",
             json!({ "conversationId": room, "messageId": uuid::Uuid::new_v4().to_string(), "content": content }));
         cx.spawn_in(window, async move |this, cx| {
@@ -560,7 +943,7 @@ impl Hub {
                 Ok(_) => {
                     let _ = this.update_in(cx, |this, window, cx| {
                         if this.input.read(cx).value().trim() == text { this.input.update(cx, |s, cx| s.set_value("", window, cx)); }
-                        prefs::set(&format!("hub.draft.{room}"), "");
+                        prefs::remove(&format!("hub.draft.{room}"));
                         this.clear_sent_attachments(&room, &staged);
                         this.toast("草稿已保存到本机，尚未发送给成员", false, cx);
                         this.reload_detail(cx);
@@ -610,11 +993,30 @@ impl Hub {
             if chat.conversation == job.conversation_id { chat.discussion = Some(job); }
         }
         cx.notify();
-        if done { self.reload_detail(cx); }
+        if done { self.reload_detail(cx); self.refresh_list_via_window(false, cx); }
     }
 }
 
 // ---------------- 页面 ----------------
+
+/// 页头标题（h1 + 7px 连接状态圆点 .connection-badge + 副标题）；窄屏（≤980）圆点隐藏，悬停显示文案。
+pub fn title_with_badge(id: &'static str, title: impl Into<SharedString>, subtitle: impl Into<SharedString>, badge: Option<(bool, SharedString)>, narrow: bool) -> Stateful<Div> {
+    div().id(id).flex().flex_col().min_w_0()
+        .child(div().flex().items_center().min_w_0()
+            .child(div().min_w_0().truncate().text_size(px(17.)).line_height(px(25.)).font_weight(FontWeight::SEMIBOLD).text_color(rgba(INK)).child(title.into()))
+            .when_some(badge.filter(|_| !narrow), |d, (ok, tip)| d.child(div().id("conn-badge").ml(px(9.)).size(px(7.)).flex_none().rounded_full()
+                .bg(if ok { rgb(0x4a9f7b) } else { rgb(0xc6c9d8) }).when(ok, |d| d.shadow(vec![ui::ring(rgba(0x4a9f7b29).into(), 3.)])).tooltip(ui::hover_tip(tip)))))
+        .child(div().mt(px(4.)).text_size(px(12.)).line_height(px(17.)).text_color(rgb(0x666d8c)).truncate().child(subtitle.into()))
+}
+
+/// 面板外的点击关掉面板（透明、不挡下面的点击；刚被它关掉的 300ms 内，打开面板的按钮不再响应）。
+fn panel_backdrop(cx: &mut Context<Hub>) -> AnyElement {
+    deferred(div().absolute().inset_0().on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
+        BACKDROP_CLOSED.with(|b| b.set(Some(Instant::now())));
+        if let Some(chat) = this.chat.as_mut() { chat.model_open = false; chat.discussion_open = false; }
+        cx.notify();
+    }))).with_priority(1).into_any_element()
+}
 
 /// 私聊 / 群聊页（main.ts 的 renderConversationChat）。
 pub fn page(hub: &mut Hub, narrow: bool, window: &mut Window, cx: &mut Context<Hub>) -> Div {
@@ -629,6 +1031,7 @@ pub fn page(hub: &mut Hub, narrow: bool, window: &mut Window, cx: &mut Context<H
     let runtime = hub.runtimes.get(&base).cloned();
     let connection = runtime.as_ref().map(|r| r.connection.clone()).unwrap_or_default();
     let name = hub.member_name(&agent);
+    let handed = direct && hub.is_handed_off(&agent, &conversation.id);
     let mut subtitle = if direct {
         hub.agents.iter().find(|a| a.id == base).map(|a| a.subtitle.clone()).unwrap_or_default()
     } else {
@@ -636,80 +1039,79 @@ pub fn page(hub: &mut Hub, narrow: bool, window: &mut Window, cx: &mut Context<H
     };
     if conversation.archived { subtitle.push_str(" · 已归档"); }
 
+    // 连接状态圆点：私聊看这位成员，群聊看参与成员是否都连着。
+    let badge_ok = if direct { connection == "connected" } else { roster.iter().filter(|a| a.as_str() != "albion-wsl").all(|a| hub.runtimes.get(base_agent(a)).is_some_and(|s| s.connection == "connected")) };
+    let badge_tip: SharedString = if badge_ok { "已连接".into() } else if connection == "connecting" { "正在连接".into() } else { "未连接".into() };
+    let rename_id = conversation.id.clone();
+    let title = title_with_badge("chat-title", conversation.title.clone(), subtitle, Some((badge_ok, badge_tip)), narrow)
+        .on_mouse_down(MouseButton::Left, cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
+            if ev.click_count >= 2 { this.start_inline_rename(rename_id.clone(), window, cx); cx.stop_propagation(); }
+        }));
     let heading = if direct {
         let face = hub.agent_face(&agent);
-        div().flex().items_center().gap(px(13.)).child(ui::face(&face, 35., 11., 1.5)).child(title_block(conversation.title.clone(), subtitle))
+        div().flex().items_center().gap(px(13.)).child(ui::face(&face, 35., 11., 1.5)).child(title)
     } else {
         let face = match hub.conversation_face(&conversation.id) {
             Some(f) => ui::face(&f, 35., 11., 1.5),
+            // 没自定义头像的群：头两位成员的头像叠放（.group-face）。
+            None if roster.len() >= 2 => { let (a, b) = (hub.agent_face(&roster[0]), hub.agent_face(&roster[1])); ui::paired_group_face(&a, &b, 35.) }
             None => { let f = ui::face_of(None, &conversation.title); ui::face(&f, 35., 11., 1.5) }
         };
-        div().flex().items_center().gap(px(13.)).child(face).child(title_block(conversation.title.clone(), subtitle))
+        let target = format!("conversation:{}", conversation.id);
+        div().flex().items_center().gap(px(13.))
+            .child(div().id("chat-avatar").cursor_pointer().tooltip(ui::hover_tip("换群聊头像")).child(face)
+                .on_click(cx.listener(move |this, _, _, cx| this.open_avatar_picker(target.clone(), cx))))
+            .child(title)
     };
     let stack = member_stack(hub, conversation.id.clone(), &roster, "chat-members", cx);
-    // 页头按钮（.icon-button 34×34）：原生会话、在 CLI 中打开、打开客户端、会话操作。
-    let cli = {
+    // 页头按钮（.icon-button 34×34）：原生会话、在 CLI 中打开 / 收回到同席、打开客户端、会话操作。
+    let cli = (direct && shows_cli_button(&base)).then(|| {
         let (agent, room) = (agent.clone(), conversation.id.clone());
-        icon_button("chat-open-cli", "terminal").on_click(cx.listener(move |_, _, _, cx| {
-            let task = invoke::<serde_json::Value>(cx, "open_in_cli", json!({ "agentId": base_agent(&agent), "conversationId": room }));
-            cx.spawn(async move |this, cx| if let Err(e) = task.await { let _ = this.update(cx, |this, cx| this.toast(e, true, cx)); }).detach();
-        }))
-    };
-    let open_client = {
+        let tip = if handed { "收回到同席".to_string() } else { format!("在 CLI 中打开：在新终端里用 {name} 自己的 CLI 续上这条原生会话") };
+        icon_button("chat-open-cli", "terminal").tooltip(ui::hover_tip(tip)).when(handed, |d| d.bg(rgba(0xffffffb3)))
+            .on_click(cx.listener(move |this, _, window, cx| this.toggle_cli(agent.clone(), room.clone(), window, cx)))
+    });
+    let open_client = (direct && shows_client_button(&agent)).then(|| {
         let agent = agent.clone();
-        icon_button("chat-open-client", "external").on_click(cx.listener(move |_, _, _, cx| {
-            let task = invoke::<String>(cx, "open_agent_client", json!({ "agentId": base_agent(&agent) }));
-            cx.spawn(async move |this, cx| match task.await {
-                Ok(msg) => { let _ = this.update(cx, |this, cx| this.toast(msg, false, cx)); }
-                Err(e) => { let _ = this.update(cx, |this, cx| this.toast(e, true, cx)); }
-            }).detach();
-        }))
-    };
+        icon_button("chat-open-client", "external").tooltip(ui::hover_tip("打开这位成员自己的客户端"))
+            .when(OPENING_CLIENT.with(|b| b.get()), |d| d.opacity(0.55))
+            .on_click(cx.listener(move |this, _, _, cx| this.open_client(agent.clone(), cx)))
+    });
     let cid_ns = conversation.id.clone();
     let cid_menu = conversation.id.clone();
     let actions = div().flex().items_center().gap(px(8.))
-        .when(direct, |d| d.child(icon_button("chat-native-sessions", "history")
+        .when(direct, |d| d.child(icon_button("chat-native-sessions", "history").tooltip(ui::hover_tip("原生会话：查看该成员自己的历史会话（只读，不会改动它）"))
             .on_click(cx.listener(move |this, _, window, cx| this.open_native_sessions(cid_ns.clone(), window, cx)))))
-        .when(direct, |d| d.child(cli))
-        .when(direct, |d| d.child(open_client))
+        .children(cli)
+        .children(open_client)
         .child(stack)
-        .child(icon_button("chat-menu", "more").on_click(cx.listener(move |this, _, window, cx| this.open_conversation_menu(cid_menu.clone(), window, cx))));
+        .child(icon_button("chat-menu", "more").tooltip(ui::hover_tip("会话操作")).on_click(cx.listener(move |this, _, window, cx| this.open_conversation_menu(cid_menu.clone(), window, cx))));
     let header = page_header(narrow, heading, actions);
 
-    // 状态行（.milestone-note）：私聊才有；群聊的状态在讨论面板里。
+    // 状态行（.milestone-note）：私聊才有；ready / busy 时隐藏，只在连接中、出错、已交给 CLI、没连接时显示。
     let busy = data::busy_in(runtime.as_ref(), &conversation.id);
     let live_status = data::runs_in(runtime.as_ref(), &conversation.id).iter().find(|r| entry_busy(&r.record.status)).map(|r| r.record.status.clone());
-    let note = if direct {
-        let text = if let Some(err) = runtime.as_ref().and_then(|r| r.error.clone()) {
-            err
-        } else if busy {
-            match live_status.as_deref() {
-                Some("starting") => "正在准备原生会话…".to_string(),
-                Some("cancelling") => "等待原生停止确认…".to_string(),
-                _ => format!("正在接收 {name} 回复… Esc 停止"),
-            }
-        } else {
-            match connection.as_str() {
-                "connected" if base == "albion-wsl" => format!("{name} 已连接。"),
-                "connected" => format!("{name} 已连接；原生工具和问答可用。"),
-                "connecting" => format!("正在连接 {name}…"),
-                _ => format!("{name} 未连接；连接后才能发送。"),
-            }
+    let run_error = runtime.as_ref().and_then(|r| r.error.clone());
+    let state = if handed { "away" } else if run_error.is_some() { "error" } else if busy { "busy" }
+        else { match connection.as_str() { "connected" => "ready", "connecting" => "connecting", _ => "off" } };
+    let note = (direct && !matches!(state, "ready" | "busy")).then(|| {
+        let text = match state {
+            "away" => format!("这条会话已交给 {name} 的 CLI，同席暂停使用；关闭 CLI 窗口或点“收回到同席”后继续。"),
+            "error" => run_error.clone().unwrap_or_default(),
+            "connecting" => format!("正在连接 {name}…"),
+            _ => format!("{name} 未连接；连接后才能发送。"),
         };
-        let dot = if runtime.as_ref().is_some_and(|r| r.error.is_some()) { rgb(0xb0634f) }
-            else if busy || connection == "connected" { rgb(0x4a9f7b) }
-            else if connection == "connecting" { rgb(0xb5873a) } else { rgb(0xc6c9d8) };
-        let connect_btn = (connection != "connected").then(|| {
+        let dot = match state { "away" | "connecting" => rgb(0xb5873a), "error" => rgb(0xb0634f), _ => rgb(0xc6c9d8) };
+        let connect_btn = (connection != "connected" && !handed).then(|| {
             let agent = agent.clone();
             secondary_button("chat-connect", format!("连接 {name}"), true).h(px(24.)).px(px(10.))
                 .on_click(cx.listener(move |this, _, _, cx| this.connect_member(agent.clone(), cx)))
         });
-        Some(div().flex().items_center().gap(px(9.)).pl(px(4.)).pr(px(2.)).pt(px(2.)).pb(px(4.)).text_size(px(12.)).text_color(rgb(MUTED))
-            .child(div().size(px(7.)).flex_none().rounded_full().bg(dot)
-                .when(busy || connection == "connected", |d| d.shadow(vec![ui::ring(rgba(0x4a9f7b29).into(), 3.)])))
+        div().flex().items_center().gap(px(9.)).pl(px(4.)).pr(px(2.)).pt(px(2.)).pb(px(4.)).text_size(px(12.)).text_color(if state == "error" { rgb(0xb0634f) } else { rgb(MUTED) })
+            .child(div().size(px(7.)).flex_none().rounded_full().bg(dot))
             .child(div().flex_1().min_w_0().truncate().child(text))
-            .when_some(connect_btn, |d, b| d.child(b)))
-    } else { None };
+            .when_some(connect_btn, |d, b| d.child(b))
+    });
 
     // 头像与名字：成员、自己、以及记录里出现过的发送者。
     let mut faces: HashMap<String, Rc<Face>> = HashMap::new();
@@ -730,6 +1132,7 @@ pub fn page(hub: &mut Hub, narrow: bool, window: &mut Window, cx: &mut Context<H
     let participants_ready = chat.participants.len() >= 2
         && chat.participants.iter().all(|id| hub.runtimes.get(base_agent(id)).is_some_and(|s| s.connection == "connected" && !data::busy_in(Some(s), &conversation.id)));
     let discussion_busy = discussion.as_ref().is_some_and(|d| matches!(d.status.as_str(), "running" | "cancelling"));
+    let connecting_members = roster.iter().any(|id| hub.runtimes.get(base_agent(id)).is_some_and(|s| s.connection == "connecting"));
     let disc_status = discussion.as_ref().map(|job| {
         let label = match job.status.as_str() {
             "running" => "讨论进行中",
@@ -762,49 +1165,57 @@ pub fn page(hub: &mut Hub, narrow: bool, window: &mut Window, cx: &mut Context<H
     let effort_text = session.reasoning_effort.as_deref().map(effort_label).unwrap_or("默认").to_string();
     let who = if direct { String::new() } else { format!("{} · ", hub.member_name(&settings_agent)) };
     let chip = tool_chip("chat-model-chip", "模型", format!("{who}{model_text} · {effort_text}"), chat.model_open)
+        .tooltip(ui::hover_tip("模型与思考强度"))
         .on_click(cx.listener(|this, _, _, cx| this.toggle_tools(cx)));
 
     let rows = chat.entries.clone();
-    let open_thoughts = chat.open_thoughts.clone();
-    let row_faces = faces.clone();
-    let row_names = names.clone();
     let mut questions: HashMap<String, Vec<ChatQuestion>> = HashMap::new();
     for q in detail.chat_questions.iter() { questions.entry(q.message_id.clone()).or_default().push(q.clone()); }
-    let thumbs = hub.thumbs.clone();
-    let btn_soft = hub.btn_soft;
-    let hub_weak = cx.weak_entity();
+    let ctx = Rc::new(RowCx { direct, conversation: conversation.id.clone(), faces, names, questions, hub: cx.weak_entity(), btn: hub.btn, btn_soft: hub.btn_soft, thumbs: hub.thumbs.clone() });
     let empty = rows.is_empty();
-    let list = MessageScroller::new("chat", hub.scroller.clone(), move |ix, _, cx| {
-        let e = &rows[ix];
-        let own = !e.agent && e.author == "user";
-        row(e, ix as u64, direct, own, row_faces.get(&e.author), &row_names, open_thoughts.contains(&e.id), questions.get(e.message_id.as_deref().unwrap_or("")), &thumbs, &hub_weak, btn_soft, cx)
-    }).with_jump_button_label("回到最新 ↓").flex_1().min_h_0();
+    let list = MessageScroller::new("chat", hub.scroller.clone(), move |ix, _, cx| row(&rows[ix], ix, &ctx, cx))
+        .with_jump_button_label("回到最新 ↓").flex_1().min_h_0();
 
     let welcome = {
         let text = if direct {
             if base == "albion-wsl" { "聊聊今天吧。".to_string() } else { format!("和 {name} 说点什么。") }
-        } else { "抛个问题，大家一起想。".to_string() };
+        } else if detail.project.is_some() { "说说这次要做什么。".to_string() } else { "抛个问题，大家一起想。".to_string() };
+        let suggestions = (direct && base == "albion-wsl").then(|| {
+            let mut col = div().flex().flex_col().items_start().gap(px(8.)).mt(px(4.));
+            for (i, text) in ["记录今天的开发进展", "聊聊今天发生的事情"].into_iter().enumerate() {
+                col = col.child(div().id(SharedString::from(format!("suggest-{i}"))).flex().items_center().gap(px(8.)).px(px(14.)).py(px(8.)).rounded(px(11.)).bg(rgba(0xffffff8c)).border_1().border_color(rgba(0xffffffd9))
+                    .text_size(px(12.)).text_color(rgb(0x4b5373)).cursor_pointer().hover(|d| d.bg(rgba(0xffffffe6)))
+                    .on_click(cx.listener(move |this, _, window, cx| this.input.update(cx, |s, cx| s.set_value(text, window, cx))))
+                    .child(text).child(icon("arrow", 13., rgb(FAINT))));
+            }
+            col
+        });
         div().flex_1().min_h_0().flex().flex_col().items_center().justify_center().gap(px(10.))
             .child(div().text_size(px(18.)).font_weight(FontWeight::SEMIBOLD).text_color(rgb(0x4b5373)).child(text))
-            .child(div().text_size(px(12.)).text_color(rgb(0x878d96)).child(if direct { "私聊与群聊使用独立上下文。" } else { "你的话会按顺序交给参与成员。" }))
+            .children(suggestions)
     };
 
     // 输入区。
-    let ready = if direct { connection == "connected" } else { participants_ready && !discussion_busy && !another_busy };
-    let can_send = ready && !conversation.archived && !chat.sending;
-    let steer_label = if busy { if NATIVE_STEER.contains(&base.as_str()) { "插话引导" } else { "停止并发送" } } else { "" };
-    let send_label = if direct { if steer_label.is_empty() { format!("发送给 {name}") } else { steer_label.to_string() } } else { "发送".to_string() };
+    let steering = busy && live_status.as_deref() != Some("cancelling") && live_status.is_some();
+    let cancelling = live_status.as_deref() == Some("cancelling");
+    let ready = if direct { connection == "connected" && !handed } else { participants_ready && !discussion_busy && !another_busy };
+    let can_send = ready && !conversation.archived && !chat.sending && !cancelling && !hub.is_staging(&conversation.id);
+    let steer_label = if steering { if NATIVE_STEER.contains(&base.as_str()) { "插话引导" } else { "停止并发送" } } else { "" };
+    let send_label = if direct { if steer_label.is_empty() { format!("发送给 {name}") } else { steer_label.to_string() } }
+        else if detail.project.is_some() { "发送给项目组".to_string() } else { "开始群聊".to_string() };
     let can_stop = if direct { live_status.is_some() } else { discussion_busy };
     let stop_label = if direct {
-        if live_status.as_deref() == Some("cancelling") { "正在停止…" } else { "停止" }
+        if cancelling { "正在停止…" } else { "停止" }
     } else if discussion.as_ref().is_some_and(|d| d.status == "cancelling") { "正在停止…" } else { "停止讨论" };
     let primary = primary_button("chat-send", hub.btn, send_label, !can_send)
         .on_click(cx.listener(|this, _, window, cx| this.send_chat(window, cx)))
-        .when(can_send, |d| d.child(icon("arrow", 15., white())));
+        .child(icon("arrow", 15., white()));
     let save = secondary_button("chat-save", "保存草稿", !conversation.archived)
         .on_click(cx.listener(|this, _, window, cx| this.save_chat_draft(window, cx)));
+    // 停止钮悬停底是淡红 rgba(180,71,58,.08)（theme.css）。
     let stop = can_stop.then(|| div().id("chat-stop").h(px(38.)).px(px(14.)).rounded(px(8.)).flex().items_center().gap(px(6.))
-        .text_size(px(12.)).text_color(rgb(0xb4473a)).cursor_pointer().hover(|d| d.bg(rgba(0xffffff8c)))
+        .text_size(px(12.)).text_color(rgb(0xb4473a)).when(!cancelling, |d| d.cursor_pointer().hover(|d| d.bg(rgba(0xb4473a14)))).when(cancelling, |d| d.opacity(0.6))
+        .tooltip(ui::hover_tip("停止当前回复（Esc）"))
         .on_click(cx.listener(|this, _, _, cx| this.stop_chat(cx)))
         .child(div().size(px(8.)).rounded(px(2.)).bg(rgb(0xb4473a))).child(stop_label));
 
@@ -820,19 +1231,27 @@ pub fn page(hub: &mut Hub, narrow: bool, window: &mut Window, cx: &mut Context<H
         let count = chat.participants.len();
         let label = format!("{count} 人参与 · {} 轮{}", chat.rounds, if discussion_busy { " · 讨论中" } else { "" });
         tool_chip("chat-discussion-chip", "群聊", label, chat.discussion_open)
+            .tooltip(ui::hover_tip("参与讨论的成员与轮次"))
             .on_click(cx.listener(|this, _, _, cx| this.toggle_discussion_panel(cx)))
     });
     let tools = div().flex().items_center().gap(px(8.)).flex_1().min_w_0().child(chip).when_some(discussion_chip, |d, c| d.child(c));
 
-    let panels = div().flex().flex_col().gap(px(8.))
-        .when(chat.model_open, |d| d.child(model_panel(hub, &conversation.id, &roster, &settings_agent, direct, &models, selected_model.as_deref(),
-            &effort, &session, settings_runtime.as_ref(), cx)))
-        .when(!direct && chat.discussion_open, |d| d.child(discussion_panel(hub, &conversation.id, &roster, &chat.participants, chat.rounds, &disc_status, participants_ready, cx)));
+    // 工具面板是盖在输入区上方的浮层（不撑开、不挤消息区），点外面关闭。
+    let panel_open = chat.model_open || (!direct && chat.discussion_open);
+    let panels = panel_open.then(|| {
+        let inner = div().flex().flex_col().gap(px(8.))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .when(chat.model_open, |d| d.child(model_panel(hub, &conversation.id, &roster, &settings_agent, direct, &models, selected_model.as_deref(),
+                &effort, &session, settings_runtime.as_ref(), conversation.archived, cx)))
+            .when(!direct && chat.discussion_open, |d| d.child(discussion_panel(hub, &conversation.id, &roster, &chat.participants, chat.rounds, &disc_status, participants_ready, connecting_members, cx)));
+        deferred(div().absolute().bottom(relative(1.)).left_0().right_0().pb(px(8.)).child(inner)).with_priority(2)
+    });
 
     let tray = crate::attachments::composer_tray(hub, &conversation.id, &hub.thumbs, cx);
     let hub_paste = cx.weak_entity();
     let conv_id_paste = conversation.id.clone();
-    let textarea = Textarea::new(&hub.input).appearance(false).h(px(28.5)).on_paste(move |clipboard, _window, cx| {
+    let th = composer_h(hub, window, cx, ui::COMPOSER_MIN_H, 24.5);
+    let textarea = Textarea::new(&hub.input).appearance(false).disabled(conversation.archived).h(px(th)).on_paste(move |clipboard, _window, cx| {
         let Some(hub) = hub_paste.upgrade() else { return false };
         let mut handled = false;
         let _ = hub.update(cx, |this, cx| {
@@ -840,30 +1259,36 @@ pub fn page(hub: &mut Hub, narrow: bool, window: &mut Window, cx: &mut Context<H
         });
         handled
     });
+    let handle = composer_handle(hub, th, cx);
+    let drop_room = conversation.id.clone();
 
     // 窗口窄了会话区左右内边距 20 → 25（styles.css 的 @media(max-width:980px)），输入框的负边距跟着走。
     let side = if narrow { 25. } else { 20. };
-    let composer = div().flex_none().border_t_1().border_color(rgba(LINE)).mx(px(-side)).mb(px(-14.)).mt(px(6.))
+    let composer = div().id("chat-composer").relative().flex_none().border_t_1().border_color(rgba(LINE)).mx(px(-side)).mb(px(-14.)).mt(px(6.))
         .px(px(24.)).pt(px(12.)).pb(px(14.)).flex().flex_col().gap(px(6.))
-        .child(panels)
+        .on_drop(cx.listener(move |this, paths: &ExternalPaths, _, cx| this.stage_external_paths_for_room(drop_room.clone(), paths.paths().to_vec(), cx)))
+        .child(handle)
+        .children(panels)
         .when_some(tray, |d, t| d.child(t))
-        .child(div().h(px(28.5)).mb(px(8.)).mt(px(2.)).text_size(px(14.)).line_height(px(24.5)).text_color(rgb(0x3f444c))
+        .child(div().h(px(th)).mb(px(8.)).mt(px(2.)).text_size(px(14.)).line_height(px(24.5)).text_color(rgb(0x3f444c))
             .child(textarea))
         .child(div().flex().items_center().gap(px(8.)).h(px(38.)).child(tools).child(actions));
 
-    div().flex_1().min_w_0().h_full().flex().flex_col().text_color(rgba(INK))
+    composer_drag_root(div().relative().flex_1().min_w_0().h_full().flex().flex_col().text_color(rgba(INK)), cx)
         .child(header)
         .child(div().flex_1().min_h_0().flex().flex_col().px(px(side)).pt(px(12.)).pb(px(14.))
             .when_some(note, |d, n| d.child(n))
             .child(div().flex_1().min_h_0().flex().flex_col().px(px(8.)).py(px(18.))
                 .child(if empty { welcome.into_any_element() } else { list.into_any_element() }))
             .child(composer))
+        .when(panel_open, |d| d.child(panel_backdrop(cx)))
+        .children(overlays(window, cx))
 }
 
 /// 模型 / 思考强度（网页里是 #live-settings 浮层；这里放在输入区上方，展开时才占位）。
 #[allow(clippy::too_many_arguments)]
 fn model_panel(hub: &Hub, conv_id: &str, roster: &[String], settings_agent: &str, direct: bool, models: &[ModelOption], selected: Option<&str>,
-               efforts: &[String], session: &Session, runtime: Option<&RuntimeSnapshot>, cx: &mut Context<Hub>) -> Div {
+               efforts: &[String], session: &Session, runtime: Option<&RuntimeSnapshot>, archived: bool, cx: &mut Context<Hub>) -> Div {
     let mut rows = div().flex().flex_col().gap(px(8.));
     if !direct && roster.len() > 1 {
         let mut chips = div().flex().items_center().flex_wrap().gap(px(6.));
@@ -897,13 +1322,14 @@ fn model_panel(hub: &Hub, conv_id: &str, roster: &[String], settings_agent: &str
     rows = rows.child(div().flex().items_center().gap(px(8.))
         .child(div().flex_none().text_size(px(11.)).text_color(rgb(FAINT)).child("思考强度")).child(effort_chips));
     let connected = runtime.is_some_and(|r| r.connection == "connected");
-    let status = if connected { "切换即保存 · 下一条消息生效" } else { "未连接；连接后可读取模型目录，设置会先存进本机会话。" };
+    let status = if archived { "会话已归档，恢复后才能修改设置" } else if connected { "切换即保存 · 下一条消息生效" } else { "未连接；连接后可读取模型目录，设置会先存进本机会话。" };
     let (cid_modal, aid_modal) = (conv_id.to_string(), settings_agent.to_string());
-    div().rounded(px(16.)).px(px(16.)).py(px(14.)).bg(rgba(0xfbfbfffb)).border_1().border_color(rgba(0xffffffeb))
+    div().rounded(px(16.)).px(px(16.)).py(px(14.)).bg(rgba(0xfbfbfffb)).border_1().border_color(rgba(0xffffffeb)).when(archived, |d| d.opacity(0.6))
         .shadow(vec![BoxShadow { color: rgba(0x5a60a024).into(), offset: point(px(0.), px(8.)), blur_radius: px(24.), spread_radius: px(0.), inset: false }])
         .flex().flex_col().gap(px(9.)).child(rows)
         .child(div().flex().items_center().gap(px(8.))
             .child(div().text_size(px(11.)).text_color(rgb(FAINT)).child(status)).child(div().flex_1())
+            .child(small_button("model-reset", "恢复默认").on_click(cx.listener(|this, _, _, cx| this.set_session_setting(Some(None), Some(None), cx))))
             .child(small_button("model-open-modal", "弹窗设置").on_click(cx.listener(move |this, _, window, cx| {
                 if let Some(c) = this.chat.as_mut() { c.model_open = false; }
                 this.open_session_model_modal(cid_modal.clone(), Some(aid_modal.clone()), window, cx);
@@ -916,7 +1342,7 @@ fn model_panel(hub: &Hub, conv_id: &str, roster: &[String], settings_agent: &str
 }
 
 #[allow(clippy::too_many_arguments)]
-fn discussion_panel(hub: &Hub, conv_id: &str, roster: &[String], participants: &[String], rounds: i64, status: &str, ready: bool, cx: &mut Context<Hub>) -> Div {
+fn discussion_panel(hub: &Hub, conv_id: &str, roster: &[String], participants: &[String], rounds: i64, status: &str, ready: bool, connecting: bool, cx: &mut Context<Hub>) -> Div {
     let mut chips = div().flex().items_center().flex_wrap().gap(px(6.));
     for (i, id) in roster.iter().enumerate() {
         chips = chips.child(option_chip(SharedString::from(format!("discussion-member-{i}")), hub.member_name(id), participants.contains(id))
@@ -941,15 +1367,29 @@ fn discussion_panel(hub: &Hub, conv_id: &str, roster: &[String], participants: &
         .child(div().flex().items_center().gap(px(8.))
             .child(div().flex_none().text_size(px(11.)).text_color(rgb(FAINT)).child("轮次")).child(round_chips)
             .child(div().flex_1())
-            .child(secondary_button("discussion-connect", if ready { "参与成员已连接" } else { "连接参与成员" }, !ready)
-                .h(px(26.)).px(px(10.)).on_click(cx.listener(|this, _, _, cx| this.connect_discussion(cx)))))
+            .child(secondary_button("discussion-connect", if ready { "参与成员已连接" } else if connecting { "正在连接…" } else { "连接参与成员" }, !ready && !connecting)
+                .h(px(26.)).px(px(10.)).on_click(cx.listener(move |this, _, _, cx| if !connecting { this.connect_discussion(cx) }))))
         .child(div().text_size(px(11.)).text_color(rgb(FAINT)).child(status.to_string()))
+        .when(roster.iter().any(|a| a == "albion-wsl"), |d| d.child(div().text_size(px(11.)).text_color(rgb(FAINT)).child("陪伴暂只私聊，不参与群聊讨论。")))
 }
 
 // ---------------- 一条记录 ----------------
 
+/// 画一行要用的、整页共用的东西。
+pub struct RowCx {
+    pub direct: bool,
+    pub conversation: String,
+    pub faces: HashMap<String, Rc<Face>>,
+    pub names: HashMap<String, String>,
+    pub questions: HashMap<String, Vec<ChatQuestion>>,
+    pub hub: WeakEntity<Hub>,
+    pub btn: Hsla,
+    pub btn_soft: Hsla,
+    pub thumbs: Entity<Thumbs>,
+}
+
 /// .bubble：自己发的淡紫蓝渐变气泡（右），成员回复透明 / 淡白（左）。
-fn bubble_style(own: bool, direct: bool, system: bool, btn_soft: Hsla) -> Div {
+pub fn bubble_style(own: bool, direct: bool, system: bool, btn_soft: Hsla) -> Div {
     let base = div().px(px(14.)).py(px(10.)).line_height(px(24.5)).text_size(px(14.));
     if own {
         // 你的消息也是扁平的：不要渐变和白描边，铺一层按钮色淡底（theme.css 第二轮扁平，--r-m 12）。
@@ -964,10 +1404,14 @@ fn bubble_style(own: bool, direct: bool, system: bool, btn_soft: Hsla) -> Div {
     }
 }
 
-fn attachments_block(items: &[Attachment], thumbs: &Entity<Thumbs>, cx: &mut App) -> Div {
-    div().my(px(8.)).flex().flex_wrap().gap(px(8.)).children(items.iter().map(|a| {
-        div().max_w(px(260.)).flex().items_center().gap(px(8.)).px(px(9.)).py(px(6.)).rounded(px(9.))
-            .border_1().border_color(rgb(0xe2e7ee)).bg(rgb(0xf7f9fc)).text_color(rgb(0x617189))
+/// 消息附件卡：点一下在本机定位（reveal_file）；图片显示缩略图。
+pub fn attachments_block(items: &[Attachment], thumbs: &Entity<Thumbs>, key: u64, cx: &mut App) -> Div {
+    div().my(px(8.)).flex().flex_wrap().gap(px(8.)).children(items.iter().enumerate().map(|(i, a)| {
+        let path = a.path.to_string_lossy().to_string();
+        div().id(SharedString::from(format!("att-{key}-{i}"))).max_w(px(260.)).flex().items_center().gap(px(8.)).px(px(9.)).py(px(6.)).rounded(px(9.))
+            .border_1().border_color(rgb(0xe2e7ee)).bg(rgb(0xf7f9fc)).text_color(rgb(0x617189)).cursor_pointer().hover(|d| d.border_color(rgb(0x8a7cff)))
+            .tooltip(ui::hover_tip(path.clone()))
+            .on_click(move |_, _, cx| md::reveal(path.clone(), cx))
             .child(match (a.image, a.image.then(|| thumb(thumbs, &a.path, cx)).flatten()) {
                 (true, Some(t)) => img(t).size(px(34.)).rounded(px(4.)).object_fit(ObjectFit::Contain).into_any_element(),
                 (true, None) => div().size(px(34.)).into_any_element(),
@@ -978,96 +1422,130 @@ fn attachments_block(items: &[Attachment], thumbs: &Entity<Thumbs>, cx: &mut App
     }))
 }
 
-#[allow(clippy::too_many_arguments)]
-/// chat_questions.ts 的 questionCard：内嵌在消息下面的一张问答卡片（这里只展示状态与问题，回答仍需在手机上选）。
-fn question_card(q: &ChatQuestion) -> Div {
+/// chat_questions.ts 的 questionCard：内嵌在消息下面的问答卡；等待回答时有「回答」，延后模式再多一个「取消等待」。
+pub fn question_card(q: &ChatQuestion, key: &str, btn: Hsla, hub: &WeakEntity<Hub>) -> Div {
     let pending = q.status == "pending";
     let label = if pending { "等待你的回答" }
         else if q.status == "cancelled" { "问题已取消" }
         else if q.delivery == "queued" { "回答已保存，等待成员继续" }
         else { "已回答" };
     let answer = q.answer.clone().filter(|_| !pending);
-    div().mt(px(8.)).px(px(18.)).py(px(14.)).rounded(px(12.))
-        .bg(if pending { rgba(0x8c84c22e) } else { rgba(0xffffff52) })
+    let (qa, qc, hub_a, hub_c) = (q.clone(), q.clone(), hub.clone(), hub.clone());
+    div().my(px(12.)).px(px(18.)).py(px(14.)).rounded(px(12.))
+        // 等待回答的卡：按钮色 14% 叠在白 .45 上；其余白 .32。
+        .bg(if pending { btn.opacity(0.14) } else { rgba(0xffffff52).into() })
         .flex().flex_col().gap(px(6.))
-        .child(div().flex().items_center().gap(px(7.))
-            .child(div().size(px(7.)).rounded_full().bg(if pending { rgb(0x8c84c2) } else { rgb(FAINT) }))
+        .child(div().flex().items_center().gap(px(8.))
+            .child(div().size(px(7.)).rounded_full().bg(if pending { btn } else { rgb(FAINT).into() }))
             .child(div().text_size(px(12.)).font_weight(FontWeight::SEMIBOLD).text_color(rgb(MUTED)).child(label)))
-        .child(div().text_size(px(13.)).line_height(px(20.)).text_color(rgb(0x4b5373)).child(q.prompt.clone()))
+        .child(div().text_size(px(14.)).line_height(px(23.8)).text_color(rgb(0x4b5373)).child(q.prompt.clone()))
         .when_some(q.error.clone(), |d, e| d.child(div().text_size(px(11.)).text_color(rgb(0xb0634f)).child(e)))
-        .when_some(answer, |d, a| d.child(div().text_size(px(11.)).text_color(rgb(FAINT)).child(format!("你的回答：{a}"))))
+        .when(pending, |d| d.child(div().flex().items_center().gap(px(14.))
+            .child(secondary_button(SharedString::from(format!("answer-{key}")), "回答", true).h(px(30.)).bg(rgba(0xffffff8c)).border_color(rgba(0x00000000))
+                .on_click(move |_, window, cx| { let q = qa.clone(); let _ = hub_a.update(cx, |this, cx| this.open_answer(q, window, cx)); }))
+            .when(q.mode == "deferred", |d| d.child(small_button(SharedString::from(format!("cancel-{key}")), "取消等待")
+                .on_click(move |_, _, cx| { let q = qc.clone(); let _ = hub_c.update(cx, |this, cx| this.cancel_question(q, cx)); })))))
+        .when_some(answer.filter(|_| !pending), |d, a| d.child(div().text_size(px(12.)).text_color(rgb(FAINT))
+            .child(if a == IGNORED_ANSWER { "已忽略".to_string() } else { format!("你的回答：{a}") })))
 }
 
-#[allow(clippy::too_many_arguments)]
-fn row(e: &Entry, ix: u64, direct: bool, own: bool, face: Option<&Rc<Face>>, names: &HashMap<String, String>, thought_open: bool,
-       questions: Option<&Vec<ChatQuestion>>, thumbs: &Entity<Thumbs>, hub: &WeakEntity<Hub>, btn_soft: Hsla, cx: &mut App) -> AnyElement {
+fn date_label(ms: i64) -> String {
+    use chrono::{Datelike, TimeZone};
+    chrono::Local.timestamp_millis_opt(ms).single().map(|t| format!("{}月{}日", t.month(), t.day())).unwrap_or_default()
+}
+
+fn row(e: &Entry, ix: usize, c: &RowCx, cx: &mut App) -> AnyElement {
+    let direct = c.direct;
+    let own = !e.agent && e.author == "user";
     let busy = entry_busy(&e.status);
-    // 代码块要用一个稳定的元素 id：按行号取，和 room.rs 的哈希不同，但同样只求唯一。
-    let seq = ix;
-    let author = names.get(&e.author).cloned().unwrap_or_else(|| if e.author == "user" { "你".into() } else { e.author.clone() });
+    let hub = &c.hub;
+    let seq = ix as u64;
+    let author = c.names.get(&e.author).cloned().unwrap_or_else(|| if e.author == "user" { "你".into() } else { e.author.clone() });
     let meta = div().flex().items_center().gap(px(10.)).mb(px(8.)).text_size(px(12.)).line_height(px(17.))
         .when(own, |d| d.justify_end())
         .child(div().font_weight(FontWeight::BOLD).text_color(rgb(0x394057)).child(author))
         .child(div().text_color(rgb(FAINT)).child(data::hm(e.at)));
-    // 思考：收起时一行「已思考 / 思考中…」，点开看全文（.thought 的样式）。
-    let thought = (!e.thought.trim().is_empty()).then(|| {
-        let id = e.id.clone();
-        let hub = hub.clone();
-        let mut block = div().flex().flex_col().mt(px(8.)).mb(px(6.)).text_size(px(11.)).text_color(rgb(0x7b838d))
-            .child(div().id(SharedString::from(format!("thought-{}", e.id))).flex().items_center().gap(px(6.)).px(px(8.)).py(px(3.))
-                .rounded_full().bg(rgba(0xffffff61)).border_1().border_color(rgba(0xffffffa8)).cursor_pointer()
-                .hover(|d| d.bg(rgba(0xffffffb3)))
-                .on_click(move |_, _, cx| { let _ = hub.update(cx, |this, cx| this.toggle_thought(id.clone(), cx)); })
-                .child(div().text_size(px(12.)).child(if thought_open { "⌄" } else { "›" }))
-                .child(if busy { "思考中…" } else { "已思考" }));
-        if thought_open {
-            block = block.child(div().mt(px(6.)).px(px(11.)).py(px(9.)).rounded_tr(px(8.)).rounded_br(px(8.))
-                .border_l_2().border_color(rgb(0xdfe2e6)).bg(rgba(0xffffff4d)).line_height(px(19.))
-                .child(Paragraph::new(vec![Span { text: e.thought.clone(), kind: TextKind::Plain }], 11.5, 19., rgb(0x6a727c).into())));
-        }
-        block
-    });
-    // shortcut: 工具调用只汇总一行（tool_activity.ts 的逐条展开还没搬）。
-    let tools = (!e.tools.is_empty()).then(|| div().flex().items_center().gap(px(6.)).my(px(6.)).px(px(8.)).py(px(4.))
-        .rounded(px(7.)).bg(rgba(0xffffff4d)).text_size(px(11.)).text_color(rgb(0x7a8491))
-        .child(format!("{} 次工具调用", e.tools.len())));
-    let empty_hint = if e.status == "streaming" { "正在等待回复…".to_string() }
-        else if e.status == "interrupted" { "已停止，尚无回复内容。".to_string() }
-        else if e.status == "failed" { e.error.clone().map(|err| format!("运行失败：{err}")).unwrap_or_else(|| "本次运行未产生回复内容。".into()) }
-        else { "本次运行未产生回复内容。".to_string() };
-    let text = if e.body.is_empty() && !own { empty_hint } else { e.body.clone() };
-    let body: AnyElement = if own {
-        Paragraph::new(vec![Span { text, kind: TextKind::Plain }], 14., 24.5, rgb(0x3f4762).into()).into_any_element()
-    } else if text.is_empty() {
-        div().into_any_element()
-    } else {
-        md::render_with(&md::parse(&text), seq, 14., 24.5, rgb(0x39404f).into(), 10.).into_any_element()
+
+    let qs = c.questions.get(e.message_id.as_deref().unwrap_or(""));
+    // 回复里只有提问块、或等着回答的原生提问还没出字：不画空气泡 / 「正在等待回复…」。
+    let question_only = !own && e.body.is_empty() && qs.is_some();
+    let pending_native = qs.is_some_and(|v| v.iter().any(|q| q.status == "pending" && q.mode == "native"));
+    let hide_bubble = question_only || (!own && pending_native && e.body.is_empty() && e.status == "streaming");
+
+    let bubble_for = |text: &str, k: usize, cx: &mut App| -> AnyElement {
+        let body: AnyElement = if own {
+            Paragraph::new(vec![Span { text: text.to_string(), kind: TextKind::Plain }], 14., 24.5, rgb(0x3f4762).into()).into_any_element()
+        } else {
+            let mut links = md::Links { hub: hub.clone(), cx };
+            md::render_styled(&md::parse(text), seq * 64 + k as u64, 14., 24.5, rgb(0x39404f).into(), md::Style::BUBBLE, Some(&mut links)).into_any_element()
+        };
+        bubble_style(own, direct, !e.agent && !own && e.author != "user", c.btn_soft).child(body).into_any_element()
     };
+
+    // 私聊的思考与工具：按位置标记穿插显示；没有标记时「思考块 + 汇总工具 + 一个气泡」。群聊不画思考和工具。
+    let flow = if direct && !own { data::flow_of(e) } else { None };
+    let mut parts: Vec<AnyElement> = Vec::new();
+    match &flow {
+        Some(flow) => {
+            let last = flow.len().saturating_sub(1);
+            for (k, part) in flow.iter().enumerate() {
+                match part.kind {
+                    data::FlowKind::Thought => parts.push(thought_view(format!("{}:{k}", e.id), &part.text, busy && k == last, ix, false, hub)),
+                    data::FlowKind::Tool => if let Some(ev) = e.tools.iter().find(|t| t.event_id == part.text) { parts.push(tool_line(&e.id, ev, ix, hub)); },
+                    data::FlowKind::Text => parts.push(bubble_for(&part.text, k, cx)),
+                    data::FlowKind::Steer => {}
+                }
+            }
+            if flow.is_empty() && busy && !hide_bubble { parts.push(bubble_for("正在等待回复…", 0, cx)); }
+        }
+        None => {
+            if direct && !own {
+                let plain = data::plain_thought(&e.thought);
+                if !plain.is_empty() { parts.push(thought_view(format!("{}:plain", e.id), &plain, busy, ix, false, hub)); }
+                if let Some(t) = tool_summary(&e.id, &loose_tools(e, None), ix, false, hub) { parts.push(t); }
+            }
+            let empty_hint = if e.status == "streaming" { "正在等待回复…".to_string() }
+                else if e.status == "interrupted" { "已停止，尚无回复内容。".to_string() }
+                else if e.status == "failed" { e.error.clone().map(|err| format!("运行失败：{err}")).unwrap_or_else(|| "本次运行未产生回复内容。".into()) }
+                else { "本次运行未产生回复内容。".to_string() };
+            let text = if e.body.is_empty() && !own { empty_hint } else { e.body.clone() };
+            if !hide_bubble && !text.is_empty() { parts.push(bubble_for(&text, 0, cx)); }
+        }
+    }
     let status = status_label(&e.status);
     let delivery = (!status.is_empty()).then(|| div().flex().items_center().gap(px(4.)).mt(px(7.)).text_size(px(12.))
         .text_color(rgb(FAINT)).when(own, |d| d.justify_end())
         .child(icon("check", 12., rgb(FAINT))).child(status));
-    let attachments = (!e.attachments.is_empty()).then(|| attachments_block(&e.attachments, thumbs, cx));
+    let attachments = (!e.attachments.is_empty()).then(|| attachments_block(&e.attachments, &c.thumbs, seq, cx));
     let system = !e.agent && !own && e.author != "user";
-    let col = div().flex_1().min_w_0()
+    let (pct, cap) = if !direct { if own { (0.72, 680.) } else { (0.86, 820.) } } else if own { (0.78, 720.) } else { (1.0, f32::MAX) };
+    let col = div().flex_1().min_w_0().max_w(px(cap))
         .child(meta)
-        .when_some(thought, |d, t| d.child(t))
-        .when_some(tools, |d, t| d.child(t))
-        .child(bubble_style(own, direct, system, btn_soft).child(body))
+        .children(parts)
         .when_some(attachments, |d, a| d.child(a))
         .when_some(delivery, |d, l| d.child(l))
-        .children(questions.into_iter().flatten().map(question_card));
-    let width = if !direct { 0.86 } else if own { 0.78 } else { 1.0 };
-    let inner = div().flex().gap(px(10.)).max_w(relative(width)).when(own, |d| d.flex_row_reverse())
-        .when_some(face.filter(|_| !direct), |d, f| d.child(ui::face(f, 35., 11., 1.5)))
+        .children(qs.into_iter().flatten().enumerate().map(|(i, q)| question_card(q, &format!("{ix}-{i}"), c.btn, hub)));
+    let face = c.faces.get(&e.author).cloned();
+    let inner = div().flex().gap(px(10.)).max_w(relative(pct)).when(own, |d| d.flex_row_reverse())
+        .when_some(face.filter(|_| !direct), |d, f| d.child(ui::face(&f, 35., 11., 1.5)))
         .child(col);
-    div().w_full().mb(px(16.)).flex().when(own, |d| d.justify_end()).child(inner).into_any_element()
+    // 右键菜单：复制整条 / 删除本机这一条（只有已落库的消息能删）。
+    let target = e.message_id.clone().map(|id| MsgTarget { conversation: c.conversation.clone(), kind: "message", id, text: e.body.clone() });
+    let hub_menu = hub.clone();
+    let _ = system;
+    let divider = (ix == 0).then(|| div().mb(px(25.)).flex().justify_center().text_size(px(12.)).text_color(rgb(FAINT)).child(date_label(e.at)));
+    div().w_full().flex().flex_col().children(divider)
+        .child(div().w_full().mb(px(16.)).flex().when(own, |d| d.justify_end()).child(inner)
+            .on_mouse_down(MouseButton::Right, move |ev, window, cx| {
+                if let Some(t) = target.clone() { let at = ev.position; let _ = hub_menu.update(cx, |this, cx| this.open_message_menu(t, at, window, cx)); }
+            }))
+        .into_any_element()
 }
 
 #[cfg(test)]
 mod tests {
     // 不能 use super::*：gpui 的 test 宏会盖掉标准 #[test]。
-    use super::{effort_label, entries, signature, status_label, strip_question_blocks};
+    use super::{date_label, effort_label, entries, forget_message_id, loose_tools, message_id_for, shows_cli_button, shows_client_button, signature, status_label, too_long, MAX_CHARS};
     use crate::types::{Conversation, ConversationDetail, Message, RunRecord, RunSnapshot, RuntimeSnapshot};
     use std::collections::HashMap;
 
@@ -1121,16 +1599,6 @@ mod tests {
     }
 
     #[test]
-    fn question_blocks_are_hidden_but_bad_ones_kept() {
-        let good = "回答完了\n```tongxi-question\n{\"question\":\"选哪个？\",\"options\":[\"a\"]}\n```\n尾巴";
-        assert_eq!(strip_question_blocks(good, false), "回答完了\n\n尾巴");
-        // 流式里还没写完的那段先藏起来，别把半个 JSON 画出来。
-        assert_eq!(strip_question_blocks("半截\n```tongxi-question\n{\"question\":\"还没写完", true), "半截");
-        // 不是合法提问块的代码块原样留着。
-        assert!(strip_question_blocks("```tongxi-question\n不是 JSON\n```", false).contains("不是 JSON"));
-    }
-
-    #[test]
     fn discussion_event_deserializes_camel_or_snake_fields() {
         let payload = serde_json::json!({
             "revision": 7,
@@ -1147,6 +1615,56 @@ mod tests {
         assert_eq!(event.discussion.participants.len(), 2);
         assert_eq!(event.discussion.turns.len(), 1);
         assert_eq!(event.discussion.turns[0].round, Some(1));
+    }
+
+    #[test]
+    fn starting_run_is_shown_as_streaming_so_no_empty_reply_hint() {
+        let mut chat = detail("direct", &["claude-win"]);
+        chat.messages = vec![Message { id: "u1".into(), sender_id: "user".into(), content: "问".into(), status: "completed".into(), created_at: 10, ..Default::default() }];
+        for status in ["starting", "running", "cancelling"] {
+            let run = RunSnapshot { record: RunRecord { conversation_id: "c".into(), user_message_id: "u1".into(), assistant_message_id: "a1".into(), status: status.into(), ..Default::default() }, ..Default::default() };
+            let mut runtimes = HashMap::new();
+            runtimes.insert("claude-win".to_string(), RuntimeSnapshot { runs: vec![run], ..Default::default() });
+            assert_eq!(entries(&chat, &runtimes)[1].status, "streaming", "{status}");
+        }
+    }
+
+    #[test]
+    fn question_only_reply_has_empty_body() {
+        let mut chat = detail("direct", &["claude-win"]);
+        chat.messages = vec![Message { id: "a".into(), sender_id: "claude-win".into(), content: "```tongxi-question\n{\"question\":\"选哪个？\"}\n```".into(), status: "completed".into(), created_at: 1, ..Default::default() }];
+        assert_eq!(entries(&chat, &HashMap::new())[0].body, "");
+    }
+
+    #[test]
+    fn loose_tools_skip_the_ones_placed_in_the_flow() {
+        use crate::{data::{self, Entry}, types::RunToolEvent};
+        let tool = |id: &str| RunToolEvent { event_id: id.into(), ..Default::default() };
+        let e = Entry { id: "m".into(), at: 0, agent: true, author: "a".into(), body: "好".into(), thought: "\x1b1:t1\x1f".into(), tools: vec![tool("t1"), tool("t2")], status: "completed".into(), error: None, message_id: None, attachments: vec![] };
+        let flow = data::flow_of(&e).unwrap();
+        assert_eq!(loose_tools(&e, Some(&flow)).iter().map(|t| t.event_id.as_str()).collect::<Vec<_>>(), vec!["t2"]);
+        assert_eq!(loose_tools(&e, None).len(), 2);
+    }
+
+    #[test]
+    fn cli_and_client_buttons_follow_the_whitelist() {
+        assert!(shows_cli_button("claude-win") && !shows_cli_button("albion-wsl"));
+        assert!(shows_client_button("codex-win") && shows_client_button("dsh-win") && !shows_client_button("albion-wsl") && !shows_client_button("opencode-win"));
+    }
+
+    #[test]
+    fn retry_reuses_message_id_until_sent() {
+        let first = message_id_for("room-x", "内容");
+        assert_eq!(first, message_id_for("room-x", "内容"));
+        assert_ne!(first, message_id_for("room-x", "别的内容"));
+        forget_message_id("room-x", "内容");
+        assert_ne!(first, message_id_for("room-x", "内容"));
+        assert!(!too_long(&"字".repeat(MAX_CHARS)) && too_long(&"字".repeat(MAX_CHARS + 1)));
+    }
+
+    #[test]
+    fn date_divider_uses_month_day() {
+        assert!(date_label(1_700_000_000_000).ends_with('日'));
     }
 
     #[test]

@@ -11,15 +11,14 @@ use gpui_kit::{
 use serde_json::json;
 
 use crate::{
-    chat::{member_stack, secondary_button, small_button, FAINT, MUTED, NATIVE_STEER},
+    chat::{member_stack, secondary_button, small_button, title_with_badge, FAINT, MUTED, NATIVE_STEER},
     data::{self, entry_busy, Attachment},
     harness_key, md, prefs,
     snapshot::base_agent,
     text::{Kind as TextKind, Paragraph, Span},
-    thumb,
     transport::invoke,
     types::{ConversationDetail, Project, ProjectTeamMessage, RuntimeSnapshot},
-    ui::{self, icon, page_header, primary_button, title_block, Face, INK, LINE},
+    ui::{self, icon, page_header, primary_button, Face, INK, LINE},
     Hub, Thumbs,
 };
 
@@ -49,7 +48,8 @@ pub enum Relay {
 #[derive(Clone, Debug)]
 pub enum Item {
     Relay { id: String, at: i64, relay: Relay },
-    Message { id: String, at: i64, own: bool, system: bool, sender: Option<String>, author: String, body: String, attachments: Vec<Attachment> },
+    /// kind：`team_message`（项目时间线记录）或 `message`（本机保存的草稿 / 已发消息）；delivery 是投递状态行。
+    Message { id: String, at: i64, own: bool, system: bool, sender: Option<String>, author: String, body: String, attachments: Vec<Attachment>, kind: &'static str, delivery: String },
 }
 
 impl Item {
@@ -104,6 +104,16 @@ pub fn items(detail: &ConversationDetail, name: &dyn Fn(&str) -> String) -> Vec<
         .filter(|m| !(m.kind == "user" && m.source_message_id.as_deref().is_some_and(|id| shown.contains(id))))
         .map(|m| item_of(m, name))
         .collect();
+    // 本机保存的草稿 / 已发消息（detail.messages）也在这条时间线上，带「已保存到本机 · 尚未发送」这样的投递状态行。
+    rows.extend(detail.messages.iter().map(|m| {
+        let (body, attachments) = data::strip_attachments(&m.content);
+        let own = m.sender_id == "user";
+        Item::Message {
+            id: format!("local:{}", m.id), at: m.created_at, own, system: false, sender: if own { None } else { Some(m.sender_id.clone()) },
+            author: if own { "你".to_string() } else { name(&m.sender_id) }, body, attachments, kind: "message",
+            delivery: crate::chat::status_label(&m.status).to_string(),
+        }
+    }));
     rows.sort_by(|a, b| a.at().cmp(&b.at()).then(a.id().cmp(b.id())));
     rows
 }
@@ -118,17 +128,17 @@ fn item_of(m: &ProjectTeamMessage, name: &dyn Fn(&str) -> String) -> Item {
     Item::Message {
         id: m.id.clone(), at: m.created_at, own: m.kind == "user", system: m.kind == "system",
         sender: if m.kind == "user" { None } else { m.sender_agent.clone() },
-        author, body, attachments,
+        author, body, attachments, kind: "team_message", delivery: String::new(),
     }
 }
 
 fn signature(detail: &ConversationDetail) -> String {
     let msgs = &detail.project_team_messages;
-    format!("{}|{}|{}|{}|{}",
+    format!("{}|{}|{}|{}|{}|{}",
         detail.conversation.id, msgs.len(),
         msgs.last().map(|m| m.id.as_str()).unwrap_or(""),
         msgs.last().map(|m| m.content.len()).unwrap_or(0),
-        detail.messages.len())
+        detail.messages.len(), detail.messages.last().map(|m| m.status.as_str()).unwrap_or(""))
 }
 
 impl Hub {
@@ -175,17 +185,21 @@ impl Hub {
         let seat = brain.agent_id.clone();
         let agent = base_agent(&seat).to_string();
         let chat = brain.conversation_id.clone();
-        let staged = self.staged_for(&chat).to_vec();
-        if text.is_empty() && staged.is_empty() { return; }
+        // Q-04：项目群里不能直接发附件（和正式版一致，附件要到 Leader 会话里发）；这里只发文字。
+        if !self.staged_for(&group).is_empty() { let leader = self.leader.clone(); return self.toast(format!("附件请到{leader}会话里发"), true, cx); }
+        let staged: Vec<crate::attachments::StagedAttachment> = Vec::new();
+        if text.is_empty() { return; }
+        if crate::chat::too_long(&text) { return self.toast(format!("消息不能超过 {} 个字符", crate::chat::MAX_CHARS), true, cx); }
         let runtime = self.runtimes.get(&agent).cloned();
         if runtime.as_ref().map_or(true, |r| r.connection != "connected") {
             let name = self.global_name(&agent);
             return self.toast(format!("请先连接{name}"), true, cx);
         }
+        if data::runs_in(runtime.as_ref(), &chat).iter().any(|r| r.record.status == "cancelling") { return; } // 正在取消：等停稳了再发
         let live = data::runs_in(runtime.as_ref(), &chat).iter().any(|r| entry_busy(&r.record.status) && r.record.status != "cancelling");
-        let message_id = uuid::Uuid::new_v4().to_string();
         if live && !NATIVE_STEER.contains(&agent.as_str()) {
-            self.toast(format!("{agent} 正在回复，先停下这次回复再发出你的消息"), false, cx);
+            let who = self.global_name(&agent);
+            self.toast(format!("{who} 正在回复，先停下这次回复再发出你的消息"), false, cx);
             let cancel = invoke::<RuntimeSnapshot>(cx, format!("cancel_{}_run", harness_key(&agent)), json!({ "conversationId": chat }));
             cx.spawn_in(window, async move |this, cx| {
                 if let Err(e) = cancel.await { let _ = this.update(cx, |this, cx| this.toast(e, true, cx)); return; }
@@ -194,11 +208,12 @@ impl Hub {
                     let busy = this.update(cx, |this, _| data::busy_in(this.runtimes.get(&agent), &chat)).unwrap_or(false);
                     if !busy { let _ = this.update_in(cx, |this, window, cx| this.send_team(window, cx)); return; }
                 }
-                let _ = this.update(cx, |this, cx| this.toast("主脑还没停下，稍后再发", true, cx));
+                let _ = this.update(cx, |this, cx| { let l = this.leader.clone(); this.toast(format!("{l}还没停下，稍后再发"), true, cx) });
             }).detach();
             return;
         }
         let content = crate::attachments::compose_message(&staged, &text);
+        let message_id = crate::chat::message_id_for(&chat, &content);
         let task = if live {
             invoke::<serde_json::Value>(cx, "steer_agent_message",
                 json!({ "agentId": agent, "conversationId": chat, "messageId": message_id, "content": content }))
@@ -214,9 +229,9 @@ impl Hub {
                 if let Some(t) = this.team.as_mut() { t.sending = false; }
                 match result {
                     Ok(_) => {
+                        crate::chat::forget_message_id(&chat, &crate::attachments::compose_message(&staged, &text));
                         if this.input.read(cx).value().trim() == text { this.input.update(cx, |s, cx| s.set_value("", window, cx)); }
-                        prefs::set(&format!("hub.draft.{group}"), "");
-                        this.clear_sent_attachments(&chat, &staged);
+                        prefs::remove(&format!("hub.draft.{group}"));
                         this.reload_detail(cx);
                         this.select_module(group.clone(), seat.clone(), window, cx);
                     }
@@ -227,7 +242,7 @@ impl Hub {
         }).detach();
     }
 
-    /// 团队页的「停止」：主脑正在回复时直接停它那条运行（cancel_<key>_run）。
+    /// 停掉主脑那条运行（cancel_<key>_run）；页面上没有这个按钮（正式版也没有），main.rs 的 HUD 停止入口用。
     pub fn stop_team(&mut self, agent: String, chat: String, cx: &mut Context<Self>) {
         let base = base_agent(&agent).to_string();
         let task = invoke::<RuntimeSnapshot>(cx, format!("cancel_{}_run", harness_key(&agent)), json!({ "conversationId": chat }));
@@ -253,7 +268,7 @@ impl Hub {
                 Ok(_) => {
                     let _ = this.update_in(cx, |this, window, cx| {
                         if this.input.read(cx).value().trim() == text { this.input.update(cx, |s, cx| s.set_value("", window, cx)); }
-                        prefs::set(&format!("hub.draft.{room}"), "");
+                        prefs::remove(&format!("hub.draft.{room}"));
                         this.toast("草稿已保存到本机，尚未发送给成员", false, cx);
                         this.reload_detail(cx);
                     });
@@ -308,28 +323,42 @@ pub fn page(hub: &mut Hub, narrow: bool, window: &mut Window, cx: &mut Context<H
     let roster: Vec<String> = conversation.members.clone();
     let leader = hub.leader.clone();
     let project_chats = detail.project_agent_chats.clone();
-    let subtitle = format!("项目群 · {} 个成员会话", project_chats.iter().filter(|c| !c.agent_id.ends_with("-brain")).count());
+    let mut subtitle = format!("项目群 · {} 个成员会话", project_chats.iter().filter(|c| !c.agent_id.ends_with("-brain")).count());
+    if conversation.archived { subtitle.push_str(" · 已归档"); }
 
     let face = match hub.conversation_face(&group) {
         Some(f) => ui::face(&f, 35., 11., 1.5),
+        None if roster.len() >= 2 => { let (a, b) = (hub.agent_face(&roster[0]), hub.agent_face(&roster[1])); ui::paired_group_face(&a, &b, 35.) }
         None => { let f = ui::face_of(None, &conversation.title); ui::face(&f, 35., 11., 1.5) }
     };
-    let heading = div().flex().items_center().gap(px(13.)).child(face).child(title_block(conversation.title.clone(), subtitle));
+    // 项目成员（陪伴不算）都连着才是绿点；页头标题旁的 7px 连接状态圆点。
+    let members: Vec<String> = roster.iter().filter(|a| a.as_str() != "albion-wsl").cloned().collect();
+    let all_connected = !members.is_empty() && members.iter().all(|a| hub.runtimes.get(base_agent(a)).is_some_and(|s| s.connection == "connected"));
+    let any_connecting = members.iter().any(|a| hub.runtimes.get(base_agent(a)).is_some_and(|s| s.connection == "connecting"));
+    let badge_tip: SharedString = if all_connected { "项目成员已连接".into() } else if any_connecting { "正在连接项目成员".into() } else { "项目成员未全部连接".into() };
+    let (rename_id, avatar_target) = (group.clone(), format!("conversation:{group}"));
+    let title = title_with_badge("team-title", conversation.title.clone(), subtitle, Some((all_connected, badge_tip)), narrow)
+        .on_mouse_down(MouseButton::Left, cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
+            if ev.click_count >= 2 { this.start_inline_rename(rename_id.clone(), window, cx); cx.stop_propagation(); }
+        }));
+    let heading = div().flex().items_center().gap(px(13.))
+        .child(div().id("team-avatar").cursor_pointer().tooltip(ui::hover_tip("换群聊头像")).child(face)
+            .on_click(cx.listener(move |this, _, _, cx| this.open_avatar_picker(avatar_target.clone(), cx))))
+        .child(title);
     let stack = member_stack(hub, group.clone(), &roster, "team-members", cx);
     let group_more = group.clone();
-    let more = crate::chat::icon_button("team-more", "more")
+    let more = crate::chat::icon_button("team-more", "more").tooltip(ui::hover_tip("会话操作"))
         .on_click(cx.listener(move |this, _, window, cx| this.open_conversation_menu(group_more.clone(), window, cx)));
     let header = page_header(narrow, heading, div().flex().items_center().gap(px(8.)).child(stack).child(more));
 
     // 项目控制栏（.project-controls）：绑好且成员都连着就整条收起（.quiet）。
-    let members: Vec<String> = roster.iter().filter(|a| a.as_str() != "albion-wsl").cloned().collect();
-    let all_connected = !members.is_empty() && members.iter().all(|a| hub.runtimes.get(base_agent(a)).is_some_and(|s| s.connection == "connected"));
     let quiet = project.is_some() && all_connected;
     let controls = (!quiet).then(|| {
         let actions = div().flex().items_center().gap(px(2.));
         let actions = if project.is_some() {
-            actions.when(!all_connected, |d| d.child(small_button("connect-project-members", "连接项目成员")
-                .on_click(cx.listener(|this, _, _, cx| this.connect_project_members(cx)))))
+            actions.when(!all_connected, |d| d.child(small_button("connect-project-members", if any_connecting { "正在连接成员…" } else { "连接项目成员" })
+                .when(any_connecting, |d| d.opacity(0.55))
+                .on_click(cx.listener(move |this, _, _, cx| if !any_connecting { this.connect_project_members(cx) }))))
         } else {
             let group_bind = group.clone();
             let group_cfg = group.clone();
@@ -352,94 +381,100 @@ pub fn page(hub: &mut Hub, narrow: bool, window: &mut Window, cx: &mut Context<H
         _ => None,
     }).collect();
     for id in senders { faces.insert(id.clone(), hub.agent_face(&id)); }
-    let thumbs = hub.thumbs.clone();
-    let hub_soft = hub.btn_soft;
     let rows = team.items.clone();
     let empty = rows.is_empty();
-    let leader_row = leader.clone();
-    let list = MessageScroller::new("team", hub.scroller.clone(), move |ix, _, cx| {
-        item_row(&rows, ix, &faces, &leader_row, &thumbs, hub_soft, cx)
-    }).with_jump_button_label("回到最新 ↓").flex_1().min_h_0();
+    let tc = Rc::new(TeamCx { faces, leader: leader.clone(), thumbs: hub.thumbs.clone(), btn_soft: hub.btn_soft, hub: cx.weak_entity(), group: group.clone() });
+    let list = MessageScroller::new("team", hub.scroller.clone(), move |ix, _, cx| item_row(&rows, ix, &tc, cx))
+        .with_jump_button_label("回到最新 ↓").flex_1().min_h_0();
 
-    // 主脑正在回复时给一个「停止」：话交给主脑，停的也是它那条运行。
+    // 项目群里的话交给主脑，发送钮没有停止钮（正式版也没有）；停止在主脑会话里。
     let brain = project_chats.iter().find(|c| c.agent_id.ends_with("-brain")).cloned();
-    let brain_live = brain.as_ref().and_then(|b| {
-        let runtime = hub.runtimes.get(base_agent(&b.agent_id));
-        data::runs_in(runtime, &b.conversation_id).iter().find(|r| entry_busy(&r.record.status)).map(|r| r.record.status.clone())
-    });
-    let stop = brain.as_ref().zip(brain_live.as_ref()).map(|(b, status)| {
-        let (agent, chat) = (b.agent_id.clone(), b.conversation_id.clone());
-        div().id("team-stop").h(px(38.)).px(px(12.)).rounded(px(8.)).flex().items_center().gap(px(6.))
-            .text_size(px(12.)).text_color(rgb(0xb4473a)).cursor_pointer().hover(|d| d.bg(rgba(0xffffff8c)))
-            .on_click(cx.listener(move |this, _, _, cx| this.stop_team(agent.clone(), chat.clone(), cx)))
-            .child(div().size(px(8.)).rounded(px(2.)).bg(rgb(0xb4473a)))
-            .child(if status == "cancelling" { "正在停止…" } else { "停止" })
-    });
-    let can_send = !members.is_empty() && !team.sending && !conversation.archived;
-    let send = primary_button("team-send", hub.btn, if team.sending { "发送中…" } else { "发送" }, !can_send)
+    let brain_cancelling = brain.as_ref().is_some_and(|b| data::runs_in(hub.runtimes.get(base_agent(&b.agent_id)), &b.conversation_id).iter().any(|r| r.record.status == "cancelling"));
+    let can_send = !members.is_empty() && !team.sending && !conversation.archived && !brain_cancelling;
+    let send = primary_button("team-send", hub.btn, if team.sending { "发送中…" } else { "发送给项目组" }, !can_send)
         .on_click(cx.listener(|this, _, window, cx| this.send_team(window, cx)))
-        .when(can_send, |d| d.child(icon("arrow", 15., white())));
+        .child(icon("arrow", 15., white()));
     let save = secondary_button("team-save", "保存草稿", !conversation.archived)
         .on_click(cx.listener(|this, _, window, cx| this.save_team_draft(window, cx)));
-    let leader_hint = leader.clone();
-    let brain_room = brain.as_ref().map(|b| b.conversation_id.clone());
-    let tray = brain_room.as_deref().and_then(|r| crate::attachments::composer_tray(hub, r, &hub.thumbs, cx));
+    // 附件：项目群自己的那份（发送时会被拦下，提示去 Leader 会话里发）。
+    let tray = crate::attachments::composer_tray(hub, &group, &hub.thumbs, cx);
     let hub_paste = cx.weak_entity();
-    let brain_room_paste = brain_room.clone();
-    let brain_room_attach = brain_room.clone();
-    let textarea = Textarea::new(&hub.input).appearance(false).h(px(28.5)).when_some(brain_room_paste, |ta, room| {
-        ta.on_paste(move |clipboard, _window, cx| {
-            let Some(hub) = hub_paste.upgrade() else { return false };
-            let mut handled = false;
-            let _ = hub.update(cx, |this, cx| {
-                handled = this.paste_clipboard_for_room(room.clone(), clipboard, cx);
-            });
-            handled
-        })
+    let (group_paste, group_attach, group_drop) = (group.clone(), group.clone(), group.clone());
+    let th = crate::chat::composer_h(hub, window, cx, ui::COMPOSER_MIN_H, 24.5);
+    let textarea = Textarea::new(&hub.input).appearance(false).disabled(conversation.archived).h(px(th)).on_paste(move |clipboard, _window, cx| {
+        let Some(hub) = hub_paste.upgrade() else { return false };
+        let mut handled = false;
+        let _ = hub.update(cx, |this, cx| { handled = this.paste_clipboard_for_room(group_paste.clone(), clipboard, cx); });
+        handled
     });
+    let handle = crate::chat::composer_handle(hub, th, cx);
     let attach = crate::attachments::attach_button("team-attach")
-        .on_click(cx.listener(move |this, _, _, cx| match &brain_room_attach {
-            Some(room) => this.pick_attachments_for_room(room.clone(), cx),
-            None => this.toast(format!("项目里还没有能当{leader_hint}的成员"), true, cx),
-        }));
+        .on_click(cx.listener(move |this, _, _, cx| this.pick_attachments_for_room(group_attach.clone(), cx)));
     let side = if narrow { 25. } else { 20. };
-    let composer = div().flex_none().border_t_1().border_color(rgba(LINE)).mx(px(-side)).mb(px(-14.)).mt(px(6.))
+    let composer = div().id("team-composer").flex_none().border_t_1().border_color(rgba(LINE)).mx(px(-side)).mb(px(-14.)).mt(px(6.))
         .px(px(24.)).pt(px(12.)).pb(px(14.)).flex().flex_col().gap(px(6.))
+        .on_drop(cx.listener(move |this, paths: &ExternalPaths, _, cx| this.stage_external_paths_for_room(group_drop.clone(), paths.paths().to_vec(), cx)))
+        .child(handle)
         .when_some(tray, |d, t| d.child(t))
-        .child(div().h(px(28.5)).mb(px(8.)).mt(px(2.)).text_size(px(14.)).line_height(px(24.5)).text_color(rgb(0x3f444c))
+        .child(div().h(px(th)).mb(px(8.)).mt(px(2.)).text_size(px(14.)).line_height(px(24.5)).text_color(rgb(0x3f444c))
             .child(textarea))
         .child(div().flex().items_center().gap(px(8.)).h(px(38.)).child(div().flex_1())
-            .child(div().flex().items_center().gap(px(6.)).child(attach).when_some(stop, |d, b| d.child(b)).child(save).child(send)));
+            .child(div().flex().items_center().gap(px(6.)).child(attach).child(save).child(send)));
 
     let welcome = div().flex_1().min_h_0().flex().flex_col().items_center().justify_center().gap(px(10.))
         .child(div().text_size(px(18.)).font_weight(FontWeight::SEMIBOLD).text_color(rgb(0x4b5373)).child("说说这次要做什么。"))
         .child(div().text_size(px(12.)).text_color(rgb(0x878d96)).child("这里只看主脑和成员的进展摘要；细节在各自的会话里。"));
 
-    div().flex_1().min_w_0().h_full().flex().flex_col().text_color(rgba(INK))
+    crate::chat::composer_drag_root(div().relative().flex_1().min_w_0().h_full().flex().flex_col().text_color(rgba(INK)), cx)
         .child(header)
         .child(div().flex_1().min_h_0().flex().flex_col().px(px(side)).pt(px(12.)).pb(px(14.))
             .when_some(controls, |d, c| d.child(c))
             .child(div().flex_1().min_h_0().flex().flex_col().px(px(8.)).py(px(18.))
                 .child(if empty { welcome.into_any_element() } else { list.into_any_element() }))
             .child(composer))
+        .children(crate::chat::overlays(window, cx))
 }
 
 // ---------------- 一条记录 ----------------
 
-fn item_row(items: &Rc<Vec<Item>>, ix: usize, faces: &HashMap<String, Rc<Face>>, leader: &str, thumbs: &Entity<Thumbs>, btn_soft: Hsla, cx: &mut App) -> AnyElement {
+/// 整页共用的东西。
+struct TeamCx { faces: HashMap<String, Rc<Face>>, leader: String, thumbs: Entity<Thumbs>, btn_soft: Hsla, hub: WeakEntity<Hub>, group: String }
+
+fn item_row(items: &Rc<Vec<Item>>, ix: usize, c: &TeamCx, cx: &mut App) -> AnyElement {
     let first = !ix.checked_sub(1).is_some_and(|i| items[i].is_relay());
     let last = !items.get(ix + 1).is_some_and(|i| i.is_relay());
     match &items[ix] {
-        Item::Relay { at, relay, .. } => relay_row(relay, *at, first, last, leader, ix as u64),
-        Item::Message { at, own, system, sender, author, body, attachments, .. } => {
-            let face = sender.as_ref().and_then(|s| faces.get(s)).cloned();
-            message_row(ix as u64, *at, *own, *system, author, body, attachments, face, thumbs, btn_soft, cx)
+        Item::Relay { id, at, relay } => {
+            let text = match relay {
+                Relay::Handoff { to, text } => format!("{} → {to}：{text}", c.leader),
+                Relay::Return { who, task, state, .. } => format!("{who} 交回任务 {task}：{state}"),
+                Relay::Note { text } => text.clone(),
+            };
+            let target = crate::chat::MsgTarget { conversation: c.group.clone(), kind: "team_message", id: id.clone(), text };
+            let hub = c.hub.clone();
+            div().w_full().child(relay_row(relay, *at, first, last, &c.leader, ix as u64, &c.hub, cx))
+                .on_mouse_down(MouseButton::Right, move |ev, window, cx| {
+                    let (t, at) = (target.clone(), ev.position);
+                    let _ = hub.update(cx, |this, cx| this.open_message_menu(t, at, window, cx));
+                }).into_any_element()
+        }
+        Item::Message { id, at, own, system, sender, author, body, attachments, kind, delivery } => {
+            let face = sender.as_ref().and_then(|s| c.faces.get(s)).or_else(|| own.then(|| c.faces.get("user")).flatten()).cloned();
+            let row = message_row(ix as u64, *at, *own, *system, author, body, attachments, delivery, face, &c.thumbs, c.btn_soft, &c.hub, cx);
+            // 右键菜单：复制整条 / 删除本机这一条（本机草稿 kind=message，时间线记录 kind=team_message）。
+            let target = crate::chat::MsgTarget { conversation: c.group.clone(), kind, id: id.strip_prefix("local:").unwrap_or(id).to_string(), text: body.clone() };
+            let hub = c.hub.clone();
+            row.on_mouse_down(MouseButton::Right, move |ev, window, cx| {
+                let (t, at) = (target.clone(), ev.position);
+                let _ = hub.update(cx, |this, cx| this.open_message_menu(t, at, window, cx));
+            }).into_any_element()
         }
     }
 }
 
 /// 接力线条目（.relay-item）：左边一条渐变的竖线 + 圆节点，右边「主脑 → 成员 / 成员 提交 状态」和时间。
-fn relay_row(relay: &Relay, at: i64, first: bool, last: bool, leader: &str, seq: u64) -> AnyElement {
+#[allow(clippy::too_many_arguments)]
+fn relay_row(relay: &Relay, at: i64, first: bool, last: bool, leader: &str, seq: u64, hub: &WeakEntity<Hub>, cx: &mut App) -> AnyElement {
     let mut line = div().flex().items_center().flex_wrap().gap(px(8.)).min_h(px(21.)).text_size(px(12.5));
     let node = match relay {
         Relay::Handoff { to, text: _ } => {
@@ -464,8 +499,8 @@ fn relay_row(relay: &Relay, at: i64, first: bool, last: bool, leader: &str, seq:
     };
     line = line.child(div().text_size(px(12.)).text_color(rgb(FAINT)).child(data::hm(at)));
     let body: Option<AnyElement> = match relay {
-        Relay::Handoff { text, .. } => Some(relay_text(text, false, seq)),
-        Relay::Note { text } => Some(relay_text(text, true, seq)),
+        Relay::Handoff { text, .. } => Some(relay_text(text, false, seq, hub, cx)),
+        Relay::Note { text } => Some(relay_text(text, true, seq, hub, cx)),
         Relay::Return { .. } => None,
     };
     let mut node_el = div().w(px(11.)).h(px(11.)).flex_none().mt(px(5.)).rounded_full().border_2();
@@ -502,9 +537,10 @@ fn tag(state: String, tone: Tone) -> Div {
 }
 
 /// relayout of `.relay-text`：fit-content 的白底小卡片；note 用 Markdown。
-fn relay_text(text: &str, markdown: bool, seq: u64) -> AnyElement {
+fn relay_text(text: &str, markdown: bool, seq: u64, hub: &WeakEntity<Hub>, cx: &mut App) -> AnyElement {
     let inner: AnyElement = if markdown {
-        md::render_with(&md::parse(text), seq, 13., 22.1, rgb(0x4b5372).into(), 6.).into_any_element()
+        let mut links = md::Links { hub: hub.clone(), cx };
+        md::render_styled(&md::parse(text), seq, 13., 22.1, rgb(0x4b5372).into(), md::Style::BUBBLE.with_p(6.), Some(&mut links)).into_any_element()
     } else {
         Paragraph::new(vec![Span { text: text.to_string(), kind: TextKind::Plain }], 13., 22.1, rgb(0x4b5372).into()).into_any_element()
     };
@@ -517,8 +553,8 @@ fn relay_text(text: &str, markdown: bool, seq: u64) -> AnyElement {
 
 /// 团队消息（.project-team-message）：自己的靠右、成员的和主脑的靠左带 35px 头像，系统消息小一号。
 #[allow(clippy::too_many_arguments)]
-fn message_row(ix: u64, at: i64, own: bool, system: bool, author: &str, body: &str, attachments: &[Attachment],
-               face: Option<Rc<Face>>, thumbs: &Entity<Thumbs>, btn_soft: Hsla, cx: &mut App) -> AnyElement {
+fn message_row(ix: u64, at: i64, own: bool, system: bool, author: &str, body: &str, attachments: &[Attachment], delivery: &str,
+               face: Option<Rc<Face>>, thumbs: &Entity<Thumbs>, btn_soft: Hsla, hub: &WeakEntity<Hub>, cx: &mut App) -> Div {
     let meta = div().flex().items_center().gap(px(10.)).mb(px(8.)).text_size(px(12.)).line_height(px(17.))
         .when(own, |d| d.justify_end())
         .child(div().font_weight(FontWeight::BOLD).text_color(rgb(0x394057)).child(author.to_string()))
@@ -528,10 +564,10 @@ fn message_row(ix: u64, at: i64, own: bool, system: bool, author: &str, body: &s
         Paragraph::new(vec![Span { text: body.to_string(), kind: TextKind::Plain }], 14., 24.5, rgb(0x3f4762).into()).into_any_element()
     } else if body.is_empty() {
         div().into_any_element()
-    } else if system {
-        md::render_with(&md::parse(body), seq, 11., 19., rgb(0x7e8a98).into(), 8.).into_any_element()
     } else {
-        md::render_with(&md::parse(body), seq, 14., 24.5, rgb(0x39404f).into(), 10.).into_any_element()
+        let mut links = md::Links { hub: hub.clone(), cx };
+        let (size, line, color) = if system { (11., 19., 0x7e8a98) } else { (14., 24.5, 0x39404f) };
+        md::render_styled(&md::parse(body), seq, size, line, rgb(color).into(), md::Style::BUBBLE.with_p(if system { 8. } else { 10. }), Some(&mut links)).into_any_element()
     };
     let bubble = if own {
         // 你的消息也是扁平的按钮色淡底（theme.css 第二轮扁平，--r-m 12）。
@@ -543,19 +579,9 @@ fn message_row(ix: u64, at: i64, own: bool, system: bool, author: &str, body: &s
         div().px(px(14.)).py(px(10.)).border_1().border_color(rgba(0x00000000)).rounded_tl(px(4.)).rounded_tr(px(16.)).rounded_br(px(16.)).rounded_bl(px(16.))
             .bg(rgba(0xffffff4d)).text_color(rgb(0x39404f))
     }.child(body);
-    let attach = (!attachments.is_empty()).then(|| {
-        div().my(px(8.)).flex().flex_wrap().gap(px(8.)).children(attachments.iter().map(|a| {
-            div().max_w(px(260.)).flex().items_center().gap(px(8.)).px(px(9.)).py(px(6.)).rounded(px(9.))
-                .border_1().border_color(rgb(0xe2e7ee)).bg(rgb(0xf7f9fc)).text_color(rgb(0x617189))
-                .child(match (a.image, a.image.then(|| thumb(thumbs, &a.path, cx)).flatten()) {
-                    (true, Some(t)) => img(t).size(px(34.)).rounded(px(4.)).object_fit(ObjectFit::Contain).into_any_element(),
-                    (true, None) => div().size(px(34.)).into_any_element(),
-                    _ => div().child("▤").into_any_element(),
-                })
-                .child(div().min_w_0().truncate().text_size(px(14.)).child(a.name.clone()))
-                .child(div().text_size(px(10.)).text_color(rgb(0x95a1b2)).child(format!("{} KB", a.kb)))
-        }))
-    });
+    let attach = (!attachments.is_empty()).then(|| crate::chat::attachments_block(attachments, thumbs, seq, cx));
+    let delivery_row = (!delivery.is_empty()).then(|| div().flex().items_center().gap(px(4.)).mt(px(7.)).text_size(px(12.)).text_color(rgb(FAINT))
+        .when(own, |d| d.justify_end()).child(icon("check", 12., rgb(FAINT))).child(delivery.to_string()));
     let avatar: AnyElement = if own {
         match face { Some(f) => ui::face(&f, 35., 11., 1.5), None => system_avatar("你") }
     } else if let Some(f) = face {
@@ -563,10 +589,11 @@ fn message_row(ix: u64, at: i64, own: bool, system: bool, author: &str, body: &s
     } else {
         system_avatar("·")
     };
-    let col = div().flex_1().min_w_0().child(meta).child(bubble).when_some(attach, |d, a| d.child(a));
+    // 气泡最宽：自己 min(72%, 680px)，成员 / 同席 min(86%, 820px)。
+    let (pct, cap) = if own { (0.72, 680.) } else { (0.86, 820.) };
+    let col = div().flex_1().min_w_0().max_w(px(cap)).child(meta).child(bubble).when_some(attach, |d, a| d.child(a)).when_some(delivery_row, |d, r| d.child(r));
     div().w_full().mb(px(16.)).flex().when(own, |d| d.justify_end())
-        .child(div().flex().gap(px(10.)).max_w(relative(0.86)).when(own, |d| d.flex_row_reverse()).child(avatar).child(col))
-        .into_any_element()
+        .child(div().flex().gap(px(10.)).max_w(relative(pct)).when(own, |d| d.flex_row_reverse()).child(avatar).child(col))
 }
 
 /// .system-avatar：20×20、7 圆角、#dfe3e8 底、#737d89 字。
@@ -618,9 +645,30 @@ mod tests {
             ..Default::default()
         };
         let rows = items(&detail, &|id| id.to_string());
-        assert_eq!(rows.len(), 2);
+        // 团队记录里那条「本地」是本机消息的副本不重复画，本机消息自己在时间线末尾。
+        assert_eq!(rows.len(), 3);
         assert!(rows[0].is_relay() && !rows[1].is_relay());
         assert_eq!(rows[0].at(), 10);
+        assert_eq!(rows[2].id(), "local:m1");
+    }
+
+    #[test]
+    fn local_drafts_join_the_timeline_with_delivery_line() {
+        let detail = ConversationDetail {
+            conversation: Conversation { id: "g".into(), ..Default::default() },
+            messages: vec![Message { id: "m1".into(), content: "存一笔".into(), sender_id: "user".into(), status: "local_only".into(), created_at: 30, ..Default::default() }],
+            project_team_messages: vec![ProjectTeamMessage { source_message_id: Some("m1".into()), created_at: 30, ..item("user", None, "存一笔") }],
+            ..Default::default()
+        };
+        let rows = items(&detail, &|id| id.to_string());
+        assert_eq!(rows.len(), 1);
+        match &rows[0] {
+            Item::Message { id, own, kind, delivery, body, .. } => {
+                assert_eq!((id.as_str(), *own, *kind, body.as_str()), ("local:m1", true, "message", "存一笔"));
+                assert_eq!(delivery, "已保存到本机 · 尚未发送");
+            }
+            other => panic!("{other:?}"),
+        }
     }
 
     #[test]
