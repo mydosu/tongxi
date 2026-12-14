@@ -76,65 +76,32 @@ impl Store {
 
 #[tauri::command]
 pub fn list_backgrounds(state: tauri::State<'_, crate::AppState>) -> Result<Vec<Background>> {
-    state.store.lock().map_err(|_| "本地数据暂不可用")?.backgrounds()
+    crate::commands::desktop::list_backgrounds(&state.core)
 }
 
 #[tauri::command]
 pub fn background_image(state: tauri::State<'_, crate::AppState>, id: String) -> Result<String> {
-    state
-        .store
-        .lock()
-        .map_err(|_| "本地数据暂不可用")?
-        .connection
-        .query_row("SELECT image FROM backgrounds WHERE id=?1", [id], |row| row.get(0))
-        .map_err(|_| "这张背景已被删除".into())
+    crate::commands::desktop::background_image(&state.core, &id)
 }
 
 #[tauri::command]
 pub fn add_background(state: tauri::State<'_, crate::AppState>, name: String, mode: String, image: String, thumb: String) -> Result<String> {
-    state.store.lock().map_err(|_| "本地数据暂不可用")?.add_background(&name, &mode, &image, &thumb)
+    crate::commands::desktop::add_background(&state.core, &name, &mode, &image, &thumb)
 }
 
 #[tauri::command]
 pub fn set_background_mode(state: tauri::State<'_, crate::AppState>, id: String, mode: String) -> Result<()> {
-    if !matches!(mode.as_str(), "cover" | "figure") {
-        return Err("显示方式无效".into());
-    }
-    state
-        .store
-        .lock()
-        .map_err(|_| "本地数据暂不可用")?
-        .connection
-        .execute("UPDATE backgrounds SET mode=?1 WHERE id=?2", params![mode, id])
-        .map(|_| ())
-        .map_err(|_| "背景保存失败".into())
+    crate::commands::desktop::set_background_mode(&state.core, &id, &mode)
 }
 
 #[tauri::command]
 pub fn set_background_focus(state: tauri::State<'_, crate::AppState>, id: String, focus: Option<f64>) -> Result<()> {
-    if focus.is_some_and(|value| !(0.0..=100.0).contains(&value)) {
-        return Err("位置无效".into());
-    }
-    state
-        .store
-        .lock()
-        .map_err(|_| "本地数据暂不可用")?
-        .connection
-        .execute("UPDATE backgrounds SET focus=?1 WHERE id=?2", params![focus, id])
-        .map(|_| ())
-        .map_err(|_| "背景保存失败".into())
+    crate::commands::desktop::set_background_focus(&state.core, &id, focus)
 }
 
 #[tauri::command]
 pub fn remove_background(state: tauri::State<'_, crate::AppState>, id: String) -> Result<()> {
-    state
-        .store
-        .lock()
-        .map_err(|_| "本地数据暂不可用")?
-        .connection
-        .execute("DELETE FROM backgrounds WHERE id=?1", [id])
-        .map(|_| ())
-        .map_err(|_| "背景删除失败".into())
+    crate::commands::desktop::remove_background(&state.core, &id)
 }
 
 #[cfg(test)]

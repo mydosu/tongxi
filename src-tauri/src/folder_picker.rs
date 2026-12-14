@@ -3,23 +3,37 @@
 /// 用户取消返回 None。`start` 是对话框一打开时所在的文件夹（输入框里已有的路径），不存在就忽略。
 #[tauri::command]
 pub async fn pick_folder(window: tauri::WebviewWindow, title: String, start: Option<String>) -> Result<Option<String>, String> {
-    #[cfg(windows)]
-    {
-        let owner = window.hwnd().map(|hwnd| hwnd.0 as isize).unwrap_or(0);
-        // 对话框要在单线程套间（STA）里跑，别占用 Tauri 的异步线程。
-        tauri::async_runtime::spawn_blocking(move || show(owner, &title, start.as_deref()))
-            .await
-            .map_err(|error| error.to_string())?
-    }
-    #[cfg(not(windows))]
-    {
-        let _ = (window, title, start);
-        Err("只有 Windows 版支持选择文件夹".into())
-    }
+    use tauri::Manager;
+    let core = window
+        .app_handle()
+        .state::<std::sync::Arc<crate::core::Core>>()
+        .inner()
+        .clone();
+    // 对话框要在单线程套间（STA）里跑，别占用 Tauri 的异步线程。
+    tauri::async_runtime::spawn_blocking(move || {
+        crate::commands::desktop::pick_folder(&core, &title, start.as_deref())
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+/// 固定在全新 OS 线程初始化 COM STA，彻底不依赖调用方线程池类型。
+#[cfg(windows)]
+pub fn show(owner: isize, title: &str, start: Option<&str>) -> Result<Option<String>, String> {
+    let title = title.to_owned();
+    let start = start.map(str::to_owned);
+    std::thread::spawn(move || show_sta(owner, &title, start.as_deref()))
+        .join()
+        .map_err(|_| "打开选择文件夹窗口线程异常".to_string())?
+}
+
+#[cfg(not(windows))]
+pub fn show(_owner: isize, _title: &str, _start: Option<&str>) -> Result<Option<String>, String> {
+    Err("只有 Windows 版支持选择文件夹".into())
 }
 
 #[cfg(windows)]
-fn show(owner: isize, title: &str, start: Option<&str>) -> Result<Option<String>, String> {
+fn show_sta(owner: isize, title: &str, start: Option<&str>) -> Result<Option<String>, String> {
     use windows::core::HSTRING;
     use windows::Win32::Foundation::{ERROR_CANCELLED, HWND};
     use windows::Win32::System::Com::{CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE};

@@ -45,6 +45,16 @@ pub struct Update {
     manifest: String,
 }
 
+impl Update {
+    pub(crate) fn exe_url(&self) -> &str {
+        &self.exe
+    }
+
+    pub(crate) fn manifest_url(&self) -> &str {
+        &self.manifest
+    }
+}
+
 fn version(text: &str) -> Option<(u64, u64, u64)> {
     let mut parts = text.trim().trim_start_matches('v').split('.').map(|part| part.parse().ok());
     Some((parts.next()??, parts.next()??, parts.next().flatten().unwrap_or(0)))
@@ -81,14 +91,16 @@ fn newer(release: &serde_json::Value, current: &str) -> Option<Update> {
     })
 }
 
+pub(crate) fn check() -> Result<Option<Update>> {
+    let release: serde_json::Value = get(LATEST)?.into_json().map_err(|_| "GitHub 返回的发布信息读不出来".to_string())?;
+    Ok(newer(&release, env!("CARGO_PKG_VERSION")))
+}
+
 #[tauri::command]
 pub async fn check_app_update() -> Result<Option<Update>> {
-    tauri::async_runtime::spawn_blocking(|| {
-        let release: serde_json::Value = get(LATEST)?.into_json().map_err(|_| "GitHub 返回的发布信息读不出来".to_string())?;
-        Ok(newer(&release, env!("CARGO_PKG_VERSION")))
-    })
-    .await
-    .map_err(|_| "检查更新异常".to_string())?
+    tauri::async_runtime::spawn_blocking(crate::commands::desktop::check_app_update)
+        .await
+        .map_err(|_| "检查更新异常".to_string())?
 }
 
 fn old_copy(exe: &Path) -> PathBuf {
@@ -131,47 +143,18 @@ fn download(update: &Update, exe: &Path) -> Result<PathBuf> {
     Ok(fresh)
 }
 
+pub(crate) fn download_and_swap(update: &Update, target: &Path) -> Result<()> {
+    let fresh = download(update, target)?;
+    swap(target, &fresh)
+}
+
 #[tauri::command]
 pub async fn apply_app_update(app: tauri::AppHandle, state: tauri::State<'_, crate::AppState>, update: Update) -> Result<()> {
-    if cfg!(debug_assertions) {
-        return Err("测试版不自我替换，请用正式版更新".into());
-    }
-    let busy: (i64, i64) = state.store.lock().unwrap().connection.query_row(
-        "SELECT (SELECT COUNT(*) FROM runs WHERE status IN ('starting','running','cancelling')),(SELECT COUNT(*) FROM brain_jobs WHERE status IN ('pending','running'))",
-        [],
-        |row| Ok((row.get(0)?, row.get(1)?)),
-    ).map_err(|error| error.to_string())?;
-    if busy != (0, 0) {
-        return Err(format!("还有 {} 个回复、{} 件主脑的活没结束，等它们结束再更新", busy.0, busy.1));
-    }
-    let prefix = "https://github.com/mydosu/tongxi/releases/download/";
-    if !update.exe.starts_with(prefix) || !update.manifest.starts_with(prefix) {
-        return Err("更新地址不是同席的 GitHub Release".into());
-    }
-    let exe = std::env::current_exe().map_err(|error| error.to_string())?;
-    let target = exe.clone();
-    tauri::async_runtime::spawn_blocking(move || {
-        let fresh = download(&update, &target)?;
-        swap(&target, &fresh)
-    })
-    .await
-    .map_err(|_| "更新任务异常".to_string())??;
-    // 单实例：新版要等本进程退出后再起，不然会被当成第二个实例直接退掉。
-    let script = format!(
-        "Wait-Process -Id {} -ErrorAction SilentlyContinue; Start-Process -FilePath '{}'",
-        std::process::id(),
-        exe.to_string_lossy().replace('\'', "''")
-    );
-    let mut command = std::process::Command::new("powershell.exe");
-    command.args(["-NoLogo", "-NoProfile", "-WindowStyle", "Hidden", "-Command", &script]);
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        command.creation_flags(0x0800_0000);
-    }
-    command.spawn().map_err(|error| format!("新版已就位，但没能安排重启，请手动重新打开同席：{error}"))?;
-    app.exit(0);
-    Ok(())
+    let _ = app;
+    let core = state.core.clone();
+    tauri::async_runtime::spawn_blocking(move || crate::commands::desktop::apply_app_update(&core, update))
+        .await
+        .map_err(|_| "更新任务异常".to_string())?
 }
 
 #[cfg(test)]

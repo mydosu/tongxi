@@ -366,18 +366,17 @@ pub fn setup(id: &str) -> Result<String> {
 pub fn scan_agents(app: tauri::AppHandle) -> Vec<AgentEnv> {
     use tauri::Manager;
     let core = app.state::<std::sync::Arc<crate::core::Core>>();
-    let data = crate::service_updates::data_directory(&core).ok();
-    scan(data.as_deref())
+    crate::commands::desktop::scan_agents(&core)
 }
 
 #[tauri::command]
 pub fn install_agent(agent_id: String) -> Result<String> {
-    install(&agent_id)
+    crate::commands::desktop::install_agent(&agent_id)
 }
 
 #[tauri::command]
 pub fn setup_agent(agent_id: String) -> Result<String> {
-    setup(&agent_id)
+    crate::commands::desktop::setup_agent(&agent_id)
 }
 
 #[cfg(test)]

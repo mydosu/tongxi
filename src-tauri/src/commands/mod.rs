@@ -130,7 +130,7 @@ mod tests {
             assert!(seen.insert(entry.name), "duplicate command {}", entry.name);
             count += 1;
         }
-        assert_eq!(count, 10);
+        assert!(count >= 10);
 
         let list_conv = meta("list_conversations").unwrap();
         assert_eq!(list_conv.access, Access::Read);

@@ -53,11 +53,13 @@ pub struct BindingChoice {
     pub agent_id: String,
     pub target: String,
     /// 空＝不绑定，下一轮新建会话。
+    #[serde(default)]
     pub native_session_id: Option<String>,
+    #[serde(default)]
     pub native_cwd: Option<String>,
 }
 
-fn clean(value: Option<&str>) -> Option<String> {
+pub(crate) fn clean(value: Option<&str>) -> Option<String> {
     value
         .map(str::trim)
         .filter(|value| !value.is_empty())
@@ -371,8 +373,7 @@ pub fn project_session_bindings(
     state: tauri::State<'_, crate::AppState>,
     conversation_id: String,
 ) -> Result<Vec<SessionBinding>> {
-    let mut store = state.store.lock().map_err(|_| "本地数据暂不可用")?;
-    store.project_session_bindings(&conversation_id)
+    crate::commands::projects::project_session_bindings(&state.core, &conversation_id)
 }
 
 #[tauri::command]
@@ -382,11 +383,12 @@ pub fn add_project_seat(
     agent_id: String,
     label: Option<String>,
 ) -> Result<String> {
-    state
-        .store
-        .lock()
-        .map_err(|_| "本地数据暂不可用")?
-        .add_project_seat(&conversation_id, &agent_id, label.as_deref())
+    crate::commands::projects::add_project_seat(
+        &state.core,
+        &conversation_id,
+        &agent_id,
+        label.as_deref(),
+    )
 }
 
 #[tauri::command]
@@ -395,25 +397,19 @@ pub fn remove_project_seat(
     conversation_id: String,
     seat_id: String,
 ) -> Result<crate::store::ConversationDetail> {
-    let mut store = state.store.lock().map_err(|_| "本地数据暂不可用")?;
-    store.remove_project_seat(&conversation_id, &seat_id)?;
-    store.detail(&conversation_id)
+    crate::commands::projects::remove_project_seat(&state.core, &conversation_id, &seat_id)
 }
 
 /// 主脑的称呼（全局）：带 name 就改，返回当前称呼。
 #[tauri::command]
 pub fn leader_name(state: tauri::State<'_, crate::AppState>, name: Option<String>) -> Result<String> {
-    let mut store = state.store.lock().map_err(|_| "本地数据暂不可用")?;
-    match name {
-        Some(name) => store.set_leader_name(&name),
-        None => Ok(store.leader_name()),
-    }
+    crate::commands::projects::leader_name(&state.core, name.as_deref())
 }
 
 /// 改成员名（全局）。
 #[tauri::command]
 pub fn rename_agent(state: tauri::State<'_, crate::AppState>, agent_id: String, name: String) -> Result<String> {
-    state.store.lock().map_err(|_| "本地数据暂不可用")?.rename_member(&agent_id, &name)
+    crate::commands::projects::rename_agent(&state.core, &agent_id, &name)
 }
 
 #[tauri::command]
@@ -423,7 +419,7 @@ pub fn rename_project_seat(
     seat_id: String,
     label: String,
 ) -> Result<String> {
-    state.store.lock().map_err(|_| "本地数据暂不可用")?.rename_project_seat(&conversation_id, &seat_id, &label)
+    crate::commands::projects::rename_project_seat(&state.core, &conversation_id, &seat_id, &label)
 }
 
 /// 一次保存多行绑定；任一行失败就停下并报出是哪位成员，已保存的行保留。
@@ -433,18 +429,7 @@ pub fn bind_project_sessions(
     conversation_id: String,
     bindings: Vec<BindingChoice>,
 ) -> Result<Vec<SessionBinding>> {
-    let mut store = state.store.lock().map_err(|_| "本地数据暂不可用")?;
-    for choice in &bindings {
-        let native = clean(choice.native_session_id.as_deref());
-        let cwd = clean(choice.native_cwd.as_deref());
-        if choice.target != "member" {
-            return Err("绑定对象无效".into());
-        }
-        store
-            .bind_member_session(&conversation_id, &choice.agent_id, native.as_deref(), cwd.as_deref())
-            .map_err(|error| format!("{}：{error}", store.seat_name(&conversation_id, &choice.agent_id)))?;
-    }
-    store.project_session_bindings(&conversation_id)
+    crate::commands::projects::bind_project_sessions(&state.core, &conversation_id, &bindings)
 }
 
 #[cfg(test)]

@@ -85,17 +85,17 @@ fn windows_version() -> String {
         .map_or_else(|| std::env::consts::OS.into(), |version| format!("Windows {version}"))
 }
 
-fn report(app: &tauri::AppHandle, state: &crate::AppState) -> Result<String, String> {
+fn report(core: &crate::core::Core) -> Result<String, String> {
     let mut out = format!(
         "同席诊断\n版本 v{} · {}\n系统 {} · {}\n数据目录 {}\n项目记忆 {}\n\n## 成员\n",
         env!("CARGO_PKG_VERSION"),
         when(crate::store::now()),
         windows_version(),
         std::env::consts::ARCH,
-        state.directory.display(),
+        core.directory.display(),
         if crate::project_memory::uses_openviking() { "OpenViking" } else { "项目内 markdown（.tongxi/记忆/）" },
     );
-    for service in crate::services::service_inventory(app.clone()) {
+    for service in crate::services::inventory(core) {
         let version = service.runtime_version.as_deref().or(service.installed_version.as_deref());
         let check = match service.verified {
             Some(true) => "已验证版本",
@@ -114,55 +114,60 @@ fn report(app: &tauri::AppHandle, state: &crate::AppState) -> Result<String, Str
             service.executable.as_deref().unwrap_or("-"),
         );
     }
-    let store = state.store.lock().unwrap();
-    let since = crate::store::now() - 7 * 86_400_000;
-    let rows = |sql: &str| -> Result<Vec<(i64, String, String)>, String> {
-        let mut statement = store.connection.prepare(sql).map_err(|error| error.to_string())?;
-        let rows = statement
-            .query_map([since], |row| Ok((row.get(0)?, row.get(1)?, row.get::<_, Option<String>>(2)?.unwrap_or_default())))
-            .map_err(|error| error.to_string())?
-            .filter_map(Result::ok)
-            .collect();
-        Ok(rows)
-    };
-    let runs = rows("SELECT m.created_at,r.agent_id,r.error FROM runs r JOIN messages m ON m.id=r.assistant_message_id WHERE r.status='failed' AND m.created_at>=?1 ORDER BY m.created_at DESC LIMIT 40")?;
-    out += &format!("\n## 最近 7 天失败的回复（{} 条，最多列 40 条）\n", runs.len());
-    for (at, agent, error) in runs {
-        out += &format!("- {} · {} · {}\n", when(at), agent, error.chars().take(400).collect::<String>().replace('\n', " "));
-    }
-    let jobs = rows("SELECT created_at,seat,error FROM brain_jobs WHERE status='failed' AND created_at>=?1 ORDER BY created_at DESC LIMIT 40")?;
-    out += &format!("\n## 最近 7 天失败的主脑任务（{} 条）\n", jobs.len());
-    for (at, seat, error) in jobs {
-        let error = error.chars().take(400).collect::<String>().replace('\n', " ");
-        out += &format!("- {} · {} · {}\n", when(at), seat, if error.trim().is_empty() { "（没有记录原因）" } else { &error });
-    }
-    let counts: (i64, i64, i64) = store
-        .connection
-        .query_row(
-            "SELECT (SELECT COUNT(*) FROM conversations),(SELECT COUNT(*) FROM projects),(SELECT COUNT(*) FROM runs WHERE status IN ('starting','running','cancelling'))",
-            [],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-        )
-        .map_err(|error| error.to_string())?;
-    out += &format!("\n## 概况\n会话 {} · 项目 {} · 进行中的回复 {}\n", counts.0, counts.1, counts.2);
+    core.with_store(|store| {
+        let since = crate::store::now() - 7 * 86_400_000;
+        let rows = |sql: &str| -> Result<Vec<(i64, String, String)>, String> {
+            let mut statement = store.connection.prepare(sql).map_err(|error| error.to_string())?;
+            let rows = statement
+                .query_map([since], |row| Ok((row.get(0)?, row.get(1)?, row.get::<_, Option<String>>(2)?.unwrap_or_default())))
+                .map_err(|error| error.to_string())?
+                .filter_map(Result::ok)
+                .collect();
+            Ok(rows)
+        };
+        let runs = rows("SELECT m.created_at,r.agent_id,r.error FROM runs r JOIN messages m ON m.id=r.assistant_message_id WHERE r.status='failed' AND m.created_at>=?1 ORDER BY m.created_at DESC LIMIT 40")?;
+        out += &format!("\n## 最近 7 天失败的回复（{} 条，最多列 40 条）\n", runs.len());
+        for (at, agent, error) in runs {
+            out += &format!("- {} · {} · {}\n", when(at), agent, error.chars().take(400).collect::<String>().replace('\n', " "));
+        }
+        let jobs = rows("SELECT created_at,seat,error FROM brain_jobs WHERE status='failed' AND created_at>=?1 ORDER BY created_at DESC LIMIT 40")?;
+        out += &format!("\n## 最近 7 天失败的主脑任务（{} 条）\n", jobs.len());
+        for (at, seat, error) in jobs {
+            let error = error.chars().take(400).collect::<String>().replace('\n', " ");
+            out += &format!("- {} · {} · {}\n", when(at), seat, if error.trim().is_empty() { "（没有记录原因）" } else { &error });
+        }
+        let counts: (i64, i64, i64) = store
+            .connection
+            .query_row(
+                "SELECT (SELECT COUNT(*) FROM conversations),(SELECT COUNT(*) FROM projects),(SELECT COUNT(*) FROM runs WHERE status IN ('starting','running','cancelling'))",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .map_err(|error| error.to_string())?;
+        out += &format!("\n## 概况\n会话 {} · 项目 {} · 进行中的回复 {}\n", counts.0, counts.1, counts.2);
+        Ok(())
+    })?;
     Ok(redact(&out))
+}
+
+pub(crate) fn export(core: &crate::core::Core) -> Result<String, String> {
+    let text = report(core)?;
+    let folder = std::env::var_os("USERPROFILE").map(|home| PathBuf::from(home).join("Downloads")).filter(|path| path.is_dir()).unwrap_or_else(std::env::temp_dir);
+    let stamp = when(crate::store::now()).replace([' ', ':'], "-").replace("-UTC", "");
+    let path = folder.join(format!("同席诊断-{stamp}.txt"));
+    std::fs::write(&path, text).map_err(|error| format!("诊断文件写不进去：{error}"))?;
+    let _ = std::process::Command::new("explorer.exe").arg(format!("/select,{}", path.display())).spawn();
+    Ok(path.to_string_lossy().into_owned())
 }
 
 /// 写到「下载」文件夹并在资源管理器里选中它；返回文件路径。不含会话内容，只有失败原因这类元信息。
 #[tauri::command]
 pub async fn export_diagnostics(app: tauri::AppHandle) -> Result<String, String> {
-    tauri::async_runtime::spawn_blocking(move || {
-        let state = tauri::Manager::state::<crate::AppState>(&app);
-        let text = report(&app, &state)?;
-        let folder = std::env::var_os("USERPROFILE").map(|home| PathBuf::from(home).join("Downloads")).filter(|path| path.is_dir()).unwrap_or_else(std::env::temp_dir);
-        let stamp = when(crate::store::now()).replace([' ', ':'], "-").replace("-UTC", "");
-        let path = folder.join(format!("同席诊断-{stamp}.txt"));
-        std::fs::write(&path, text).map_err(|error| format!("诊断文件写不进去：{error}"))?;
-        let _ = std::process::Command::new("explorer.exe").arg(format!("/select,{}", path.display())).spawn();
-        Ok(path.to_string_lossy().into_owned())
-    })
-    .await
-    .map_err(|_| "导出诊断异常".to_string())?
+    use tauri::Manager;
+    let core = app.state::<std::sync::Arc<crate::core::Core>>().inner().clone();
+    tauri::async_runtime::spawn_blocking(move || crate::commands::desktop::export_diagnostics(&core))
+        .await
+        .map_err(|_| "导出诊断异常".to_string())?
 }
 
 #[cfg(test)]

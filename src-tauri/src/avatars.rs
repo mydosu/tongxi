@@ -176,17 +176,17 @@ impl Store {
 
 #[tauri::command]
 pub fn own_avatars(state: tauri::State<'_, crate::AppState>) -> Result<OwnAvatars> {
-    state.store.lock().map_err(|_| "本地数据暂不可用")?.own_avatars()
+    crate::commands::desktop::own_avatars(&state.core)
 }
 
 #[tauri::command]
 pub fn set_own_avatar(state: tauri::State<'_, crate::AppState>, conversation_id: Option<String>, avatar: Option<String>) -> Result<()> {
-    state.store.lock().map_err(|_| "本地数据暂不可用")?.set_own_avatar(conversation_id.as_deref(), avatar.as_deref())
+    crate::commands::desktop::set_own_avatar(&state.core, conversation_id.as_deref(), avatar.as_deref())
 }
 
 #[tauri::command]
 pub fn set_agent_avatar(state: tauri::State<'_, crate::AppState>, agent_id: String, avatar: Option<String>) -> Result<()> {
-    state.store.lock().map_err(|_| "本地数据暂不可用")?.set_custom_avatar(&agent_id, avatar.as_deref())
+    crate::commands::desktop::set_agent_avatar(&state.core, &agent_id, avatar.as_deref())
 }
 
 #[cfg(test)]

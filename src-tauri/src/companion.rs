@@ -57,15 +57,23 @@ pub struct CompanionView {
 #[serde(rename_all = "camelCase")]
 pub struct CompanionInput {
     pub name: String,
+    #[serde(default)]
     pub subtitle: Option<String>,
     pub endpoint: String,
     pub key_source: String,
+    #[serde(default)]
     pub key_env: Option<String>,
+    #[serde(default)]
     pub key_file: Option<String>,
+    #[serde(default)]
     pub key_name: Option<String>,
+    #[serde(default)]
     pub secret: Option<String>,
+    #[serde(default)]
     pub model: Option<String>,
+    #[serde(default)]
     pub persona: Option<String>,
+    #[serde(default)]
     pub avatar: Option<String>,
 }
 
@@ -78,7 +86,7 @@ pub struct Link {
     pub persona: Option<String>,
 }
 
-fn clean(value: Option<String>) -> Option<String> {
+pub(crate) fn clean(value: Option<String>) -> Option<String> {
     value.map(|value| value.trim().to_string()).filter(|value| !value.is_empty())
 }
 
@@ -240,7 +248,7 @@ fn dpapi(input: &[u8], _encrypt: bool) -> Result<Vec<u8>> {
     Ok(input.to_vec())
 }
 
-fn protect(secret: &str) -> Result<String> {
+pub(crate) fn protect(secret: &str) -> Result<String> {
     use base64::Engine;
     Ok(base64::engine::general_purpose::STANDARD.encode(dpapi(secret.as_bytes(), true)?))
 }
@@ -258,8 +266,7 @@ pub fn view(config: CompanionConfig) -> CompanionView {
 
 #[tauri::command]
 pub fn companion_config(state: tauri::State<'_, crate::AppState>) -> Result<CompanionView> {
-    let store = state.store.lock().map_err(|_| "本地数据暂不可用")?;
-    Ok(view(store.companion()))
+    crate::commands::desktop::companion_config(&state.core)
 }
 
 #[tauri::command]
@@ -268,27 +275,15 @@ pub fn save_companion(
     runtime: tauri::State<'_, crate::albion::Runtime>,
     config: CompanionInput,
 ) -> Result<CompanionView> {
-    let saved = state.store.lock().map_err(|_| "本地数据暂不可用")?.set_companion(config)?;
-    // 换了接口就断开，下次连接按新配置来。
-    runtime.0.stop();
-    Ok(view(saved))
+    let _ = runtime;
+    crate::commands::desktop::save_companion(&state.core, config)
 }
 
 /// 测试连接：按界面上还没保存的配置取一次模型目录。
 #[tauri::command]
 pub async fn test_companion(state: tauri::State<'_, crate::AppState>, config: CompanionInput) -> Result<Vec<String>> {
-    let mut draft = state.store.lock().map_err(|_| "本地数据暂不可用")?.companion();
-    draft.configured = true;
-    draft.endpoint = config.endpoint;
-    draft.key_source = config.key_source;
-    draft.key_env = clean(config.key_env);
-    draft.key_file = clean(config.key_file);
-    draft.key_name = clean(config.key_name);
-    if let Some(secret) = config.secret.filter(|secret| !secret.trim().is_empty()) {
-        draft.key_secret = Some(protect(secret.trim())?);
-    }
-    let link = draft.link()?;
-    tauri::async_runtime::spawn_blocking(move || crate::albion_openai::models(&link))
+    let core = state.core.clone();
+    tauri::async_runtime::spawn_blocking(move || crate::commands::desktop::test_companion(&core, config))
         .await
         .map_err(|error| error.to_string())?
 }

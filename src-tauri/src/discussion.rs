@@ -271,6 +271,12 @@ impl Runtime {
         }
         self.store.lock().unwrap().discussion(id)
     }
+    pub fn active(&self) -> Result<Option<Discussion>> {
+        self.store
+            .lock()
+            .map_err(|_| "本地数据暂不可用".to_string())?
+            .active_discussion()
+    }
     pub fn stop(&self) {
         self.shutting_down.store(true, Ordering::SeqCst);
     }
@@ -278,7 +284,7 @@ impl Runtime {
 
 #[tauri::command]
 pub fn discussion_status(runtime: State<'_, Arc<Runtime>>) -> Result<Option<Discussion>> {
-    runtime.store.lock().unwrap().active_discussion()
+    crate::commands::projects::discussion_status_of(&runtime)
 }
 #[tauri::command]
 pub fn start_discussion(
@@ -289,7 +295,8 @@ pub fn start_discussion(
     participants: Vec<String>,
     rounds: u32,
 ) -> Result<Discussion> {
-    runtime.start(
+    crate::commands::projects::start_discussion_of(
+        &runtime,
         &conversation_id,
         &message_id,
         &content,
@@ -300,7 +307,9 @@ pub fn start_discussion(
 #[tauri::command]
 pub async fn cancel_discussion(runtime: State<'_, Arc<Runtime>>, id: String) -> Result<Discussion> {
     let runtime = runtime.inner().clone();
-    tauri::async_runtime::spawn_blocking(move || runtime.cancel(&id))
-        .await
-        .map_err(|_| "停止讨论任务异常".to_string())?
+    tauri::async_runtime::spawn_blocking(move || {
+        crate::commands::projects::cancel_discussion_of(&runtime, &id)
+    })
+    .await
+    .map_err(|_| "停止讨论任务异常".to_string())?
 }
