@@ -380,6 +380,41 @@ fn apply_frosted_noise(img: &mut RgbaImage) {
     }
 }
 
+/// 素净背景卡片双径向柔和渐变缩略图（theme.css `.theme-thumb.plain`，R2-4）。
+pub fn plain_thumb_image(w: u32, h: u32) -> RgbaImage {
+    let w = w.max(1);
+    let h = h.max(1);
+    let (wf, hf) = (w as f32, h as f32);
+    // radial-gradient(circle at 20% 10%, #dcd2f6, transparent 60%)
+    let (x1, y1) = (0.2 * wf, 0.1 * hf);
+    let r1 = (wf - x1).hypot(hf - y1) * 0.60;
+    // radial-gradient(circle at 90% 90%, #cfe2f6, transparent 60%)
+    let (x2, y2) = (0.9 * wf, 0.9 * hf);
+    let r2 = x2.hypot(y2) * 0.60;
+    let blend = |dst: [f32; 3], src: [f32; 3], a: f32| -> [f32; 3] {
+        [
+            dst[0] * (1.0 - a) + src[0] * a,
+            dst[1] * (1.0 - a) + src[1] * a,
+            dst[2] * (1.0 - a) + src[2] * a,
+        ]
+    };
+    RgbaImage::from_fn(w, h, |x, y| {
+        let px = x as f32 + 0.5;
+        let py = y as f32 + 0.5;
+        let mut rgb = [244.0f32, 242.0, 251.0]; // #f4f2fb
+        let a2 = (1.0 - (px - x2).hypot(py - y2) / r2.max(1.0)).clamp(0.0, 1.0);
+        rgb = blend(rgb, [207.0, 226.0, 246.0], a2); // #cfe2f6
+        let a1 = (1.0 - (px - x1).hypot(py - y1) / r1.max(1.0)).clamp(0.0, 1.0);
+        rgb = blend(rgb, [220.0, 210.0, 246.0], a1); // #dcd2f6
+        image::Rgba([
+            rgb[0].round().clamp(0.0, 255.0) as u8,
+            rgb[1].round().clamp(0.0, 255.0) as u8,
+            rgb[2].round().clamp(0.0, 255.0) as u8,
+            255,
+        ])
+    })
+}
+
 /// 整窗底图：侧栏、主区贴满窗口成一层（v3.8.8 起的扁平化），各自按同席参数磨砂、铺白、叠细噪点后贴回同一张图。
 pub fn flat(full: &RgbaImage, sidebar: f32, scale: f32, veil: &Veil, figure: bool) -> RgbaImage {
     let scale = scale.max(0.1);
@@ -728,5 +763,15 @@ mod tests {
         assert_eq!((out.width(), out.height()), (400, 200));
         let p = out.get_pixel(320, 100);
         assert!(p[2] > p[0], "expected BGRA channel order, got {p:?}");
+    }
+
+    #[test]
+    fn plain_thumb_image_renders_soft_corner_gradients() {
+        let img = super::plain_thumb_image(180, 120);
+        assert_eq!((img.width(), img.height()), (180, 120));
+        let top_left = img.get_pixel(36, 12);
+        let bottom_right = img.get_pixel(162, 108);
+        assert!(top_left[2] > top_left[0] && top_left[0] > top_left[1], "expected lavender tint at (20%,10%), got {top_left:?}");
+        assert!(bottom_right[2] > bottom_right[1] && bottom_right[1] > bottom_right[0], "expected blue tint at (90%,90%), got {bottom_right:?}");
     }
 }
