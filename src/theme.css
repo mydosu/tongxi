@@ -1036,8 +1036,8 @@ html:not([data-hud]) { transition: --btn .45s var(--ease), --btn-hover .45s var(
   html:not([data-hud]) .members-panel { box-shadow: none; }
   /* base-select 的选中文字不受 overflow 管（浏览器自带样式锁着），长选项会溢出到隔壁框里，以前靠隔壁的白底盖住，底色变淡后就露出来了。弹出列表在顶层，不受这条裁剪；contain: paint 也不裁它自己的聚焦光圈。 */
   html:not([data-hud]) select:not([multiple]) { contain: paint; }
-  html:not([data-hud]) :is(.members-panel, .tool-pop, dialog.modal, .services-content) :is(select, input:not([type="checkbox"]):not([type="radio"]):not([type="range"])) { background-color: rgb(255 255 255 / .45); border-color: var(--glass-line); box-shadow: none; }
-  html:not([data-hud]) :is(.members-panel, .tool-pop, dialog.modal, .services-content) :is(select, input:not([type="checkbox"]):not([type="radio"]):not([type="range"])):focus-visible { border-color: var(--btn, hsl(248 34% 64%)); }
+  html:not([data-hud]) :is(.members-panel, .tool-pop, dialog.modal, .services-content) :is(select, input:not([type="checkbox"]):not([type="radio"]):not([type="range"]), textarea) { background-color: rgb(255 255 255 / .45); border-color: var(--glass-line); box-shadow: none; }
+  html:not([data-hud]) :is(.members-panel, .tool-pop, dialog.modal, .services-content) :is(select, input:not([type="checkbox"]):not([type="radio"]):not([type="range"]), textarea):focus-visible { outline: none; border-color: var(--btn, hsl(248 34% 64%)); box-shadow: none; }
 }
 
 /* 滚动条平时不露，鼠标移到哪块才在哪块浮出（侧栏原本就是这样）。成员面板浮在消息列表上，原来面板里一条、面板外缝里消息列表又一条。 */
@@ -1141,8 +1141,11 @@ html:not([data-hud]) { transition: --btn .45s var(--ease), --btn-hover .45s var(
   html:not([data-hud]) :is(.members-panel, .brain-jobs-content, .milestone-note, .no-selection) .secondary:not(.danger) {
     background: transparent; border-color: transparent; box-shadow: none;
   }
-  html:not([data-hud]) :is(.members-panel, .brain-jobs-content, .milestone-note, .no-selection) .secondary:not(.danger):hover:not(:disabled) {
+  html:not([data-hud]) :is(.brain-jobs-content, .milestone-note, .no-selection) .secondary:not(.danger):hover:not(:disabled) {
     background: rgb(255 255 255 / .55); border-color: transparent;
+  }
+  html:not([data-hud]) .members-panel .secondary:not(.danger):hover:not(:disabled) {
+    background: color-mix(in srgb, var(--btn, hsl(248 34% 64%)) 14%, transparent); border-color: transparent; color: var(--btn, hsl(248 34% 64%));
   }
   html:not([data-hud]) .view-ghost { border-radius: 0; }
 }
