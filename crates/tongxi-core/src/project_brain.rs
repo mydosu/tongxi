@@ -2007,8 +2007,7 @@ impl Courier {
         courier
     }
 
-    #[cfg(test)]
-    pub(crate) fn join_threads(&self) {
+    pub fn join_threads(&self) {
         let handles = {
             let mut threads = self.threads.lock().unwrap_or_else(|e| e.into_inner());
             std::mem::take(&mut *threads)

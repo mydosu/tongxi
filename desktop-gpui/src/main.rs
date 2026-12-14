@@ -1,7 +1,7 @@
 //! 同席新桌面前端（GPUI）。照 src/ 的 TS 源码一比一移植：状态和流程照 main.ts，页面照各自的 ts 文件，样式照三份 CSS。
-//! 数据只走 transport（invoke / listen），后端现在是同席网关或只读副本，以后换成同进程的后端 core。
+//! 数据只走 transport（invoke / listen）：默认进程内直连 `tongxi_core::core::Core`，也兼容 `--gateway` 网关或 `--db` 只读副本。
 //!
-//! 用法：tongxi-gpui.exe [--gateway http://地址:端口 --token-db 那份库的 hub.db | --token 令牌] [--db 副本路径]
+//! 用法：tongxi-gpui.exe [--in-process --data-dir 目录] [--gateway http://地址:端口 --token-db 那份库的 hub.db | --token 令牌] [--db 副本路径]
 //!                       [--veil 0-100] [--open 会话id] [--scroll-to 条号] [--autoscroll] [--switch-test]
 #![windows_subsystem = "windows"]
 
@@ -10,6 +10,7 @@ mod brain_jobs;
 mod chat;
 mod data;
 mod dialogs;
+mod gpui_shell;
 mod inquiries;
 mod md;
 mod member_panel;
@@ -28,7 +29,16 @@ mod transport;
 mod types;
 mod ui;
 
-use std::{collections::HashMap, rc::Rc, sync::Arc, time::{Duration, Instant, SystemTime}};
+use std::{
+    collections::HashMap,
+    path::PathBuf,
+    rc::Rc,
+    sync::Arc,
+    time::{Duration, Instant, SystemTime},
+};
+
+use gpui_shell::GpuiShell;
+use tongxi_core::{cli_open, commands, core::Core, events, project_tools, remote_gateway, web_assets};
 
 use backdrop::{Mode, Veil};
 use gpui_kit::component::{input::{InputEvent, InputState, TextareaState}, message_scroller::MessageScrollerState, Theme};
@@ -59,16 +69,52 @@ pub fn log(line: String) {
 }
 fn epoch_ms() -> u128 { SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap().as_millis() }
 
-struct Args { gateway: Option<String>, token: Option<String>, token_db: Option<String>, db: String, veil: Option<f32>, open: Option<String>, scroll_to: Option<usize>, autoscroll: bool, switch_test: bool }
-fn args() -> Args {
-    let mut a = Args { gateway: None, token: None, token_db: None, db: DEFAULT_DB.into(), veil: None, open: None, scroll_to: None, autoscroll: false, switch_test: false };
-    let mut it = std::env::args().skip(1);
+struct Args {
+    in_process: bool,
+    data_dir: Option<PathBuf>,
+    explicit_db: bool,
+    gateway: Option<String>,
+    token: Option<String>,
+    token_db: Option<String>,
+    db: String,
+    veil: Option<f32>,
+    open: Option<String>,
+    scroll_to: Option<usize>,
+    autoscroll: bool,
+    switch_test: bool,
+}
+
+fn parse_args<I, S>(iter: I) -> Args
+where
+    I: IntoIterator<Item = S>,
+    S: Into<String>,
+{
+    let mut a = Args {
+        in_process: false,
+        data_dir: None,
+        explicit_db: false,
+        gateway: None,
+        token: None,
+        token_db: None,
+        db: DEFAULT_DB.into(),
+        veil: None,
+        open: None,
+        scroll_to: None,
+        autoscroll: false,
+        switch_test: false,
+    };
+    let mut it = iter.into_iter().map(Into::into);
     while let Some(k) = it.next() {
         match k.as_str() {
+            "--in-process" => a.in_process = true,
+            "--data-dir" => a.data_dir = it.next().map(PathBuf::from),
             "--gateway" => a.gateway = it.next(),
             "--token" => a.token = it.next(),
             "--token-db" => a.token_db = it.next(),
-            "--db" => a.db = it.next().expect("--db 路径"),
+            "--db" => {
+                a.db = it.next().expect("--db 路径");
+                a.explicit_db = true;
+            }
             "--veil" => a.veil = it.next().and_then(|v| v.parse().ok()),
             "--open" => a.open = it.next(),
             "--scroll-to" => a.scroll_to = it.next().and_then(|v| v.parse().ok()),
@@ -80,8 +126,19 @@ fn args() -> Args {
     a
 }
 
-/// 选后端：给了网关就用网关（令牌直接给，或从那个实例的库里只读取出来），连得上为准；否则只读副本顶着。
-fn backend(args: &Args) -> Arc<dyn transport::Backend> {
+fn args() -> Args {
+    parse_args(std::env::args().skip(1))
+}
+
+#[derive(Clone)]
+struct InProcessHost {
+    core: Arc<Core>,
+    shell: Arc<GpuiShell>,
+}
+impl Global for InProcessHost {}
+
+/// 选非进程内后端：给了网关就用网关（连得上为准），否则只读副本。
+fn remote_or_snapshot_backend(args: &Args) -> Arc<dyn transport::Backend> {
     if let Some(url) = &args.gateway {
         let token = args.token.clone().or_else(|| {
             let db = rusqlite::Connection::open_with_flags(args.token_db.as_ref()?, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).ok()?;
@@ -96,6 +153,45 @@ fn backend(args: &Args) -> Arc<dyn transport::Backend> {
         }
     }
     Arc::new(snapshot::Snapshot::open(&args.db).expect("打不开库副本"))
+}
+
+/// 同席启动时：还开着的 CLI 窗口继续盯着；已经关掉的立刻收回（补上 CLI 里的对话）。
+fn restore_cli_handoffs(core: &Arc<Core>) {
+    let saved = core
+        .store
+        .lock()
+        .ok()
+        .and_then(|store| store.saved_cli_handoffs().ok())
+        .unwrap_or_default();
+    for (conversation_id, agent_id, _, pid, _) in saved {
+        match cli_open::Window::attach(pid) {
+            Some(window) => commands::runtimes::watch_cli(
+                core.store.clone(),
+                core.events.clone(),
+                window,
+                conversation_id,
+                agent_id,
+            ),
+            None => {
+                let core = core.clone();
+                std::thread::spawn(move || {
+                    cli_open::finish(&core.store, &conversation_id, &agent_id);
+                    commands::runtimes::emit_cli_handoffs_with(&core.store, &core.events);
+                });
+            }
+        }
+    }
+}
+
+fn embedded_or_empty_assets() -> Arc<dyn web_assets::AssetProvider> {
+    #[cfg(feature = "embedded-assets")]
+    {
+        web_assets::EmbeddedAssets::new()
+    }
+    #[cfg(not(feature = "embedded-assets"))]
+    {
+        web_assets::EmptyAssets::new()
+    }
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -423,8 +519,21 @@ impl Hub {
         for (agent, key) in HARNESSES {
             let hub = hub.clone();
             transport::listen(cx, &format!("{key}-state"), move |payload, cx| {
-                let Ok(snapshot) = serde_json::from_value::<RuntimeSnapshot>(payload.clone()) else { return };
-                let _ = hub.update(cx, |this, cx| this.adopt_runtime(agent, snapshot, cx));
+                // EventBus::notify_state 只发 null 通知（不带快照），收到后自己拉 `<key>_status`；若携带快照则兼容直接采用。
+                if let Ok(snapshot) = serde_json::from_value::<RuntimeSnapshot>(payload.clone()) {
+                    let _ = hub.update(cx, |this, cx| this.adopt_runtime(agent, snapshot, cx));
+                    return;
+                }
+                if payload.is_null() {
+                    let task = invoke::<RuntimeSnapshot>(cx, format!("{key}_status"), json!({}));
+                    let hub = hub.clone();
+                    cx.spawn(async move |cx| {
+                        if let Ok(snapshot) = task.await {
+                            let _ = hub.update(cx, |this, cx| this.adopt_runtime(agent, snapshot, cx));
+                        }
+                    })
+                    .detach();
+                }
             });
         }
         let h = hub.clone();
@@ -642,7 +751,13 @@ impl Render for Hub {
                 .child(window_button("hud", "▣").on_click(cx.listener(|this, _, _, cx| this.toast("HUD 模式新桌面版还没做", true, cx))))
                 .child(window_button("min", "−").on_click(|_, window, _| window.minimize_window()))
                 .child(window_button("max", "□").on_click(|_, window, _| window.zoom_window()))
-                .child(window_button("close", "×").on_click(|_, _, cx| cx.quit())))
+                .child(window_button("close", "×").on_click(|_, _, cx| {
+                    if let Some(host) = cx.try_global::<InProcessHost>() {
+                        host.core.request_quit();
+                    } else {
+                        cx.quit();
+                    }
+                })))
             .children(overlays)
             // 提示条（#toast）：底部居中的玻璃小条，错误是淡红字。
             .when_some(toast, |d, (text, error, _)| d.child(div().absolute().bottom(px(28.)).left_0().right_0().flex().justify_center()
@@ -675,14 +790,99 @@ impl Hub {
     }
 }
 
+fn extract_win32_hwnd(window: &Window) -> isize {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    if let Ok(handle) = HasWindowHandle::window_handle(window) {
+        if let RawWindowHandle::Win32(win32) = handle.as_raw() {
+            return win32.hwnd.get();
+        }
+    }
+    0
+}
+
+fn clear_openviking_env() {
+    // 不把启动同席那个环境里的 OpenViking 身份（例如从 Claude Code 里重启同席时继承的
+    // OPENVIKING_API_KEY）传给成员：各成员只读自己的 ovcli.conf 配置。
+    for (name, _) in std::env::vars_os() {
+        if name.to_string_lossy().to_ascii_uppercase().starts_with("OPENVIKING_") {
+            std::env::remove_var(name);
+        }
+    }
+}
+
+fn try_serve_project_chat_tools(raw_args: &[std::ffi::OsString]) -> bool {
+    if !raw_args.get(1).is_some_and(|arg| arg == "--project-chat-tools") {
+        return false;
+    }
+    let result = if raw_args.len() == 4 {
+        project_tools::serve_project_chat(
+            std::path::Path::new(&raw_args[2]),
+            &raw_args[3].to_string_lossy(),
+        )
+    } else {
+        Err("项目 Agent 私聊工具启动参数无效".into())
+    };
+    if result.is_err() {
+        std::process::exit(1);
+    }
+    true
+}
+
 fn main() {
+    clear_openviking_env();
+    let raw_args: Vec<_> = std::env::args_os().collect();
+    if try_serve_project_chat_tools(&raw_args) {
+        return;
+    }
+
     let started = Instant::now();
     log(format!("---- 启动 epoch {}", epoch_ms()));
     std::panic::set_hook(Box::new(|info| log(format!("panic: {info}\n{}", std::backtrace::Backtrace::force_capture()))));
     let args = args();
-    let backend = backend(&args);
+    let use_in_process = args.in_process
+        || args.data_dir.is_some()
+        || (args.gateway.is_none() && !args.explicit_db);
+
+    let (backend, in_process): (Arc<dyn transport::Backend>, Option<InProcessHost>) = if use_in_process {
+        let directory = gpui_shell::resolve_data_dir(args.data_dir.as_deref())
+            .expect("无法解析数据目录");
+        let mut instance_lock = match gpui_shell::acquire_single_instance(&directory) {
+            Ok(gpui_shell::InstanceAcquire::Primary(lock)) => lock,
+            Ok(gpui_shell::InstanceAcquire::SecondarySignaled) => return,
+            Err(error) => panic!("初始化单实例互斥量失败：{error}"),
+        };
+        let events = events::EventBus::new();
+        let shell = GpuiShell::new();
+        let core = Core::boot(directory, events, shell.clone()).expect("启动后端核心失败");
+        shell.attach_core(&core);
+        let focus_shell = shell.clone();
+        instance_lock.start_focus_listener(core.shutdown.clone(), move || {
+            focus_shell.focus_main_window();
+        });
+        shell.set_instance_lock(instance_lock);
+        remote_gateway::init(&core, embedded_or_empty_assets()).expect("初始化远程网关失败");
+        restore_cli_handoffs(&core);
+        (Arc::new(transport::CoreBackend::new(core.clone())), Some(InProcessHost { core, shell }))
+    } else {
+        (remote_or_snapshot_backend(&args), None)
+    };
+
+    let cleanup = in_process.clone();
     gpui_kit::application().with_assets(ui::Assets).run(move |cx| {
         gpui_kit::init(cx);
+        let main_win_cell = if let Some(host) = in_process.clone() {
+            let cell = host.shell.install_ui_channel(cx);
+            cx.set_global(host.clone());
+            cx.on_app_quit(move |_| {
+                host.core.shutdown();
+                host.shell.release_instance_lock();
+                async {}
+            })
+            .detach();
+            Some(cell)
+        } else {
+            None
+        };
         transport::install(backend, cx);
         let theme = Theme::global_mut(cx);
         theme.font_family = SANS.into();
@@ -697,7 +897,55 @@ fn main() {
             titlebar: Some(TitlebarOptions { title: Some("同席".into()), appears_transparent: true, ..Default::default() }),
             ..Default::default()
         };
-        gpui_kit::open_window(options, cx, move |window, cx| cx.new(|cx| Hub::new(&args, started, window, cx))).detach();
+        gpui_kit::open_window(options, cx, move |window, cx| {
+            if let Some(host) = cx.try_global::<InProcessHost>() {
+                host.shell.set_main_hwnd(extract_win32_hwnd(window));
+                if let Some(cell) = &main_win_cell {
+                    cell.set(Some(gpui_kit::Window::window_handle(window)));
+                }
+                let core = host.core.clone();
+                let shell = host.shell.clone();
+                window.on_window_should_close(cx, move |_, _| {
+                    if shell.is_exiting() {
+                        true
+                    } else {
+                        core.request_quit();
+                        false
+                    }
+                });
+            }
+            cx.new(|cx| Hub::new(&args, started, window, cx))
+        })
+        .detach();
         cx.on_window_closed(|cx, _| { if cx.windows().is_empty() { cx.quit(); } }).detach();
     });
+
+    if let Some(host) = cleanup {
+        host.core.shutdown();
+        host.shell.release_instance_lock();
+        let code = host.shell.exit_code();
+        if code != 0 {
+            std::process::exit(code);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_args;
+
+    #[test]
+    fn cli_mode_selection_keeps_gateway_and_snapshot_while_defaulting_to_in_process() {
+        let default_args = parse_args(Vec::<String>::new());
+        assert!(!default_args.explicit_db && default_args.gateway.is_none());
+
+        let data_dir_args = parse_args(["--data-dir", r"D:\tmp\hub"]);
+        assert_eq!(data_dir_args.data_dir, Some(std::path::PathBuf::from(r"D:\tmp\hub")));
+
+        let gw_args = parse_args(["--gateway", "http://127.0.0.1:47680", "--token", "abc"]);
+        assert!(gw_args.gateway.is_some() && !gw_args.in_process);
+
+        let db_args = parse_args(["--db", r"D:\tmp\copy.db"]);
+        assert!(db_args.explicit_db && db_args.gateway.is_none());
+    }
 }

@@ -80,18 +80,16 @@ impl AssetProvider for EmbeddedAssets {
     }
 }
 
-/// 空资源表：供无前端资源的 Core/Gateway 单元测试使用。
-#[cfg(test)]
+/// 空资源表：供无前端资源的 Core/Gateway 单测与未开启 `embedded-assets` 时兜底使用。
+#[derive(Default)]
 pub struct EmptyAssets;
 
-#[cfg(test)]
 impl EmptyAssets {
     pub fn new() -> std::sync::Arc<Self> {
         std::sync::Arc::new(Self)
     }
 }
 
-#[cfg(test)]
 impl AssetProvider for EmptyAssets {
     fn get(&self, _path: &str) -> Option<Asset> {
         None

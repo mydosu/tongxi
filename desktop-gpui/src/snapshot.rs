@@ -272,10 +272,10 @@ fn native_avatar(agent: &str) -> Option<String> {
     let tile = |inner: String| url(&format!(r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><rect width="64" height="64" rx="14" fill="#ffffff"/><image href="{inner}" x="12" y="12" width="40" height="40"/></svg>"##));
     let local = std::env::var("LOCALAPPDATA").ok()?;
     match agent {
-        "codex-win" => Some(url(include_str!("../../src-tauri/src/native_avatars/codex-color.svg"))),
-        "claude-win" => Some(tile(url(include_str!("../../src-tauri/src/native_avatars/claudecode-color.svg")))),
-        "antigravity-win" => Some(tile(url(include_str!("../../src-tauri/src/native_avatars/antigravity-color.svg")))),
-        "opencode-win" => Some(tile(url(include_str!("../../src-tauri/src/native_avatars/opencode.svg")))),
+        "codex-win" => Some(url(include_str!("../../crates/tongxi-core/src/native_avatars/codex-color.svg"))),
+        "claude-win" => Some(tile(url(include_str!("../../crates/tongxi-core/src/native_avatars/claudecode-color.svg")))),
+        "antigravity-win" => Some(tile(url(include_str!("../../crates/tongxi-core/src/native_avatars/antigravity-color.svg")))),
+        "opencode-win" => Some(tile(url(include_str!("../../crates/tongxi-core/src/native_avatars/opencode.svg")))),
         "hermes-win" => std::fs::read_to_string(format!(r"{local}\hermes\hermes-agent\assets\icon-master.svg")).ok().filter(|t| t.len() < 200_000 && t.contains("<svg")).map(|t| url(&t)),
         "dsh-win" => std::fs::read_dir(format!(r"{local}\local.personal.agenthub\managed-services\dsh-win\slots")).ok()?
             .filter_map(std::result::Result::ok)
