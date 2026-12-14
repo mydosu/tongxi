@@ -11,9 +11,8 @@
 use std::path::Path;
 use std::sync::Arc;
 
-use tauri::Manager;
-
 use crate::codex::RuntimeSnapshot;
+use crate::core::Core;
 use crate::service_install::Layout;
 use crate::{codex, dsh, service_install, service_plans, service_updates, services};
 
@@ -26,12 +25,10 @@ enum MemberRuntime {
 }
 
 impl MemberRuntime {
-    fn handle(app: &tauri::AppHandle, layout: &Layout) -> Result<Self, String> {
+    fn handle(core: &Core, layout: &Layout) -> Result<Self, String> {
         match layout.slot {
-            "dsh-win" => Ok(Self::Dsh(app.state::<Arc<dsh::Runtime>>().inner().clone())),
-            "codex-win" => Ok(Self::Codex(
-                app.state::<Arc<codex::Runtime>>().inner().clone(),
-            )),
+            "dsh-win" => Ok(Self::Dsh(core.dsh.clone())),
+            "codex-win" => Ok(Self::Codex(core.codex.clone())),
             _ => Err("该服务暂不支持受管更新".to_string()),
         }
     }
@@ -90,15 +87,14 @@ const ERR_ROLLBACK_RESTORED: &str = "回退失败已恢复当前版本";
 const ERR_ROLLBACK_RESTORED_FAILED: &str = "回退及恢复失败";
 
 pub(crate) fn apply_member(
-    app: &tauri::AppHandle,
+    core: &Core,
     layout: &Layout,
     plan_id: &str,
 ) -> Result<RuntimeSnapshot, String> {
     // Whole-transaction maintenance lease: held until this function returns.
-    let lock = app.state::<services::MaintenanceLock>();
-    let _lease = services::acquire(app, lock.inner(), layout.slot, "apply")?;
+    let _lease = services::acquire(core, layout.slot, "apply")?;
 
-    let data = service_updates::data_directory(app)?;
+    let data = service_updates::data_directory(core)?;
     let plan = service_plans::load_plan(&data, layout, plan_id)?;
     service_updates::verify_plan_for(&data, layout, &plan)?;
 
@@ -113,7 +109,7 @@ pub(crate) fn apply_member(
     )?;
     service_updates::verify_plan_for(&data, layout, &plan)?;
 
-    let runtime = MemberRuntime::handle(app, layout)?;
+    let runtime = MemberRuntime::handle(core, layout)?;
     let was_connected = runtime.is_connected();
 
     let base = service_install::read_state_for(&data, layout)?;
@@ -202,14 +198,13 @@ pub(crate) fn apply_member(
 /// no failure surfaces a raw native or config error. SQLite / nativehistory, the SDK
 /// source install, the install directory and external processes are never touched.
 pub(crate) fn rollback_member(
-    app: &tauri::AppHandle,
+    core: &Core,
     layout: &Layout,
 ) -> Result<RuntimeSnapshot, String> {
     // Whole-transaction maintenance lease: held until this function returns.
-    let lock = app.state::<services::MaintenanceLock>();
-    let _lease = services::acquire(app, lock.inner(), layout.slot, "rollback")?;
+    let _lease = services::acquire(core, layout.slot, "rollback")?;
 
-    let data = service_updates::data_directory(app)?;
+    let data = service_updates::data_directory(core)?;
     let current = service_install::read_state_for(&data, layout)?;
     let active_id = match current.active.clone() {
         Some(active_id) => active_id,
@@ -281,7 +276,7 @@ pub(crate) fn rollback_member(
         previous: receipt.base_state.previous.clone(),
     };
 
-    let runtime = MemberRuntime::handle(app, layout)?;
+    let runtime = MemberRuntime::handle(core, layout)?;
     let was_connected = runtime.is_connected();
 
     // Put the current selection back after a failed rollback and report one of two

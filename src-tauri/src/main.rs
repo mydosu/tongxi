@@ -2,7 +2,10 @@
 
 mod folder_picker;
 mod quota;
+mod core;
 mod events;
+mod shell;
+mod tauri_shell;
 mod project_inquiries;
 mod project_brain;
 mod brain_watch;
@@ -66,191 +69,7 @@ pub(crate) struct AppState {
     directory: std::path::PathBuf,
 }
 
-/// HUD 的全局快捷键：Ctrl+Shift+H（与 Hermes 的 HUD 快捷键一致）。
-fn hud_shortcut() -> tauri_plugin_global_shortcut::Shortcut {
-    tauri_plugin_global_shortcut::Shortcut::new(
-        Some(
-            tauri_plugin_global_shortcut::Modifiers::CONTROL
-                | tauri_plugin_global_shortcut::Modifiers::SHIFT,
-        ),
-        tauri_plugin_global_shortcut::Code::KeyH,
-    )
-}
-
-// ── HUD ─────────────────────────────────────────────────────────────────────
-//
-// 参考 Hermes：`electron/main.ts::spawnHudWindow` / `openHudWindow` / `closeHudWindow`
-// 与 `hud-geometry.ts`。要点：
-//  · 620×320、最小 380×160、无边框、透明、置顶、跳过任务栏、无阴影、**不可缩放**
-//    （透明无边框窗口在 Windows 上留着系统边缘热区，拖动会被误判成缩放，窗口会长个几像素）
-//  · 创建时先不显示，前端套好皮肤后自己 show()，避免白闪
-//  · 打开时收起主窗口、关闭时把主窗口还给用户；开/关都向所有窗口广播状态，
-//    免得主窗口的切换按钮说谎（Hermes 的 broadcastHudState）
-//  · 位置和尺寸记忆下来，下次开在同一处；记忆坐标要跟当前显示器校验，
-//    否则外接屏拔掉后 HUD 会停在看不见的地方
-//  · 建窗口必须在事件循环线程上做：同步命令里直接 `build()` 会自锁（调用永不返回），
-//    所以这里一律走 async，托盘/快捷键从别的线程 spawn 进来
-
-const HUD_STATE_FILE: &str = "hud-window.json";
-const HUD_WIDTH: f64 = 620.0;
-const HUD_HEIGHT: f64 = 320.0;
-/// HUD 最小宽高：与建窗时的 `min_inner_size` 一致（也是 Hermes 的 HUD_MIN_WIDTH/HEIGHT）。
-const HUD_MIN_WIDTH: f64 = 380.0;
-const HUD_MIN_HEIGHT: f64 = 160.0;
-const HUD_BOTTOM_MARGIN: f64 = 72.0;
-
-#[derive(Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
-struct HudBounds {
-    x: i32,
-    y: i32,
-    width: u32,
-    height: u32,
-}
-
-fn hud_bounds_path(data: &std::path::Path) -> std::path::PathBuf {
-    data.join(HUD_STATE_FILE)
-}
-
-/// 读记忆坐标；文件缺失或损坏一律当作没有（不报错、不阻断开窗）。
-fn read_hud_bounds(data: &std::path::Path) -> Option<HudBounds> {
-    serde_json::from_str(&std::fs::read_to_string(hud_bounds_path(data)).ok()?).ok()
-}
-
-/// 记忆坐标至少要和某块显示器重叠 40px，否则视为「停在看不见的地方」。
-fn hud_bounds_on_screen(app: &tauri::AppHandle, bounds: &HudBounds) -> bool {
-    let (x, y) = (bounds.x, bounds.y);
-    let (w, h) = (bounds.width as i32, bounds.height as i32);
-    app.available_monitors()
-        .unwrap_or_default()
-        .iter()
-        .any(|monitor| {
-            let origin = monitor.position();
-            let size = monitor.size();
-            let (mx, my) = (origin.x, origin.y);
-            let (mw, mh) = (size.width as i32, size.height as i32);
-            x < mx + mw - 40 && x + w > mx + 40 && y < my + mh - 40 && y + h > my + 40
-        })
-}
-
-/// 默认位置：鼠标所在显示器的下方居中，留 72px 底边距（Hermes 同款）。
-fn default_hud_bounds(app: &tauri::AppHandle) -> HudBounds {
-    let cursor = app.cursor_position().ok();
-    let monitor = cursor
-        .and_then(|point| {
-            app.available_monitors().ok()?.into_iter().find(|monitor| {
-                let origin = monitor.position();
-                let size = monitor.size();
-                let (px, py) = (point.x as i32, point.y as i32);
-                px >= origin.x
-                    && px < origin.x + size.width as i32
-                    && py >= origin.y
-                    && py < origin.y + size.height as i32
-            })
-        })
-        .or_else(|| app.primary_monitor().ok().flatten());
-    let Some(monitor) = monitor else {
-        return HudBounds {
-            x: 0,
-            y: 0,
-            width: HUD_WIDTH as u32,
-            height: HUD_HEIGHT as u32,
-        };
-    };
-    let scale = monitor.scale_factor();
-    let origin = monitor.position();
-    let size = monitor.size();
-    let width = ((HUD_WIDTH * scale) as u32).min(size.width);
-    let height = ((HUD_HEIGHT * scale) as u32).min(size.height);
-    HudBounds {
-        x: origin.x + (size.width as i32 - width as i32) / 2,
-        y: origin.y + size.height as i32 - height as i32 - (HUD_BOTTOM_MARGIN * scale) as i32,
-        width,
-        height,
-    }
-}
-
-/// 开 HUD：已存在就前置；否则按记忆/默认坐标开，并收起主窗口。
-async fn open_hud(app: &tauri::AppHandle, directory: &std::path::Path) -> Result<bool, String> {
-    if let Some(hud) = app.get_webview_window("hud") {
-        let _ = hud.set_focus();
-        return Ok(true);
-    }
-    let bounds = match read_hud_bounds(directory) {
-        Some(saved) if hud_bounds_on_screen(app, &saved) => saved,
-        _ => default_hud_bounds(app),
-    };
-    let hud =
-        tauri::WebviewWindowBuilder::new(app, "hud", tauri::WebviewUrl::App("index.html".into()))
-            .title("同席 HUD")
-            // 交给网页处理文件拖放（输入框接收资源管理器拖入的文件）。
-            .disable_drag_drop_handler()
-            .inner_size(HUD_WIDTH, HUD_HEIGHT)
-            .min_inner_size(380.0, 160.0)
-            .decorations(false)
-            .transparent(true)
-            .resizable(false)
-            .minimizable(false)
-            .maximizable(false)
-            .skip_taskbar(true)
-            .shadow(false)
-            .always_on_top(true)
-            .visible(false)
-            // 与主窗口同一个 WebView2 环境（同一数据目录）：共用 localStorage，调试端口也能看到它。
-            .data_directory(directory.join("webview"))
-            .build()
-            .map_err(|_| "无法创建 HUD 窗口".to_string())?;
-    let _ = hud.set_size(tauri::PhysicalSize::new(bounds.width, bounds.height));
-    let _ = hud.set_position(tauri::PhysicalPosition::new(bounds.x, bounds.y));
-
-    // 位置/尺寸变化就记下来（同一像素重复事件直接跳过）。事件里只用 payload，
-    // 不再回调窗口方法 —— 那是在主线程事件循环里再往主线程派发，会自锁。
-    let remembered = std::sync::Arc::new(std::sync::Mutex::new(bounds));
-    let path = hud_bounds_path(directory);
-    let state = remembered.clone();
-    hud.on_window_event(move |event| {
-        let mut next = *state.lock().unwrap_or_else(|error| error.into_inner());
-        match event {
-            tauri::WindowEvent::Moved(position) => {
-                next.x = position.x;
-                next.y = position.y;
-            }
-            tauri::WindowEvent::Resized(size) => {
-                next.width = size.width;
-                next.height = size.height;
-            }
-            _ => return,
-        }
-        let mut guard = state.lock().unwrap_or_else(|error| error.into_inner());
-        if *guard == next {
-            return;
-        }
-        *guard = next;
-        if let Ok(text) = serde_json::to_string(&next) {
-            let _ = std::fs::write(&path, text);
-        }
-    });
-
-    if let Some(main) = app.get_webview_window("main") {
-        let _ = main.hide();
-    }
-    app.state::<Arc<events::EventBus>>().emit("hud:active", &true);
-    Ok(true)
-}
-
-/// 关 HUD：唯一的收尾路径（托盘、快捷键、HUD 自己的退出按钮都走这里）。
-async fn close_hud(app: &tauri::AppHandle) -> Result<bool, String> {
-    if let Some(hud) = app.get_webview_window("hud") {
-        hud.destroy().map_err(|_| "无法关闭 HUD 窗口".to_string())?;
-    }
-    focus_main_window(app);
-    app.state::<Arc<events::EventBus>>().emit("hud:active", &false);
-    Ok(false)
-}
-
 /// 按逻辑像素设置 HUD 窗口的位置与尺寸（前端算好绝对 bounds 交过来）。
-///
-/// 尺寸确实变了才临时打开 `resizable`：透明无边框窗口不能长期留着系统边缘热区，
-/// 所以设完立刻关回去（Hermes 的 `hermes:hud:set-bounds` 同款做法）；尺寸没变就只挪位置。
 #[tauri::command]
 async fn set_hud_bounds(
     app: tauri::AppHandle,
@@ -259,41 +78,9 @@ async fn set_hud_bounds(
     width: f64,
     height: f64,
 ) -> Result<bool, String> {
-    let Some(hud) = app.get_webview_window("hud") else {
-        return Ok(false);
-    };
-    let width = width.max(HUD_MIN_WIDTH);
-    let height = height.max(HUD_MIN_HEIGHT);
-    // 当前尺寸是物理像素：把目标逻辑尺寸换算成物理再比，别拿逻辑和物理直接比。
-    let scale = hud
-        .scale_factor()
-        .map_err(|_| "无法读取 HUD 缩放比例".to_string())?;
-    let resizing = match hud.inner_size() {
-        Ok(current) => {
-            current.width != (width * scale).round() as u32
-                || current.height != (height * scale).round() as u32
-        }
-        Err(_) => true,
-    };
-    if resizing {
-        hud.set_resizable(true)
-            .map_err(|_| "无法切换 HUD 缩放状态".to_string())?;
-    }
-    let applied = hud
-        .set_position(tauri::LogicalPosition::new(x, y))
-        .and_then(|()| {
-            if resizing {
-                hud.set_size(tauri::LogicalSize::new(width, height))
-            } else {
-                Ok(())
-            }
-        });
-    if resizing {
-        // 收尾必须关回去：失败也要关，别把热区留给用户。
-        let _ = hud.set_resizable(false);
-    }
-    applied.map_err(|_| "无法设置 HUD 窗口位置与尺寸".to_string())?;
-    Ok(true)
+    app.state::<Arc<core::Core>>()
+        .shell
+        .set_hud_bounds(x, y, width, height)
 }
 
 /// HUD 开关。前端按 `enabled` 传目标状态，返回实际状态。
@@ -303,11 +90,8 @@ async fn set_hud_enabled(
     state: State<'_, AppState>,
     enabled: bool,
 ) -> Result<bool, String> {
-    if enabled {
-        open_hud(&app, &state.directory).await
-    } else {
-        close_hud(&app).await
-    }
+    let _ = &state;
+    app.state::<Arc<core::Core>>().shell.set_hud_enabled(enabled)
 }
 
 #[tauri::command]
@@ -320,8 +104,10 @@ async fn connect_dsh(
     runtime: State<'_, Arc<dsh::Runtime>>,
     lock: State<'_, services::MaintenanceLock>,
 ) -> Result<codex::RuntimeSnapshot, String> {
+    let _ = &lock;
+    let core = app.state::<Arc<core::Core>>();
     // 连接维护互斥：guard 覆盖整个 spawn_blocking 连接过程，与维护/重启串行。
-    let _guard = services::acquire(&app, lock.inner(), "dsh-win", "connect")?;
+    let _guard = services::acquire(&core, "dsh-win", "connect")?;
     let runtime = runtime.inner().clone();
     tauri::async_runtime::spawn_blocking(move || runtime.connect())
         .await
@@ -333,8 +119,10 @@ async fn disconnect_dsh(
     runtime: State<'_, Arc<dsh::Runtime>>,
     lock: State<'_, services::MaintenanceLock>,
 ) -> Result<codex::RuntimeSnapshot, String> {
+    let _ = &lock;
+    let core = app.state::<Arc<core::Core>>();
     // store 原子 shutdown 标记挡群聊/项目、放行 privateRun；LockGuard 到命令结束才清。
-    let _guard = services::acquire_shutdown(&app, lock.inner(), "dsh-win")?;
+    let _guard = services::acquire_shutdown(&core, "dsh-win")?;
     let runtime = runtime.inner().clone();
     tauri::async_runtime::spawn_blocking(move || {
         runtime.stop();
@@ -370,7 +158,9 @@ async fn connect_claude(
     runtime: State<'_, Arc<claude::Runtime>>,
     lock: State<'_, services::MaintenanceLock>,
 ) -> Result<codex::RuntimeSnapshot, String> {
-    let _guard = services::acquire(&app, lock.inner(), claude::AGENT_ID, "connect")?;
+    let _ = &lock;
+    let core = app.state::<Arc<core::Core>>();
+    let _guard = services::acquire(&core, claude::AGENT_ID, "connect")?;
     let runtime = runtime.inner().clone();
     tauri::async_runtime::spawn_blocking(move || runtime.connect())
         .await
@@ -382,7 +172,9 @@ async fn disconnect_claude(
     runtime: State<'_, Arc<claude::Runtime>>,
     lock: State<'_, services::MaintenanceLock>,
 ) -> Result<codex::RuntimeSnapshot, String> {
-    let _guard = services::acquire_shutdown(&app, lock.inner(), claude::AGENT_ID)?;
+    let _ = &lock;
+    let core = app.state::<Arc<core::Core>>();
+    let _guard = services::acquire_shutdown(&core, claude::AGENT_ID)?;
     let runtime = runtime.inner().clone();
     tauri::async_runtime::spawn_blocking(move || {
         runtime.stop();
@@ -408,27 +200,9 @@ fn brain_wrap_up(courier: State<'_, Arc<project_brain::Courier>>, conversation_i
 
 /// 关同席：有主脑正在回复就先让它写交接，写完（最多两分钟）再退出；等的时候再关一次直接退出。
 fn quit(app: &tauri::AppHandle) {
-    use std::sync::atomic::{AtomicBool, Ordering};
-    static WAITING: AtomicBool = AtomicBool::new(false);
-    if WAITING.swap(true, Ordering::SeqCst) {
-        app.exit(0);
-        return;
+    if let Some(core) = app.try_state::<Arc<core::Core>>() {
+        core.request_quit();
     }
-    let courier = app.state::<Arc<project_brain::Courier>>().inner().clone();
-    let app = app.clone();
-    std::thread::spawn(move || {
-        let chats = courier.wrap_up_all();
-        if !chats.is_empty() {
-            app.state::<Arc<events::EventBus>>().emit("brain-wrap-up", &chats.len());
-            for _ in 0..120 {
-                std::thread::sleep(std::time::Duration::from_secs(1));
-                if !courier.wrapping(&chats) {
-                    break;
-                }
-            }
-        }
-        app.exit(0);
-    });
 }
 
 #[tauri::command]
@@ -454,8 +228,10 @@ async fn connect_hermes(
     runtime: State<'_, Arc<hermes::Runtime>>,
     lock: State<'_, services::MaintenanceLock>,
 ) -> Result<codex::RuntimeSnapshot, String> {
+    let _ = &lock;
+    let core = app.state::<Arc<core::Core>>();
     // 连接维护互斥：guard 覆盖整个 spawn_blocking 连接过程，与维护/重启串行。
-    let _guard = services::acquire(&app, lock.inner(), "hermes-win", "connect")?;
+    let _guard = services::acquire(&core, "hermes-win", "connect")?;
     let runtime = runtime.inner().clone();
     tauri::async_runtime::spawn_blocking(move || runtime.connect())
         .await
@@ -467,8 +243,10 @@ async fn disconnect_hermes(
     runtime: State<'_, Arc<hermes::Runtime>>,
     lock: State<'_, services::MaintenanceLock>,
 ) -> Result<codex::RuntimeSnapshot, String> {
+    let _ = &lock;
+    let core = app.state::<Arc<core::Core>>();
     // store 原子 shutdown 标记挡群聊/项目、放行 privateRun；LockGuard 到命令结束才清。
-    let _guard = services::acquire_shutdown(&app, lock.inner(), "hermes-win")?;
+    let _guard = services::acquire_shutdown(&core, "hermes-win")?;
     let runtime = runtime.inner().clone();
     tauri::async_runtime::spawn_blocking(move || {
         runtime.stop();
@@ -558,8 +336,10 @@ async fn connect_codex(
     runtime: State<'_, Arc<codex::Runtime>>,
     lock: State<'_, services::MaintenanceLock>,
 ) -> Result<codex::RuntimeSnapshot, String> {
+    let _ = &lock;
+    let core = app.state::<Arc<core::Core>>();
     // 连接维护互斥：guard 覆盖整个 spawn_blocking 连接过程，与维护/重启串行。
-    let _guard = services::acquire(&app, lock.inner(), "codex-win", "connect")?;
+    let _guard = services::acquire(&core, "codex-win", "connect")?;
     let runtime = runtime.inner().clone();
     tauri::async_runtime::spawn_blocking(move || runtime.connect())
         .await
@@ -572,8 +352,10 @@ async fn disconnect_codex(
     runtime: State<'_, Arc<codex::Runtime>>,
     lock: State<'_, services::MaintenanceLock>,
 ) -> Result<codex::RuntimeSnapshot, String> {
+    let _ = &lock;
+    let core = app.state::<Arc<core::Core>>();
     // store 原子 shutdown 标记挡群聊/项目、放行 privateRun；LockGuard 到命令结束才清。
-    let _guard = services::acquire_shutdown(&app, lock.inner(), "codex-win")?;
+    let _guard = services::acquire_shutdown(&core, "codex-win")?;
     let runtime = runtime.inner().clone();
     tauri::async_runtime::spawn_blocking(move || {
         runtime.stop();
@@ -1217,13 +999,12 @@ struct AppInfo {
 
 #[tauri::command]
 fn app_info(app: tauri::AppHandle, state: State<'_, AppState>) -> Result<AppInfo, String> {
-    use tauri_plugin_global_shortcut::GlobalShortcutExt;
     with_store(&state, |store| {
         Ok(AppInfo {
             version: env!("CARGO_PKG_VERSION").into(),
             milestone: 7,
             database_path: store.path.to_string_lossy().into(),
-            hud_shortcut: app.global_shortcut().is_registered(hud_shortcut()),
+            hud_shortcut: app.state::<Arc<core::Core>>().shell.hud_shortcut_registered(),
             autoconnect: std::env::var("AGENT_HUB_AUTOCONNECT").map_or(true, |value| value != "0"),
         })
     })
@@ -1315,70 +1096,6 @@ fn attach_native_session(
     })
 }
 
-/// 主窗口最后一次没最小化时的位置、尺寸、是否最大化，收进托盘销毁后重建时照原样摆回去。
-type MainBounds = (tauri::PhysicalPosition<i32>, tauri::PhysicalSize<u32>, bool);
-static MAIN_BOUNDS: Mutex<Option<MainBounds>> = Mutex::new(None);
-
-/// 建主窗口并挂事件：启动时建一次；收进托盘时整个销毁（WebView2 渲染进程长开会越涨越大，
-/// 销毁才真正还内存），从托盘唤回再重建。草稿、选中的会话都在 localStorage 里，重建后照常恢复。
-fn build_main_window(app: &tauri::AppHandle, directory: &std::path::Path) -> tauri::Result<()> {
-    let window = tauri::WebviewWindowBuilder::from_config(app, &app.config().app.windows[0])?
-        .data_directory(directory.join("webview"))
-        .build()?;
-    if let Some((position, size, maximized)) = *MAIN_BOUNDS.lock().unwrap_or_else(|error| error.into_inner()) {
-        let _ = window.set_size(size);
-        let _ = window.set_position(position);
-        if maximized {
-            let _ = window.maximize();
-        }
-    }
-    // 是否已最小化要问窗口本身；事件回调跑在主线程事件循环里，直接查询会自锁，挪到后台线程去问。
-    let minimized = window.clone();
-    let handle = app.clone();
-    window.on_window_event(move |event| match event {
-        tauri::WindowEvent::CloseRequested { api, .. } => {
-            api.prevent_close();
-            quit(&handle);
-        }
-        tauri::WindowEvent::Resized(_) | tauri::WindowEvent::Moved(_) => {
-            let window = minimized.clone();
-            std::thread::spawn(move || {
-                if window.is_minimized().unwrap_or(false) {
-                    let _ = window.destroy();
-                } else if let (Ok(position), Ok(size)) = (window.outer_position(), window.inner_size()) {
-                    let maximized = window.is_maximized().unwrap_or(false);
-                    let mut bounds = MAIN_BOUNDS.lock().unwrap_or_else(|error| error.into_inner());
-                    match bounds.as_mut() {
-                        // 最大化时只记下这一点，还原尺寸沿用最大化前那份。
-                        Some(saved) if maximized => saved.2 = true,
-                        _ => *bounds = Some((position, size, maximized)),
-                    }
-                }
-            });
-        }
-        _ => {}
-    });
-    Ok(())
-}
-
-/// 把主窗口从托盘/最小化状态唤回前台（收进托盘时已销毁就重建）；托盘左键、托盘菜单与单实例重复启动共用这一条路径。
-fn focus_main_window(app: &tauri::AppHandle) {
-    if app.get_webview_window("main").is_none() {
-        let Some(state) = app.try_state::<AppState>() else {
-            return;
-        };
-        if let Err(error) = build_main_window(app, &state.directory) {
-            eprintln!("重建主窗口失败：{error}");
-            return;
-        }
-    }
-    if let Some(window) = app.get_webview_window("main") {
-        let _ = window.show();
-        let _ = window.unminimize();
-        let _ = window.set_focus();
-    }
-}
-
 /// 没装 WebView2 运行时（老的 Win10、精简系统）窗口根本建不起来，进程会静默退出：
 /// 先弹个框说明原因，点「是」打开微软的下载页。
 #[cfg(windows)]
@@ -1430,8 +1147,8 @@ fn main() {
         }
         return;
     }
-    // 全局快捷键 Ctrl+Shift+H：和托盘、HUD 自己的退出按钮共用 open_hud/close_hud 这一对路径。
-    let hud_shortcut = hud_shortcut();
+    // 全局快捷键 Ctrl+Shift+H：和托盘、HUD 自己的退出按钮共用 shell.set_hud_enabled 这一对路径。
+    let hud_shortcut = tauri_shell::hud_shortcut();
     let shortcut_plugin = tauri_plugin_global_shortcut::Builder::new()
         .with_handler(move |app, shortcut, event| {
             if shortcut != &hud_shortcut
@@ -1442,21 +1159,16 @@ fn main() {
             let app = app.clone();
             // 处理器跑在事件循环线程上：建/收窗口必须派发到别处做，别在这里同步调用。
             tauri::async_runtime::spawn(async move {
-                let Some(state) = app.try_state::<AppState>() else {
-                    return;
-                };
-                let directory = state.directory.clone();
-                if app.get_webview_window("hud").is_some() {
-                    let _ = close_hud(&app).await;
-                } else {
-                    let _ = open_hud(&app, &directory).await;
+                if let Some(core) = app.try_state::<Arc<core::Core>>() {
+                    let enabled = app.get_webview_window("hud").is_none();
+                    let _ = core.shell.set_hud_enabled(enabled);
                 }
             });
         })
         .build();
     tauri::Builder::default()
         .plugin(tauri_plugin_single_instance::init(|app, _, _| {
-            focus_main_window(app);
+            tauri_shell::focus_main_window(app);
         }))
         .plugin(shortcut_plugin)
         .setup(|app| {
@@ -1470,81 +1182,36 @@ fn main() {
                 }
                 None => app.path().app_local_data_dir()?,
             };
-            prompts::set_prompt_dir(directory.join("prompts"));
-            updater::clean_previous();
-            pricing::init(&directory);
-            let store = Arc::new(Mutex::new(
-                Store::open(&directory.join("hub.db")).map_err(std::io::Error::other)?,
-            ));
-            service_updates::set_hermes_profile(store.lock().unwrap().hermes_profile());
-            project_brain::backgrounds_lost(&store.lock().unwrap());
             let events = events::EventBus::new();
-            app.manage(events.clone());
             let event_subscription = events.subscribe();
-            let codex_runtime =
-                codex::Runtime::new(events.clone(), store.clone(), directory.clone());
-            codex_runtime.watch_quota_resume();
-            app.manage(codex_runtime);
-            app.manage(hermes::Runtime::new(
+            let shell = tauri_shell::TauriShell::new(
+                app.handle().clone(),
                 events.clone(),
-                store.clone(),
                 directory.clone(),
-            ));
-            app.manage(dsh::Runtime::new(
-                events.clone(),
-                store.clone(),
-                directory.clone(),
-            ));
-            app.manage(claude::Runtime::new(
-                events.clone(),
-                store.clone(),
-                directory.clone(),
-            ));
-            app.manage(albion::Runtime::new(
-                events.clone(),
-                store.clone(),
-                directory.clone(),
-            ));
-            app.manage(opencode::Runtime::new(
-                events.clone(),
-                store.clone(),
-                directory.clone(),
-            ));
-            app.manage(antigravity::Runtime::new(
-                events.clone(),
-                store.clone(),
-                directory.clone(),
-            ));
-            app.manage(discussion::Runtime::new(
-                events.clone(),
-                store.clone(),
-                app.state::<Arc<codex::Runtime>>().inner().clone(),
-                app.state::<Arc<hermes::Runtime>>().inner().clone(),
-                app.state::<Arc<dsh::Runtime>>().inner().clone(),
-                app.state::<Arc<claude::Runtime>>().inner().clone(),
-                app.state::<albion::Runtime>().0.clone(),
-                app.state::<opencode::Runtime>().0.clone(),
-                app.state::<antigravity::Runtime>().0.clone(),
-            ));
-            app.manage(project_brain::Courier::start(
-                events,
-                store.clone(),
-                app.state::<Arc<codex::Runtime>>().inner().clone(),
-                app.state::<Arc<hermes::Runtime>>().inner().clone(),
-                app.state::<Arc<dsh::Runtime>>().inner().clone(),
-                app.state::<Arc<claude::Runtime>>().inner().clone(),
-                app.state::<opencode::Runtime>().0.clone(),
-                app.state::<antigravity::Runtime>().0.clone(),
-            ));
-            app.manage(services::MaintenanceLock::default());
+            );
+            let core = core::Core::boot(directory.clone(), events, shell)
+                .map_err(std::io::Error::other)?;
+            app.manage(core.clone());
+            // 双轨镜像：旧命令与网关仍按原类型从 app.state::<T>() 取用，全部指向 core 内部的同一份 Arc。
+            app.manage(core.events.clone());
+            app.manage(core.codex.clone());
+            app.manage(core.hermes.clone());
+            app.manage(core.dsh.clone());
+            app.manage(core.claude.clone());
+            app.manage(albion::Runtime(core.albion.clone()));
+            app.manage(opencode::Runtime(core.opencode.clone()));
+            app.manage(antigravity::Runtime(core.antigravity.clone()));
+            app.manage(core.discussion.clone());
+            app.manage(core.courier.clone());
+            app.manage((*core.maintenance).clone());
             app.manage(AppState {
-                store,
-                directory: directory.clone(),
+                store: core.store.clone(),
+                directory: core.directory.clone(),
             });
             // 热键被别的程序占用只记日志，不让应用起不来；能注册时行为和以前一致。
             {
                 use tauri_plugin_global_shortcut::GlobalShortcutExt;
-                if let Err(error) = app.global_shortcut().register(crate::hud_shortcut()) {
+                if let Err(error) = app.global_shortcut().register(tauri_shell::hud_shortcut()) {
                     eprintln!("注册 HUD 快捷键失败（可能被占用）：{error}");
                 }
             }
@@ -1560,7 +1227,7 @@ fn main() {
             }
             restore_cli_handoffs(app.handle());
             // 最小化收进托盘（销毁窗口还内存）；关闭按钮直接退出程序（走 app.exit，RunEvent::Exit 的清理照常执行）。
-            build_main_window(app.handle(), &directory)?;
+            tauri_shell::build_main_window(app.handle(), &directory)?;
             let menu = tauri::menu::MenuBuilder::new(app)
                 .item(&tauri::menu::MenuItem::with_id(
                     app,
@@ -1586,7 +1253,11 @@ fn main() {
                     "show" => {
                         let app = app.clone();
                         tauri::async_runtime::spawn(async move {
-                            let _ = close_hud(&app).await;
+                            if let Some(core) = app.try_state::<Arc<core::Core>>() {
+                                let _ = core.shell.set_hud_enabled(false);
+                            } else {
+                                tauri_shell::focus_main_window(&app);
+                            }
                         });
                     }
                     "quit" => quit(app),
@@ -1599,7 +1270,7 @@ fn main() {
                         ..
                     } = event
                     {
-                        focus_main_window(tray.app_handle());
+                        tauri_shell::focus_main_window(tray.app_handle());
                     }
                 });
             if let Some(icon) = app.default_window_icon().cloned() {
@@ -1751,14 +1422,9 @@ fn main() {
                 api.prevent_exit();
             }
             if matches!(event, tauri::RunEvent::Exit) {
-                app.state::<Arc<discussion::Runtime>>().stop();
-                app.state::<Arc<codex::Runtime>>().stop();
-                app.state::<Arc<hermes::Runtime>>().stop();
-                app.state::<Arc<dsh::Runtime>>().stop();
-                app.state::<Arc<claude::Runtime>>().stop();
-                app.state::<albion::Runtime>().0.stop();
-                app.state::<opencode::Runtime>().0.stop();
-                app.state::<antigravity::Runtime>().0.stop();
+                if let Some(core) = app.try_state::<Arc<core::Core>>() {
+                    core.shutdown();
+                }
             }
         });
 }

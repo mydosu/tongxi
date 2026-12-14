@@ -3,7 +3,7 @@ use crate::codex::RuntimeSnapshot;
 use crate::store::{RunRecord, Store};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
-use tauri::State;
+use tauri::{Manager, State};
 
 pub const AGENT_ID: &str = "opencode-win";
 
@@ -25,7 +25,9 @@ pub async fn connect_opencode(
     runtime: State<'_, Runtime>,
     lock: State<'_, crate::services::MaintenanceLock>,
 ) -> Result<RuntimeSnapshot, String> {
-    let _guard = crate::services::acquire(&app, lock.inner(), AGENT_ID, "connect")?;
+    let _ = &lock;
+    let core = app.state::<Arc<crate::core::Core>>();
+    let _guard = crate::services::acquire(&core, AGENT_ID, "connect")?;
     let runtime = runtime.0.clone();
     tauri::async_runtime::spawn_blocking(move || runtime.connect())
         .await
@@ -37,7 +39,9 @@ pub async fn disconnect_opencode(
     runtime: State<'_, Runtime>,
     lock: State<'_, crate::services::MaintenanceLock>,
 ) -> Result<RuntimeSnapshot, String> {
-    let _guard = crate::services::acquire_shutdown(&app, lock.inner(), AGENT_ID)?;
+    let _ = &lock;
+    let core = app.state::<Arc<crate::core::Core>>();
+    let _guard = crate::services::acquire_shutdown(&core, AGENT_ID)?;
     let runtime = runtime.0.clone();
     tauri::async_runtime::spawn_blocking(move || {
         runtime.stop();
