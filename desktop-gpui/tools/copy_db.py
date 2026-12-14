@@ -23,4 +23,12 @@ if theme:
     d.execute("insert into metadata(key,value) values('gpui_sample_theme',?) on conflict(key) do update set value=excluded.value", (theme,))
     d.commit()
 d.close()
+# 新桌面版的「localStorage」（prefs.rs）：把 WebView 里的 hub.theme 迁过去，已有的不覆盖。
+if theme:
+    import json
+    prefs = pathlib.Path(os.environ["LOCALAPPDATA"]) / "tongxi-gpui" / "local-storage.json"
+    prefs.parent.mkdir(parents=True, exist_ok=True)
+    data = json.loads(prefs.read_text(encoding="utf-8")) if prefs.exists() else {}
+    data.setdefault("hub.theme", theme)
+    prefs.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
 print("ok", DST.stat().st_size, "theme", theme)

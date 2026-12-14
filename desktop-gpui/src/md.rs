@@ -3,6 +3,8 @@
 
 use gpui_kit::{prelude::FluentBuilder as _, *};
 
+use crate::{text::{Kind, Paragraph, Span as TextSpan}, ui::MONO};
+
 #[derive(Clone, Copy, PartialEq)]
 enum Span { Plain, Bold, Code }
 
@@ -96,33 +98,17 @@ fn bold(text: &str, out: &mut Vec<(String, Span)>) {
     if !rest.is_empty() { out.push((rest.to_string(), Span::Plain)); }
 }
 
-pub const SANS: &str = "Noto Sans SC";
-pub const MONO: &str = "Cascadia Code";
-
-/// 几行行内文字拼成一段 StyledText，行间硬换行。
-// shortcut: GPUI 的一段文字里不能单独改字号和内边距，行内代码只能同字号、换等宽字体加底色（网页是 .9em、1px 4px 内边距、4px 圆角）。
-fn rich(lines: &[String], color: Hsla) -> StyledText {
-    let mut text = String::new();
-    let mut runs = Vec::new();
+/// 几行行内文字拼成一段（行间硬换行），交给自写的段落元素排：行内代码小一号、带内边距和圆角底。
+fn rich(lines: &[String], size: f32, line_height: f32, color: Hsla) -> Paragraph {
+    let mut out: Vec<TextSpan> = Vec::new();
     for (i, line) in lines.iter().enumerate() {
-        if i > 0 { text.push('\n'); runs.push(run(1, Span::Plain, color)); }
+        if i > 0 { out.push(TextSpan { text: "\n".into(), kind: Kind::Plain }); }
         for (piece, kind) in spans(line) {
             if piece.is_empty() { continue; }
-            text.push_str(&piece);
-            runs.push(run(piece.len(), kind, color));
+            out.push(TextSpan { text: piece, kind: match kind { Span::Plain => Kind::Plain, Span::Bold => Kind::Bold, Span::Code => Kind::Code } });
         }
     }
-    StyledText::new(text).with_runs(runs)
-}
-fn run(len: usize, kind: Span, color: Hsla) -> TextRun {
-    let mut f = font(if kind == Span::Code { MONO } else { SANS });
-    if kind == Span::Bold { f.weight = FontWeight::BOLD; }
-    TextRun {
-        len, font: f,
-        color: if kind == Span::Code { rgb(0x57677b).into() } else { color },
-        background_color: (kind == Span::Code).then(|| rgba(0xf6f5fcd9).into()),
-        underline: None, strikethrough: None,
-    }
+    Paragraph::new(out, size, line_height, color)
 }
 
 /// 排一段正文。size/line：成员回复 15px / 28.5px；发给成员的（派活、交回）14px / 25.9px。列表、代码块各自固定。
@@ -133,19 +119,20 @@ pub fn render(blocks: &[Block], id: u64, size: f32, line: f32, color: Hsla) -> D
         // 首尾块不要外边距（网页里 :first-child / :last-child 也是 0）。
         let m = |d: Div, top: f32, bottom: f32| d.mt(px(if first { 0. } else { top })).mb(px(if last { 0. } else { bottom }));
         match b {
-            Block::Para(lines) => m(div().text_size(px(size)).line_height(px(line)).child(rich(lines, color)), 0., 14.).into_any_element(),
-            Block::Heading(t) => m(div().text_size(px(16.)).line_height(px(29.6)).font_weight(FontWeight::SEMIBOLD).child(rich(std::slice::from_ref(t), color)), 20., 10.).into_any_element(),
-            Block::Quote(t) => m(div().pl(px(14.)).border_l_2().border_color(rgb(0xe0e5ed)).text_size(px(size)).line_height(px(line)).child(rich(std::slice::from_ref(t), rgb(0x8390a1).into())), 10., 10.).into_any_element(),
+            Block::Para(lines) => m(div().child(rich(lines, size, line, color)), 0., 14.).into_any_element(),
+            Block::Heading(t) => m(div().child(rich(std::slice::from_ref(t), 16., 29.6, color).weight(FontWeight::SEMIBOLD)), 20., 10.).into_any_element(),
+            Block::Quote(t) => m(div().pl(px(14.)).border_l_2().border_color(rgb(0xe0e5ed)).child(rich(std::slice::from_ref(t), size, line, rgb(0x8390a1).into())), 10., 10.).into_any_element(),
             Block::Code(code) => m(div().child(div().id(("pre", id * 1000 + i as u64)).overflow_x_scroll().px(px(15.)).py(px(13.)).rounded(px(7.)).bg(rgba(0xf6f5fcd9))
-                .font_family(MONO).text_size(px(13.)).line_height(px(22.1)).text_color(rgb(0x57677b)).whitespace_nowrap()
+                // pre 13px、行高 1.7；里面的 code 也吃到 `.agent-turn-text code { font: .9em … }`，字是 11.7px，行高仍是 pre 的 22.1。
+                .font_family(MONO).text_size(px(11.7)).line_height(px(22.1)).text_color(rgb(0x57677b)).whitespace_nowrap()
                 .child(code.clone())), 12., 12.).into_any_element(),
             Block::List(ordered, items) => m(div().flex().flex_col().text_size(px(14.)).line_height(px(25.9)).children(items.iter().enumerate().map(|(k, item)| {
                 let marker = if *ordered { format!("{}.", k + 1) } else { "•".into() };
-                div().flex().my(px(4.)).child(div().w(px(22.)).flex_none().flex().justify_end().pr(px(6.)).child(marker)).child(div().flex_1().min_w_0().child(rich(std::slice::from_ref(item), color)))
+                div().flex().my(px(4.)).child(div().w(px(22.)).flex_none().flex().justify_end().pr(px(6.)).child(marker)).child(div().flex_1().min_w_0().child(rich(std::slice::from_ref(item), 14., 25.9, color)))
             })), 10., 16.).into_any_element(),
             Block::Table(rows) => m(div().flex().flex_col().text_size(px(13.)).line_height(px(22.)).border_1().border_color(rgba(0x767eac26)).rounded(px(8.)).children(rows.iter().enumerate().map(|(r, cells)| {
                 div().flex().when(r == 0, |d| d.font_weight(FontWeight::SEMIBOLD).bg(rgba(0xffffff66))).when(r > 0, |d| d.border_t_1().border_color(rgba(0x767eac1f)))
-                    .children(cells.iter().map(|c| div().flex_1().min_w_0().px(px(10.)).py(px(6.)).child(rich(std::slice::from_ref(c), color))))
+                    .children(cells.iter().map(|c| div().flex_1().min_w_0().px(px(10.)).py(px(6.)).child(rich(std::slice::from_ref(c), 13., 22., color))))
             })), 10., 14.).into_any_element(),
         }
     }))
