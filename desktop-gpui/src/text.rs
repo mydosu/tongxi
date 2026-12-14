@@ -32,17 +32,20 @@ pub struct Paragraph {
     colors: Rc<Vec<Hsla>>,
     /// 块级（占满可用宽度、折行）还是行内标签（按内容宽、不折行）。
     block: bool,
+    /// 行内代码的底：成员回复里 0xf6f5fcd9，聊天气泡里 rgb(246 246 252 / .62)（theme.css 的 .bubble.markdown code）。
+    code_bg: u32,
 }
 
 impl Paragraph {
     /// 一段正文：占满可用宽度、折行。
     pub fn new(spans: Vec<Span>, size: f32, line_height: f32, color: Hsla) -> Self {
-        Self { spans: Rc::new(spans), size, line_height, spacing: 0., weight: FontWeight::NORMAL, colors: Rc::new(vec![color]), block: true }
+        Self { spans: Rc::new(spans), size, line_height, spacing: 0., weight: FontWeight::NORMAL, colors: Rc::new(vec![color]), block: true, code_bg: CODE_BG }
     }
     pub fn weight(mut self, weight: FontWeight) -> Self { self.weight = weight; self }
+    pub fn code_bg(mut self, rgba: u32) -> Self { self.code_bg = rgba; self }
     /// 带字间距的短标签（侧栏「AGENT HUB」「最近会话」、品牌字）：按内容宽，不折行。
     pub fn letters(text: &str, size: f32, line_height: f32, spacing: f32, weight: FontWeight, colors: Vec<Hsla>) -> Self {
-        Self { spans: Rc::new(vec![Span { text: text.into(), kind: Kind::Plain }]), size, line_height, spacing, weight, colors: Rc::new(colors), block: false }
+        Self { spans: Rc::new(vec![Span { text: text.into(), kind: Kind::Plain }]), size, line_height, spacing, weight, colors: Rc::new(colors), block: false, code_bg: CODE_BG }
     }
 }
 
@@ -215,7 +218,7 @@ impl Element for Paragraph {
                     let right = x0 + width;
                     let bg_top = baseline - code_asc - CODE_PAD_Y;
                     let bg = Bounds::new(point(px(left), px(bg_top)), size(px(right - left), px(code_asc + code_desc + CODE_PAD_Y * 2.)));
-                    window.paint_quad(fill(bg, rgba(CODE_BG)).corner_radii(px(CODE_RADIUS)));
+                    window.paint_quad(fill(bg, rgba(self.code_bg)).corner_radii(px(CODE_RADIUS)));
                     let origin_y = baseline - ((lh - (code_asc + code_desc)) / 2. + code_asc);
                     let shaped = ts.shape_line(piece.to_string().into(), px(self.code_size()), &[run(piece.len(), Kind::Code, self.weight, rgba(CODE_FG).into())], None);
                     let _ = shaped.paint(point(px(x0), px(origin_y)), px(lh), TextAlign::Left, None, window, cx);
