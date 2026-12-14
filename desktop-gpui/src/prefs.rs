@@ -94,9 +94,20 @@ pub fn remove(key: &str) {
     }
 }
 
+/// 测试专用隔离：偏好是进程级单例，谁先 `init()` 谁定路径。
+/// 碰偏好的测试必须拿这把锁，并各自指向一次性临时目录；否则会读写真实用户目录
+/// （`%LOCALAPPDATA%\tongxi-gpui\local-storage.json`）里的键，跨测试、跨运行互相污染。
 #[cfg(test)]
-mod tests {
+pub(crate) mod testing {
     use super::*;
+    use std::sync::{Mutex, MutexGuard};
+
+    static TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    /// 串行化碰偏好的测试（守卫持有到测试结束）。
+    pub(crate) fn lock() -> MutexGuard<'static, ()> {
+        TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+    }
 
     fn temp_dir(tag: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(
@@ -107,10 +118,53 @@ mod tests {
         dir
     }
 
+    /// 把偏好指向一次性临时目录，Drop 时恢复原路径并删掉目录。
+    pub(crate) struct IsolatedPrefs {
+        _guard: MutexGuard<'static, ()>,
+        previous: Option<PathBuf>,
+        dir: PathBuf,
+    }
+
+    impl IsolatedPrefs {
+        pub(crate) fn new(tag: &str) -> Self {
+            let guard = lock();
+            let dir = temp_dir(tag);
+            let previous = {
+                let mut st = store().lock().unwrap_or_else(|e| e.into_inner());
+                let previous = st.path.clone();
+                st.path = Some(dir.join("local-storage.json"));
+                st.cache = None;
+                previous
+            };
+            Self { _guard: guard, previous, dir }
+        }
+
+        pub(crate) fn dir(&self) -> &std::path::Path {
+            &self.dir
+        }
+    }
+
+    impl Drop for IsolatedPrefs {
+        fn drop(&mut self) {
+            let mut st = store().lock().unwrap_or_else(|e| e.into_inner());
+            st.path = self.previous.take();
+            st.cache = None;
+            drop(st);
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
     #[test]
     fn prefs_isolated_by_data_dir_and_remove_deletes_key() {
-        let dir_a = temp_dir("a");
-        let dir_b = temp_dir("b");
+        // 偏好是进程级单例：整段测试独占，两个 data_dir 都落在一次性临时目录里。
+        let isolated = testing::IsolatedPrefs::new("switch");
+        let dir_a = isolated.dir().join("a");
+        let dir_b = isolated.dir().join("b");
 
         init(dir_a.clone());
         assert_eq!(current_path(), dir_a.join("local-storage.json"));
@@ -134,7 +188,6 @@ mod tests {
         assert!(!raw.contains("hub.selected"));
         assert!(raw.contains("hub.draft.1"));
 
-        let _ = std::fs::remove_dir_all(&dir_a);
-        let _ = std::fs::remove_dir_all(&dir_b);
+        // 临时目录与路径由 IsolatedPrefs 的 Drop 恢复/清理。
     }
 }

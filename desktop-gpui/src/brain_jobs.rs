@@ -2134,11 +2134,17 @@ mod tests {
 
     #[test]
     fn open_fold_persist_writes_section_key() {
+        // `BrainJobsState::default()` 会读 `hub.brain-blocks`，`open_fold_persist` 会写回去。
+        // 偏好是进程级单例，这里先隔离到一次性目录，免得读到真实用户目录（或别的并发测试、
+        // 上一轮测试）残留的 section 键，导致首个断言偶发失败。
+        let _prefs = crate::prefs::testing::IsolatedPrefs::new("brain-blocks");
         let mut state = BrainJobsState::default();
         assert!(!state.is_open("section|ended"));
         state.open_fold_persist("section|ended");
         assert!(state.is_open("section|ended"));
         assert!(state.is_rm_armed("jobs", &[]) == false);
+        // 重新构造只应看到自己写下的东西（证明读写都落在隔离目录）。
+        assert!(BrainJobsState::default().is_open("section|ended"));
     }
 
     #[test]

@@ -895,11 +895,12 @@ mod tests {
 
     #[test]
     fn staged_attachments_persist_in_prefs_and_clear_on_empty() {
-        let dir = std::env::temp_dir().join(format!(
-            "tongxi-gpui-att-prefs-{}",
-            uuid::Uuid::new_v4()
-        ));
-        crate::prefs::init(dir.clone());
+        // 偏好是进程级单例：独占并用一次性目录，别读写真实用户目录、别和别的偏好测试互串。
+        let prefs_dir = crate::prefs::testing::IsolatedPrefs::new("attachments");
+        assert_eq!(
+            crate::prefs::current_path(),
+            prefs_dir.dir().join("local-storage.json")
+        );
         let room = format!("room-{}", uuid::Uuid::new_v4());
         let att1 = sample_att("a1", "shot.png", "image/png");
         let att2 = sample_att("a2", "spec.pdf", "application/pdf");
@@ -911,7 +912,5 @@ mod tests {
         super::save_staged_to_prefs(&room, &[]);
         assert_eq!(crate::prefs::get(&super::attachments_pref_key(&room)), None);
         assert!(super::load_staged_from_prefs(&room).is_empty());
-
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }

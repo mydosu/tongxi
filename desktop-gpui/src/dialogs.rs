@@ -3658,6 +3658,8 @@ mod tests {
 
     #[test]
     fn folder_basename_and_discussion_prefs_roundtrip() {
+        // 讨论偏好也存进程级 prefs：隔离到一次性目录，别读真实用户目录里的同名键。
+        let _prefs = crate::prefs::testing::IsolatedPrefs::new("discussion");
         assert_eq!(folder_basename(r"D:\AI\tongxi\"), "tongxi");
         assert_eq!(folder_basename("/home/user/repo"), "repo");
 
@@ -3665,5 +3667,19 @@ mod tests {
         let defaults = load_discussion_prefs("nonexistent-test-id-1234", &members);
         assert_eq!(defaults.rounds, 1);
         assert_eq!(defaults.participants, vec!["codex-win", "claude-win"]);
+
+        // 存下来的选择能读回来，且只影响这个会话。
+        let saved = super::DiscussionPrefs {
+            participants: vec!["codex-win".into()],
+            rounds: 3,
+        };
+        super::save_discussion_prefs("roundtrip-test-id", &saved);
+        let loaded = load_discussion_prefs("roundtrip-test-id", &members);
+        assert_eq!(loaded.rounds, 3);
+        assert_eq!(loaded.participants, vec!["codex-win"]);
+        assert_eq!(
+            load_discussion_prefs("another-test-id", &members).rounds,
+            1
+        );
     }
 }
