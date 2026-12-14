@@ -22,24 +22,24 @@ use crate::{
     inquiries::ld,
     prefs,
     snapshot::base_agent,
-    transport::invoke,
+    transport::{self, invoke},
     types::{
         Agent, AgentEnv, AppUpdate, CompanionInput, CompanionView, HermesProfiles, OwnAvatars,
         RemoteGatewayStatus, RuntimeSnapshot, ServiceCheckResult, ServiceInfo, ServiceUpdateStatus,
     },
-    ui::{self, header_button, icon, page_header, primary_button, text_button, title_block, ACCENT2, INK, LINE, MONO},
+    ui::{self, header_button, icon, page_header, primary_button, text_button, ACCENT2, INK, LINE, MONO},
     Hub, Screen,
 };
 
 const AUTO_CONNECT_KEY: &str = "hub.autoConnect";
 const AUTO_PICKS_KEY: &str = "hub.autoConnectPicks";
 const MANAGED_SERVICES: [&str; 2] = ["dsh-win", "codex-win"];
-const DEFAULT_MODEL_AGENTS: [&str; 3] = ["hermes-win", "opencode-win", "antigravity-win"];
 const AVATAR_COLORS: [&str; 10] = [
     "#8b80c4", "#6f9fd8", "#4fa8b8", "#5fae86", "#d8a04f",
     "#e0806f", "#d47ba6", "#9a8478", "#5d6788", "#3a4157",
 ];
 
+#[allow(dead_code)]
 #[derive(Clone, Debug, Default)]
 pub struct SavedCheck {
     pub badge: String,
@@ -82,6 +82,8 @@ pub struct ServicesState {
     pub initialized: bool,
     pub scroll: ScrollHandle,
     pub envs: Vec<AgentEnv>,
+    pub scanning: bool,
+    pub scan_error: Option<String>,
     pub inventory: HashMap<String, ServiceInfo>,
     pub service_updates: HashMap<String, ServiceUpdateStatus>,
     pub service_checks: HashMap<String, SavedCheck>,
@@ -89,16 +91,14 @@ pub struct ServicesState {
     pub hermes_profiles: Option<HermesProfiles>,
     pub hermes_selected: String,
     pub hermes_dropdown_open: bool,
-    pub model_dropdown_open: Option<String>,
     pub open_menu_agent: Option<String>,
     pub open_avatar_target: Option<String>,
     pub renaming_agent: Option<String>,
     pub rename_input: Option<Entity<InputState>>,
     pub rename_sub: Option<Subscription>,
     pub workspace_input: Option<Entity<InputState>>,
+    pub workspace_sub: Option<Subscription>,
     pub workspace_loaded: bool,
-    pub leader_input: Option<Entity<InputState>>,
-    pub leader_synced: String,
     pub connecting_all: bool,
     pub updating_all: bool,
     pub exporting_diag: bool,
@@ -276,6 +276,23 @@ fn key_source_label(source: &str) -> &'static str {
     }
 }
 
+/// `.services-content .secondary`（theme.css 1085-1086）：常态透明无边无影、悬停淡白。
+fn flat_btn(id: impl Into<ElementId>, label: impl Into<SharedString>, disabled: bool) -> Stateful<Div> {
+    div()
+        .id(id)
+        .h(px(32.))
+        .px(px(12.))
+        .rounded(px(8.))
+        .flex()
+        .items_center()
+        .justify_center()
+        .text_size(px(12.))
+        .text_color(rgb(0x5d6788))
+        .when(disabled, |d| d.opacity(0.55))
+        .when(!disabled, |d| d.cursor_pointer().hover(|d| d.bg(rgba(0xffffff8c)).text_color(rgb(0x4b5373))))
+        .child(label.into())
+}
+
 fn chip_btn(id: impl Into<ElementId>, label: impl Into<SharedString>, disabled: bool) -> Stateful<Div> {
     div()
         .id(id)
@@ -305,26 +322,20 @@ fn chip_btn(id: impl Into<ElementId>, label: impl Into<SharedString>, disabled: 
 impl Hub {
     fn ensure_services_loaded(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.services.workspace_input.is_none() {
-            self.services.workspace_input = Some(cx.new(|cx| InputState::new(window, cx).placeholder(r"例如 D:\Work")));
-        }
-        if self.services.leader_input.is_none() {
-            let leader = self.leader.clone();
-            self.services.leader_synced = leader.clone();
-            self.services.leader_input = Some(cx.new(|cx| {
-                InputState::new(window, cx)
-                    .placeholder("Leader")
-                    .default_value(leader)
-            }));
-        } else if self.services.leader_synced != self.leader {
-            let leader = self.leader.clone();
-            self.services.leader_synced = leader.clone();
-            if let Some(inp) = self.services.leader_input.clone() {
-                inp.update(cx, |s, cx| s.set_value(leader, window, cx));
-            }
+            let inp = cx.new(|cx| InputState::new(window, cx).placeholder(r"例如 D:\Work"));
+            let sub = cx.subscribe_in(&inp, window, |this, _, ev: &InputEvent, _, cx| {
+                if matches!(ev, InputEvent::PressEnter { .. }) {
+                    this.save_default_workspace(cx);
+                }
+            });
+            self.services.workspace_input = Some(inp);
+            self.services.workspace_sub = Some(sub);
         }
         if !self.services.initialized {
             self.services.initialized = true;
             self.refresh_services_data(window, cx);
+        } else if self.services.envs.is_empty() && !self.services.scanning && self.services.scan_error.is_none() {
+            self.scan_agents_cmd(false, cx);
         }
     }
 
@@ -335,26 +346,39 @@ impl Hub {
         self.load_default_workspace(window, cx);
         self.load_hermes_profiles(cx);
         self.load_remote_gateway_status(cx);
-        self.load_custom_backgrounds(cx);
     }
 
     fn scan_agents_cmd(&mut self, show_toast: bool, cx: &mut Context<Self>) {
+        if self.services.scanning {
+            if show_toast {
+                self.toast("正在扫描本机，请稍候…", false, cx);
+            }
+            return;
+        }
+        self.services.scanning = true;
+        self.services.scan_error = None;
+        cx.notify();
         let task = invoke::<Vec<AgentEnv>>(cx, "scan_agents", json!({}));
         cx.spawn(async move |this, cx| {
             let res = task.await;
-            let _ = this.update(cx, |this, cx| match res {
-                Ok(envs) => {
-                    this.services.envs = envs;
-                    if show_toast {
-                        this.toast("已重新扫描本机", false, cx);
+            let _ = this.update(cx, |this, cx| {
+                this.services.scanning = false;
+                match res {
+                    Ok(envs) => {
+                        this.services.envs = envs;
+                        this.services.scan_error = None;
+                        if show_toast {
+                            this.toast("已重新扫描本机", false, cx);
+                        }
                     }
-                    cx.notify();
-                }
-                Err(err) => {
-                    if show_toast {
-                        this.toast(err, true, cx);
+                    Err(err) => {
+                        this.services.scan_error = Some(err.clone());
+                        if show_toast {
+                            this.toast(err, true, cx);
+                        }
                     }
                 }
+                cx.notify();
             });
         })
         .detach();
@@ -680,32 +704,6 @@ impl Hub {
         .detach();
     }
 
-    fn set_default_model_cmd(&mut self, agent_id: String, model: Option<String>, cx: &mut Context<Self>) {
-        self.services.model_dropdown_open = None;
-        let task = invoke::<()>(cx, "set_agent_default_model", json!({ "agentId": agent_id, "model": model }));
-        cx.spawn(async move |this, cx| {
-            let res = task.await;
-            let _ = this.update(cx, |this, cx| match res {
-                Ok(()) => {
-                    this.toast("默认模型已保存", false, cx);
-                    let key = harness_key(&agent_id);
-                    let status_t = invoke::<RuntimeSnapshot>(cx, format!("{key}_status"), json!({}));
-                    cx.spawn(async move |this, cx| {
-                        if let Ok(snap) = status_t.await {
-                            let _ = this.update(cx, |this, cx| this.adopt_runtime(&agent_id, snap, cx));
-                        }
-                    })
-                    .detach();
-                }
-                Err(err) if is_desktop_only_error(&err) => {
-                    this.toast("默认模型设置将在连接进程内核心（S9）后可用", false, cx);
-                }
-                Err(err) => this.toast(err, true, cx),
-            });
-        })
-        .detach();
-    }
-
     fn save_avatar_value(&mut self, target: String, value: Option<String>, done: &'static str, cx: &mut Context<Self>) {
         self.services.open_avatar_target = None;
         let is_agent = target.starts_with("agent:");
@@ -793,28 +791,6 @@ impl Hub {
                 Ok(saved) => {
                     this.toast(format!("已改名为「{saved}」"), false, cx);
                     this.reload_agents_and_leader(cx);
-                }
-                Err(err) => this.toast(err, true, cx),
-            });
-        })
-        .detach();
-    }
-
-    fn save_leader_name(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(inp) = self.services.leader_input.clone() else { return };
-        let value = inp.read(cx).value().trim().to_string();
-        let task = invoke::<String>(cx, "leader_name", json!({ "name": value }));
-        cx.spawn_in(window, async move |this, cx| {
-            let res = task.await;
-            let _ = this.update_in(cx, |this, window, cx| match res {
-                Ok(saved) => {
-                    this.leader = saved.clone();
-                    this.services.leader_synced = saved.clone();
-                    if let Some(inp) = this.services.leader_input.clone() {
-                        inp.update(cx, |s, cx| s.set_value(saved.clone(), window, cx));
-                    }
-                    this.toast(format!("称呼已更新为「{saved}」"), false, cx);
-                    cx.notify();
                 }
                 Err(err) => this.toast(err, true, cx),
             });
@@ -1043,23 +1019,28 @@ impl Hub {
             .map(|e| e.id.clone())
             .collect();
         if ids.is_empty() {
-            return;
+            return self.toast("已安装的成员都已连接", false, cx);
         }
         self.services.connecting_all = true;
         cx.notify();
         cx.spawn(async move |this, cx| {
+            let mut connected_count = 0usize;
             for id in ids {
                 let key = harness_key(&id);
                 let Ok(task) = this.update(cx, |_, cx| invoke::<RuntimeSnapshot>(cx, format!("connect_{key}"), json!({}))) else {
                     break;
                 };
                 if let Ok(snap) = task.await {
+                    connected_count += 1;
                     let _ = this.update(cx, |this, cx| this.adopt_runtime(&id, snap, cx));
                 }
             }
             let _ = this.update(cx, |this, cx| {
                 this.services.connecting_all = false;
                 this.refresh_service_inventory(cx);
+                if connected_count > 0 {
+                    this.toast(format!("已接入 {connected_count} 位成员"), false, cx);
+                }
                 cx.notify();
             });
         })
@@ -1069,6 +1050,9 @@ impl Hub {
     fn update_all_installed(&mut self, cx: &mut Context<Self>) {
         if self.services.updating_all {
             return;
+        }
+        if self.services.envs.is_empty() && self.services.scanning {
+            return self.toast("正在扫描本机成员，请稍候…", false, cx);
         }
         let ids: Vec<String> = self
             .agents
@@ -1370,13 +1354,13 @@ impl Hub {
     fn render_service_card(
         &mut self,
         agent: &Agent,
-        narrow: bool,
         btn: Hsla,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let id = agent.id.clone();
         let companion = id == "albion-wsl";
         let managed = MANAGED_SERVICES.contains(&id.as_str());
+        let is_desktop = transport::supports_desktop_only(cx);
         let env = self.services.envs.iter().find(|e| e.id == id).cloned();
         let info = self.services.inventory.get(&id).cloned();
         let snapshot = self.runtimes.get(base_agent(&id)).cloned();
@@ -1404,6 +1388,7 @@ impl Hub {
         let aid_av = av_target.clone();
         let aid_rename = id.clone();
         let aname = agent.name.clone();
+        let card_group: SharedString = format!("svc-card-grp-{id}").into();
 
         let head = div()
             .relative()
@@ -1420,6 +1405,7 @@ impl Hub {
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 cx.stop_propagation();
                                 this.services.open_menu_agent = None;
+                                this.services.hermes_dropdown_open = false;
                                 this.services.open_avatar_target = if this.services.open_avatar_target.as_deref() == Some(aid_av.as_str()) {
                                     None
                                 } else {
@@ -1430,7 +1416,7 @@ impl Hub {
                             .child(ui::face(&face, 45., 13., 1.5)),
                     )
                     .when(av_open, |d| {
-                        d.child(div().absolute().top(px(52.)).left_0().child(self.render_avatar_picker_pop(&av_target, cx)))
+                        d.child(deferred(div().absolute().top(px(52.)).left_0().child(self.render_avatar_picker_pop(&av_target, cx))).with_priority(1))
                     }),
             )
             .child(
@@ -1488,8 +1474,10 @@ impl Hub {
                                     .justify_center()
                                     .text_size(px(13.))
                                     .text_color(rgb(0x9a97c2))
+                                    .opacity(0.)
+                                    .group_hover(card_group.clone(), |d| d.opacity(1.))
                                     .cursor_pointer()
-                                    .hover(|d| d.bg(rgba(0xffffffcc)).text_color(rgb(0x6c62a8)))
+                                    .hover(|d| d.opacity(1.).bg(rgba(0xffffffcc)).text_color(rgb(0x6c62a8)))
                                     .on_click(cx.listener(move |this, _, window, cx| {
                                         this.start_rename_agent(aid_rename.clone(), aname.clone(), window, cx);
                                     }))
@@ -1501,7 +1489,16 @@ impl Hub {
             )
             .child(div().self_start().text_size(px(12.)).text_color(rgb(0x959da8)).child(agent.location.clone()));
 
-        // 安装行
+        // 安装行：扫描还没回来时，先用 service_inventory / runtimes 已有真实版本与连接状态兜底，避免全卡死在「扫描中…」。
+        let inv_installed_ver = info.as_ref().and_then(|i| i.installed_version.as_deref()).filter(|s| !s.is_empty());
+        let rt_ver = info
+            .as_ref()
+            .and_then(|i| i.runtime_version.as_deref())
+            .or_else(|| snapshot.as_ref().and_then(|s| s.version.as_deref()))
+            .filter(|s| !s.is_empty());
+        let has_exec = info.as_ref().and_then(|i| i.executable.as_deref()).is_some()
+            || snapshot.as_ref().and_then(|s| s.executable.as_deref()).is_some();
+
         let (install_label, install_text, install_ok) = if companion {
             ("接入", "你自己的陪伴服务（OpenAI 兼容接口）".to_string(), true)
         } else if let Some(e) = &env {
@@ -1512,26 +1509,28 @@ impl Hub {
             };
             let miss = e.missing.as_deref().map(|m| format!(" · {m}")).unwrap_or_default();
             ("安装", format!("{st}{miss}"), e.installed)
+        } else if let Some(v) = inv_installed_ver {
+            ("安装", format!("已安装 · {}", v.trim_start_matches(['v', 'V'])), true)
+        } else if connection == "connected" {
+            let suffix = rt_ver
+                .map(|v| format!(" · {}", v.trim_start_matches(['v', 'V'])))
+                .unwrap_or_default();
+            ("安装", format!("已安装{suffix}"), true)
+        } else if has_exec {
+            ("安装", "已安装".into(), true)
+        } else if !self.services.scanning && self.services.scan_error.is_some() {
+            ("安装", "未检测到".into(), false)
         } else {
             ("安装", "扫描中…".into(), false)
         };
 
-        // 连接行
+        // 连接行（main.ts 2567）：连接 · 状态点 · 标签[ · 运行中] · 右侧运行版本 · 未验证版本
         let conn_label = match connection {
             "connected" => "接口已连接",
             "connecting" => "正在连接",
             _ => "未连接",
         };
-        let model_count = snapshot.as_ref().map(|s| s.models.len()).unwrap_or(0);
-        let conn_detail = format!(
-            "{conn_label}{}{}",
-            if busy { " · 运行中" } else { "" },
-            if connection == "connected" && model_count > 0 {
-                format!(" · {model_count} 个模型")
-            } else {
-                String::new()
-            }
-        );
+        let conn_detail = format!("{conn_label}{}", if busy { " · 运行中" } else { "" });
         let ver_text = service_version_text(info.as_ref(), snapshot.as_ref());
         let unverified = info.as_ref().is_some_and(|i| i.verified == Some(false));
 
@@ -1542,19 +1541,9 @@ impl Hub {
             .map(|c| c.badge.clone())
             .unwrap_or_else(|| update_state_label(info.as_ref().map(|i| i.update_state.as_str()).unwrap_or("unchecked")).to_string());
 
-        let exec_path = info
-            .as_ref()
-            .and_then(|i| i.executable.clone())
-            .or_else(|| snapshot.as_ref().and_then(|s| s.executable.clone()))
-            .or_else(|| env.as_ref().and_then(|e| e.executable.clone()));
-
+        // theme.css 478 / 1087: 去掉卡中卡白框，无背景、无边框、无水平内边距。
         let facts = div()
-            .p(px(10.))
-            .px(px(12.))
-            .rounded(px(12.))
-            .bg(rgba(0xffffff8c))
-            .border_1()
-            .border_color(rgba(0xffffffd9))
+            .py(px(4.))
             .flex()
             .flex_col()
             .gap(px(6.))
@@ -1589,6 +1578,7 @@ impl Hub {
                             .when(connection == "connected", |d| d.shadow(vec![ui::ring(rgba(0x4a9f7b24).into(), 3.0)])),
                     )
                     .child(div().flex_none().text_size(px(12.)).text_color(rgb(0x4b5373)).child(conn_detail))
+                    .child(div().flex_1().min_w_0().truncate().text_right().text_size(px(12.)).text_color(rgb(0x7f86a3)).child(ver_text))
                     .when(unverified, |d| {
                         d.child(
                             div()
@@ -1601,8 +1591,7 @@ impl Hub {
                                 .text_color(rgb(0xa06a2c))
                                 .child("未验证版本"),
                         )
-                    })
-                    .child(div().flex_1().min_w_0().truncate().text_right().text_size(px(12.)).text_color(rgb(0x7f86a3)).child(ver_text)),
+                    }),
             )
             .child(
                 div()
@@ -1611,20 +1600,10 @@ impl Hub {
                     .gap(px(8.))
                     .child(div().w(px(30.)).flex_none().text_size(px(12.)).text_color(rgb(0x7f86a3)).child("更新"))
                     .child(div().flex_1().min_w_0().truncate().text_size(px(12.)).text_color(rgb(0x4b5373)).child(update_badge)),
-            )
-            .when_some(exec_path, |d, path| {
-                d.child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(8.))
-                        .child(div().w(px(30.)).flex_none().text_size(px(12.)).text_color(rgb(0x7f86a3)).child("路径"))
-                        .child(div().flex_1().min_w_0().truncate().font_family(MONO).text_size(px(11.)).text_color(rgb(0x7f86a3)).child(path)),
-                )
-            });
+            );
 
-        // Hermes 默认 profile
-        let hermes_profile_row = (id == "hermes-win").then(|| {
+        // Hermes 默认 profile（仅桌面）
+        let hermes_profile_row = (id == "hermes-win" && is_desktop).then(|| {
             let options = self.services.hermes_profiles.as_ref().map(|p| p.options.clone()).unwrap_or_default();
             let current_sel = self.services.hermes_selected.clone();
             let open = self.services.hermes_dropdown_open;
@@ -1646,9 +1625,9 @@ impl Hub {
                                 .h(px(32.))
                                 .px(px(10.))
                                 .rounded(px(8.))
-                                .bg(rgba(0xffffffd9))
+                                .bg(rgba(0xffffff73))
                                 .border_1()
-                                .border_color(rgba(0xcdcde4cc))
+                                .border_color(rgba(LINE))
                                 .flex()
                                 .items_center()
                                 .justify_between()
@@ -1657,11 +1636,13 @@ impl Hub {
                                 .cursor_pointer()
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     cx.stop_propagation();
+                                    this.services.open_menu_agent = None;
+                                    this.services.open_avatar_target = None;
                                     this.services.hermes_dropdown_open = !this.services.hermes_dropdown_open;
                                     cx.notify();
                                 }))
                                 .child(div().min_w_0().truncate().child(display))
-                                .child(div().text_size(px(11.)).text_color(rgba(ACCENT2)).child("⌄")),
+                                .child(div().text_size(px(11.)).text_color(rgb(0x7f86a3)).child("⌄")),
                         )
                         .when(open, |d| {
                             let mut items = vec![String::new()];
@@ -1674,176 +1655,59 @@ impl Hub {
                                 items.push(current_sel.clone());
                             }
                             d.child(
-                                div()
-                                    .id("hermes-profile-menu")
-                                    .absolute()
-                                    .top(px(36.))
-                                    .left_0()
-                                    .right_0()
-                                    .max_h(px(200.))
-                                    .overflow_y_scroll()
-                                    .p(px(4.))
-                                    .rounded(px(10.))
-                                    .bg(rgba(0xfbfbfffa))
-                                    .border_1()
-                                    .border_color(rgba(0xffffffeb))
-                                    .shadow(vec![BoxShadow {
-                                        color: rgba(0x464a8233).into(),
-                                        offset: point(px(0.), px(12.)),
-                                        blur_radius: px(28.),
-                                        spread_radius: px(0.),
-                                        inset: false,
-                                    }])
-                                    .on_click(|_, _, cx| cx.stop_propagation())
-                                    .children(items.into_iter().map(|opt| {
-                                        let label = if opt.is_empty() { "Hermes 默认".into() } else { opt.clone() };
-                                        let selected = opt == current_sel;
-                                        div()
-                                            .id(SharedString::from(format!("hp-{label}")))
-                                            .px(px(8.))
-                                            .py(px(6.))
-                                            .rounded(px(6.))
-                                            .text_size(px(12.))
-                                            .text_color(if selected { rgba(INK) } else { rgb(0x4b5373) })
-                                            .when(selected, |d| d.bg(rgba(0xa598d82e)))
-                                            .cursor_pointer()
-                                            .hover(|d| d.bg(rgba(0xa598d81f)))
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                cx.stop_propagation();
-                                                this.services.hermes_selected = opt.clone();
-                                                this.services.hermes_dropdown_open = false;
-                                                cx.notify();
-                                            }))
-                                            .child(label)
-                                    })),
+                                deferred(
+                                    div()
+                                        .id("hermes-profile-menu")
+                                        .absolute()
+                                        .top(px(36.))
+                                        .left_0()
+                                        .right_0()
+                                        .max_h(px(200.))
+                                        .overflow_y_scroll()
+                                        .p(px(4.))
+                                        .rounded(px(10.))
+                                        .bg(rgba(0xfbfbfffa))
+                                        .border_1()
+                                        .border_color(rgba(0xffffffeb))
+                                        .shadow(vec![BoxShadow {
+                                            color: rgba(0x464a8233).into(),
+                                            offset: point(px(0.), px(12.)),
+                                            blur_radius: px(28.),
+                                            spread_radius: px(0.),
+                                            inset: false,
+                                        }])
+                                        .on_click(|_, _, cx| cx.stop_propagation())
+                                        .children(items.into_iter().map(|opt| {
+                                            let label = if opt.is_empty() { "Hermes 默认".into() } else { opt.clone() };
+                                            let selected = opt == current_sel;
+                                            div()
+                                                .id(SharedString::from(format!("hp-{label}")))
+                                                .px(px(8.))
+                                                .py(px(6.))
+                                                .rounded(px(6.))
+                                                .text_size(px(12.))
+                                                .text_color(if selected { rgba(INK) } else { rgb(0x4b5373) })
+                                                .when(selected, |d| d.bg(btn.opacity(0.14)))
+                                                .cursor_pointer()
+                                                .hover(|d| d.bg(rgba(0xa598d81f)))
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    cx.stop_propagation();
+                                                    this.services.hermes_selected = opt.clone();
+                                                    this.services.hermes_dropdown_open = false;
+                                                    cx.notify();
+                                                }))
+                                                .child(label)
+                                        })),
+                                )
+                                .with_priority(1),
                             )
                         }),
                 )
-                .child(chip_btn("hermes-profile-apply", "切换", false).on_click(cx.listener(|this, _, _, cx| this.save_hermes_profile(cx))))
+                .child(flat_btn("hermes-profile-apply", "切换", false).on_click(cx.listener(|this, _, _, cx| this.save_hermes_profile(cx))))
         });
 
-        // 默认模型配置（支持 set_agent_default_model 的成员且已连接）
-        let default_model_row = (DEFAULT_MODEL_AGENTS.contains(&id.as_str())
-            && connection == "connected"
-            && snapshot.as_ref().is_some_and(|s| !s.models.is_empty()))
-        .then(|| {
-            let snap = snapshot.as_ref().unwrap();
-            let cur_model = snap.default_model.clone().unwrap_or_default();
-            let cur_label = snap
-                .models
-                .iter()
-                .find(|m| m.id == cur_model)
-                .map(|m| if m.name.is_empty() { m.id.clone() } else { m.name.clone() })
-                .unwrap_or_else(|| if cur_model.is_empty() { "使用接口默认".into() } else { cur_model.clone() });
-            let open = self.services.model_dropdown_open.as_deref() == Some(id.as_str());
-            let aid_toggle = id.clone();
-            let aid_clear = id.clone();
-            let models = snap.models.clone();
-            div()
-                .relative()
-                .flex()
-                .items_center()
-                .gap(px(8.))
-                .child(div().flex_none().text_size(px(12.)).text_color(rgb(0x8a90a8)).child("默认模型"))
-                .child(
-                    div()
-                        .relative()
-                        .flex_1()
-                        .min_w_0()
-                        .child(
-                            div()
-                                .id(SharedString::from(format!("default-model-{id}")))
-                                .h(px(30.))
-                                .px(px(10.))
-                                .rounded(px(8.))
-                                .bg(rgba(0xffffffd9))
-                                .border_1()
-                                .border_color(rgba(0xcdcde4cc))
-                                .flex()
-                                .items_center()
-                                .justify_between()
-                                .text_size(px(12.))
-                                .text_color(rgb(0x4b5373))
-                                .cursor_pointer()
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    cx.stop_propagation();
-                                    this.services.model_dropdown_open = if this.services.model_dropdown_open.as_deref() == Some(aid_toggle.as_str()) {
-                                        None
-                                    } else {
-                                        Some(aid_toggle.clone())
-                                    };
-                                    cx.notify();
-                                }))
-                                .child(div().min_w_0().truncate().child(cur_label))
-                                .child(div().text_size(px(11.)).text_color(rgba(ACCENT2)).child("⌄")),
-                        )
-                        .when(open, |d| {
-                            d.child(
-                                div()
-                                    .id(SharedString::from(format!("default-model-menu-{id}")))
-                                    .absolute()
-                                    .top(px(34.))
-                                    .left_0()
-                                    .right_0()
-                                    .max_h(px(220.))
-                                    .overflow_y_scroll()
-                                    .p(px(4.))
-                                    .rounded(px(10.))
-                                    .bg(rgba(0xfbfbfffa))
-                                    .border_1()
-                                    .border_color(rgba(0xffffffeb))
-                                    .shadow(vec![BoxShadow {
-                                        color: rgba(0x464a8233).into(),
-                                        offset: point(px(0.), px(12.)),
-                                        blur_radius: px(28.),
-                                        spread_radius: px(0.),
-                                        inset: false,
-                                    }])
-                                    .on_click(|_, _, cx| cx.stop_propagation())
-                                    .child(
-                                        div()
-                                            .id(SharedString::from(format!("dm-default-{id}")))
-                                            .px(px(8.))
-                                            .py(px(6.))
-                                            .rounded(px(6.))
-                                            .text_size(px(12.))
-                                            .text_color(rgb(0x4b5373))
-                                            .cursor_pointer()
-                                            .hover(|d| d.bg(rgba(0xa598d81f)))
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                cx.stop_propagation();
-                                                this.set_default_model_cmd(aid_clear.clone(), None, cx);
-                                            }))
-                                            .child("使用接口默认"),
-                                    )
-                                    .children(models.into_iter().map(|m| {
-                                        let mid = m.id.clone();
-                                        let aid_m = id.clone();
-                                        let label = if m.name.is_empty() { m.id } else { m.name };
-                                        let selected = mid == cur_model;
-                                        div()
-                                            .id(SharedString::from(format!("dm-{aid_m}-{mid}")))
-                                            .px(px(8.))
-                                            .py(px(6.))
-                                            .rounded(px(6.))
-                                            .text_size(px(12.))
-                                            .text_color(if selected { rgba(INK) } else { rgb(0x4b5373) })
-                                            .when(selected, |d| d.bg(rgba(0xa598d82e)))
-                                            .cursor_pointer()
-                                            .hover(|d| d.bg(rgba(0xa598d81f)))
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                cx.stop_propagation();
-                                                this.set_default_model_cmd(aid_m.clone(), Some(mid.clone()), cx);
-                                            }))
-                                            .child(label)
-                                    })),
-                            )
-                        }),
-                )
-        });
-
-        // 动作按钮行（3 列对齐）
-        let show_install = !companion && env.as_ref().is_some_and(|e| !e.installed);
+        // 动作按钮行（3 列等宽，扁平无框文字按钮）
+        let show_install = !companion && env.as_ref().is_some_and(|e| !e.installed) && !install_ok;
         let btn1: AnyElement = if show_install {
             let aid = id.clone();
             primary_button(SharedString::from(format!("svc-install-{id}")), btn, "下载安装", locked)
@@ -1865,7 +1729,7 @@ impl Hub {
             let disabled = locked || connection == "connecting";
             let is_connect = connection != "connected";
             let aid = id.clone();
-            chip_btn(SharedString::from(format!("svc-conn-{id}")), label, disabled)
+            flat_btn(SharedString::from(format!("svc-conn-{id}")), label, disabled)
                 .when(!disabled, |d| {
                     d.on_click(cx.listener(move |this, _, _, cx| {
                         this.connect_or_disconnect_service(aid.clone(), is_connect, cx);
@@ -1875,7 +1739,7 @@ impl Hub {
         };
 
         let btn2: AnyElement = if companion {
-            chip_btn(SharedString::from(format!("svc-comp-{id}")), "配置陪伴", locked)
+            flat_btn(SharedString::from(format!("svc-comp-{id}")), "配置陪伴", locked)
                 .when(!locked, |d| {
                     d.on_click(cx.listener(|this, _, window, cx| this.open_companion_modal(window, cx)))
                 })
@@ -1883,7 +1747,7 @@ impl Hub {
         } else {
             let label = if pending_action.as_deref() == Some("update") { "更新中…" } else { "更新" };
             let aid = id.clone();
-            chip_btn(SharedString::from(format!("svc-upg-{id}")), label, locked)
+            flat_btn(SharedString::from(format!("svc-upg-{id}")), label, locked)
                 .when(!locked, |d| {
                     d.on_click(cx.listener(move |this, _, _, cx| this.update_service_cmd(aid.clone(), cx)))
                 })
@@ -1897,7 +1761,7 @@ impl Hub {
         let refreshing_models = self.services.busy_models.contains(&id);
         let rollback_avail = self.services.service_updates.get(&id).is_some_and(|s| s.rollback_available);
         let rollback_label = if pending_action.as_deref() == Some("rollback") { "回退中…" } else { "回退上一版" };
-        let env_installed = env.as_ref().is_some_and(|e| e.installed);
+        let env_installed = env.as_ref().is_some_and(|e| e.installed) || install_ok;
         let docs_url = env.as_ref().map(|e| e.docs.clone()).unwrap_or_default();
 
         let menu_item = |mid: String, label: &str, disabled: bool| {
@@ -1915,12 +1779,14 @@ impl Hub {
         let more_btn = div()
             .relative()
             .flex_1()
+            .min_w_0()
             .child(
-                chip_btn(SharedString::from(format!("svc-more-{id}")), if menu_open { "更多 ⌃" } else { "更多 ⌄" }, locked)
+                flat_btn(SharedString::from(format!("svc-more-{id}")), if menu_open { "更多  ⌃" } else { "更多  ⌄" }, locked)
                     .when(!locked, |d| {
                         d.on_click(cx.listener(move |this, _, _, cx| {
                             cx.stop_propagation();
                             this.services.open_avatar_target = None;
+                            this.services.hermes_dropdown_open = false;
                             this.services.open_menu_agent = if this.services.open_menu_agent.as_deref() == Some(aid_menu.as_str()) {
                                 None
                             } else {
@@ -1938,91 +1804,94 @@ impl Hub {
                 let aid_rb = id.clone();
                 let docs = docs_url.clone();
                 d.child(
-                    div()
-                        .id(SharedString::from(format!("svc-menu-pop-{id}")))
-                        .absolute()
-                        .right_0()
-                        .bottom(px(38.))
-                        .w(px(176.))
-                        .p(px(6.))
-                        .rounded(px(12.))
-                        .bg(rgba(0xfbfbfffa))
-                        .border_1()
-                        .border_color(rgba(0xffffffeb))
-                        .shadow(vec![BoxShadow {
-                            color: rgba(0x464a8233).into(),
-                            offset: point(px(0.), px(16.)),
-                            blur_radius: px(40.),
-                            spread_radius: px(0.),
-                            inset: false,
-                        }])
-                        .flex()
-                        .flex_col()
-                        .gap(px(2.))
-                        .on_click(|_, _, cx| cx.stop_propagation())
-                        .child(
-                            menu_item(format!("m-chk-{id}"), if checking { "检查中…" } else { "检查更新" }, checking || connection == "connecting")
-                                .when(!checking && connection != "connecting", |d| {
-                                    d.on_click(cx.listener(move |this, _, _, cx| {
+                    deferred(
+                        div()
+                            .id(SharedString::from(format!("svc-menu-pop-{id}")))
+                            .absolute()
+                            .right_0()
+                            .bottom(px(38.))
+                            .w(px(176.))
+                            .p(px(6.))
+                            .rounded(px(12.))
+                            .bg(rgba(0xfbfbfffa))
+                            .border_1()
+                            .border_color(rgba(0xffffffeb))
+                            .shadow(vec![BoxShadow {
+                                color: rgba(0x464a8233).into(),
+                                offset: point(px(0.), px(16.)),
+                                blur_radius: px(40.),
+                                spread_radius: px(0.),
+                                inset: false,
+                            }])
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.))
+                            .on_click(|_, _, cx| cx.stop_propagation())
+                            .child(
+                                menu_item(format!("m-chk-{id}"), if checking { "检查中…" } else { "检查更新" }, checking || connection == "connecting")
+                                    .when(!checking && connection != "connecting", |d| {
+                                        d.on_click(cx.listener(move |this, _, _, cx| {
+                                            cx.stop_propagation();
+                                            this.services.open_menu_agent = None;
+                                            this.check_service_update_cmd(aid_chk.clone(), cx);
+                                        }))
+                                    }),
+                            )
+                            .when(connection == "connected", |d| {
+                                d.child(
+                                    menu_item(format!("m-mod-{id}"), if refreshing_models { "刷新中…" } else { "刷新模型" }, refreshing_models)
+                                        .when(!refreshing_models, |d| {
+                                            d.on_click(cx.listener(move |this, _, _, cx| {
+                                                cx.stop_propagation();
+                                                this.services.open_menu_agent = None;
+                                                this.refresh_models_cmd(aid_mod.clone(), cx);
+                                            }))
+                                        }),
+                                )
+                                .child(
+                                    menu_item(format!("m-rst-{id}"), if restarting { "重启中…" } else { "重启" }, restarting)
+                                        .when(!restarting, |d| {
+                                            d.on_click(cx.listener(move |this, _, _, cx| {
+                                                cx.stop_propagation();
+                                                this.services.open_menu_agent = None;
+                                                this.restart_service_cmd(aid_rst.clone(), cx);
+                                            }))
+                                        }),
+                                )
+                            })
+                            .when(!companion, |d| {
+                                d.child(
+                                    menu_item(format!("m-setup-{id}"), "登录 / 初次配置", !env_installed)
+                                        .when(env_installed, |d| {
+                                            d.on_click(cx.listener(move |this, _, _, cx| {
+                                                cx.stop_propagation();
+                                                this.services.open_menu_agent = None;
+                                                this.setup_agent_cmd(aid_setup.clone(), cx);
+                                            }))
+                                        }),
+                                )
+                                .when(!docs.is_empty(), |d| {
+                                    d.child(menu_item(format!("m-docs-{id}"), "官方说明", false).on_click(cx.listener(move |this, _, _, cx| {
                                         cx.stop_propagation();
                                         this.services.open_menu_agent = None;
-                                        this.check_service_update_cmd(aid_chk.clone(), cx);
-                                    }))
-                                }),
-                        )
-                        .when(connection == "connected", |d| {
-                            d.child(
-                                menu_item(format!("m-mod-{id}"), if refreshing_models { "刷新中…" } else { "刷新模型" }, refreshing_models)
-                                    .when(!refreshing_models, |d| {
-                                        d.on_click(cx.listener(move |this, _, _, cx| {
-                                            cx.stop_propagation();
-                                            this.services.open_menu_agent = None;
-                                            this.refresh_models_cmd(aid_mod.clone(), cx);
-                                        }))
-                                    }),
-                            )
-                            .child(
-                                menu_item(format!("m-rst-{id}"), if restarting { "重启中…" } else { "重启" }, restarting)
-                                    .when(!restarting, |d| {
-                                        d.on_click(cx.listener(move |this, _, _, cx| {
-                                            cx.stop_propagation();
-                                            this.services.open_menu_agent = None;
-                                            this.restart_service_cmd(aid_rst.clone(), cx);
-                                        }))
-                                    }),
-                            )
-                        })
-                        .when(!companion, |d| {
-                            d.child(
-                                menu_item(format!("m-setup-{id}"), "登录 / 初次配置", !env_installed)
-                                    .when(env_installed, |d| {
-                                        d.on_click(cx.listener(move |this, _, _, cx| {
-                                            cx.stop_propagation();
-                                            this.services.open_menu_agent = None;
-                                            this.setup_agent_cmd(aid_setup.clone(), cx);
-                                        }))
-                                    }),
-                            )
-                            .when(!docs.is_empty(), |d| {
-                                d.child(menu_item(format!("m-docs-{id}"), "官方说明", false).on_click(cx.listener(move |this, _, _, cx| {
-                                    cx.stop_propagation();
-                                    this.services.open_menu_agent = None;
-                                    cx.open_url(&docs);
-                                })))
+                                        cx.open_url(&docs);
+                                    })))
+                                })
                             })
-                        })
-                        .when(managed, |d| {
-                            d.child(
-                                menu_item(format!("m-rb-{id}"), rollback_label, !rollback_avail || locked)
-                                    .when(rollback_avail && !locked, |d| {
-                                        d.on_click(cx.listener(move |this, _, _, cx| {
-                                            cx.stop_propagation();
-                                            this.services.open_menu_agent = None;
-                                            this.rollback_service_cmd(aid_rb.clone(), cx);
-                                        }))
-                                    }),
-                            )
-                        }),
+                            .when(managed, |d| {
+                                d.child(
+                                    menu_item(format!("m-rb-{id}"), rollback_label, !rollback_avail || locked)
+                                        .when(rollback_avail && !locked, |d| {
+                                            d.on_click(cx.listener(move |this, _, _, cx| {
+                                                cx.stop_propagation();
+                                                this.services.open_menu_agent = None;
+                                                this.rollback_service_cmd(aid_rb.clone(), cx);
+                                            }))
+                                        }),
+                                )
+                            }),
+                    )
+                    .with_priority(1),
                 )
             });
 
@@ -2049,23 +1918,19 @@ impl Hub {
 
         div()
             .id(SharedString::from(format!("svc-card-{id}")))
-            .w(if narrow { relative(1.0) } else { relative(0.488) })
+            .group(card_group)
+            .flex_1()
+            .min_w_0()
             .flex()
             .flex_col()
             .gap(px(12.))
             .p(px(20.))
-            .rounded(px(12.))
-            .bg(rgba(0xffffffb8))
-            .border_1()
-            .border_color(rgba(0xdde0e4e6))
+            .rounded(px(18.))
+            .bg(rgba(0xffffff4d))
             .child(head)
             .child(div().text_size(px(12.)).line_height(px(20.4)).text_color(rgb(0x8a90a8)).child(agent.role.clone()))
             .child(facts)
             .children(hermes_profile_row)
-            .children(default_model_row)
-            .when_some(check_saved, |d, chk| {
-                d.child(div().px(px(10.)).text_size(px(11.5)).text_color(rgb(0x7f86a3)).child(chk.detail))
-            })
             .when_some(managed_lines, |d, lines| {
                 d.child(
                     div()
@@ -2094,10 +1959,12 @@ impl Hub {
     pub fn services_page(&mut self, narrow: bool, window: &mut Window, cx: &mut Context<Self>) -> Div {
         self.ensure_services_loaded(window, cx);
         let btn = self.btn;
+        let is_desktop = transport::supports_desktop_only(cx);
+        let single_col = f32::from(window.viewport_size().width) <= 600.0;
 
         let header = page_header(
             narrow,
-            title_block("成员与服务", ""),
+            div().text_size(px(17.)).line_height(px(25.)).font_weight(FontWeight::SEMIBOLD).text_color(rgba(INK)).child("成员与服务"),
             div()
                 .flex()
                 .items_center()
@@ -2108,48 +1975,58 @@ impl Hub {
                             d.on_click(cx.listener(|this, _, _, cx| this.update_all_installed(cx)))
                         }),
                 )
+                .when(is_desktop, |d| {
+                    d.child(
+                        header_button("export-diag-btn", if self.services.exporting_diag { "导出中…" } else { "导出诊断" })
+                            .when(!self.services.exporting_diag, |d| {
+                                d.on_click(cx.listener(|this, _, _, cx| this.export_diagnostics_cmd(cx)))
+                            }),
+                    )
+                })
                 .child(
-                    header_button("export-diag-btn", if self.services.exporting_diag { "导出中…" } else { "导出诊断" })
-                        .when(!self.services.exporting_diag, |d| {
-                            d.on_click(cx.listener(|this, _, _, cx| this.export_diagnostics_cmd(cx)))
-                        }),
-                )
-                .child(
-                    header_button("back-to-chat-btn", "返回会话")
+                    div()
+                        .id("back-to-chat-btn")
+                        .h(px(32.))
+                        .px(px(12.))
+                        .rounded(px(8.))
+                        .flex()
+                        .items_center()
+                        .gap(px(6.))
+                        .text_size(px(11.))
+                        .text_color(rgb(0x5d6788))
+                        .cursor_pointer()
+                        .hover(|d| d.bg(rgba(0xffffff8c)))
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.screen = Screen::Chat;
                             cx.notify();
-                        })),
+                        }))
+                        .child(icon("chat", 14., rgb(0x5d6788)))
+                        .child("返回会话"),
                 ),
         );
 
-        // 1. 接入成员横幅
+        // 1. 接入成员横幅（.setup-center）
         let ready = self.services.envs.iter().filter(|e| e.installed).count();
         let total = self.services.envs.len();
         let auto_on = auto_connect_enabled();
         let setup_headline = if total > 0 {
             format!("本机找到 {ready}/{total} 位成员")
+        } else if self.services.scan_error.is_some() && !self.services.scanning {
+            "本机成员扫描暂不可用".into()
         } else {
             "正在扫描本机…".into()
         };
         let setup_banner = div()
+            .mb(px(26.))
             .flex()
             .items_center()
             .justify_between()
             .flex_wrap()
             .gap(px(18.))
-            .p(px(20.))
+            .py(px(18.))
+            .px(px(20.))
             .rounded(px(18.))
-            .bg(rgba(0xece8fccc))
-            .border_1()
-            .border_color(rgba(0xffffffe6))
-            .shadow(vec![BoxShadow {
-                color: rgba(0x5a60961a).into(),
-                offset: point(px(0.), px(10.)),
-                blur_radius: px(30.),
-                spread_radius: px(0.),
-                inset: false,
-            }])
+            .bg(rgba(0xffffff4d))
             .child(
                 div()
                     .flex_1()
@@ -2182,11 +2059,10 @@ impl Hub {
                             }))
                             .child(
                                 div()
-                                    .size(px(15.))
-                                    .rounded(px(4.))
-                                    .border_1()
-                                    .border_color(if auto_on { rgba(ACCENT2) } else { rgb(0x9ca4b2) })
-                                    .bg(if auto_on { rgba(ACCENT2) } else { rgba(0xffffffcc) })
+                                    .size(px(16.))
+                                    .rounded(px(5.))
+                                    .when(auto_on, |d| d.bg(btn))
+                                    .when(!auto_on, |d| d.bg(rgba(0xffffffb3)).border_1().border_color(rgba(0xa598d899)))
                                     .flex()
                                     .items_center()
                                     .justify_center()
@@ -2194,7 +2070,12 @@ impl Hub {
                             )
                             .child("启动时自动接入"),
                     )
-                    .child(chip_btn("setup-rescan", "重新扫描", false).on_click(cx.listener(|this, _, _, cx| this.scan_agents_cmd(true, cx))))
+                    .child(
+                        flat_btn("setup-rescan", if self.services.scanning { "扫描中…" } else { "重新扫描" }, self.services.scanning)
+                            .when(!self.services.scanning, |d| {
+                                d.on_click(cx.listener(|this, _, _, cx| this.scan_agents_cmd(true, cx)))
+                            }),
+                    )
                     .child(
                         primary_button(
                             "setup-connect-all",
@@ -2210,20 +2091,19 @@ impl Hub {
                     ),
             );
 
-        // 2. 通用设置：你的头像 + Leader 称呼 + 默认工作文件夹
-        let user_face = ui::face_of(self.own.user.as_deref(), "你");
+        // 2. 你的头像（.self-avatar-row）
+        let user_face = ui::face_of(self.own.user.as_deref().or(Some("color:#7f86a3")), "你");
         let user_av_open = self.services.open_avatar_target.as_deref() == Some("user");
         let self_avatar_row = div()
             .relative()
+            .mb(px(18.))
             .flex()
             .items_center()
             .gap(px(14.))
             .px(px(18.))
             .py(px(14.))
             .rounded(px(18.))
-            .bg(rgba(0xffffff8c))
-            .border_1()
-            .border_color(rgba(0xffffff99))
+            .bg(rgba(0xffffff4d))
             .child(
                 div()
                     .relative()
@@ -2234,6 +2114,7 @@ impl Hub {
                             .on_click(cx.listener(|this, _, _, cx| {
                                 cx.stop_propagation();
                                 this.services.open_menu_agent = None;
+                                this.services.hermes_dropdown_open = false;
                                 this.services.open_avatar_target = if this.services.open_avatar_target.as_deref() == Some("user") {
                                     None
                                 } else {
@@ -2244,7 +2125,7 @@ impl Hub {
                             .child(ui::face(&user_face, 45., 13., 1.5)),
                     )
                     .when(user_av_open, |d| {
-                        d.child(div().absolute().top(px(52.)).left_0().child(self.render_avatar_picker_pop("user", cx)))
+                        d.child(deferred(div().absolute().top(px(52.)).left_0().child(self.render_avatar_picker_pop("user", cx))).with_priority(1))
                     }),
             )
             .child(
@@ -2258,33 +2139,9 @@ impl Hub {
                     .child(div().text_size(px(12.)).text_color(rgb(0x7f86a3)).child("在私聊、群聊和项目里代表你")),
             );
 
-        let leader_row = div()
-            .flex()
-            .items_center()
-            .flex_wrap()
-            .gap(px(14.))
-            .px(px(18.))
-            .py(px(14.))
-            .rounded(px(18.))
-            .bg(rgba(0xffffff8c))
-            .border_1()
-            .border_color(rgba(0xffffff99))
-            .child(
-                div()
-                    .flex_1()
-                    .min_w(px(200.))
-                    .flex()
-                    .flex_col()
-                    .gap(px(2.))
-                    .child(div().text_size(px(14.)).font_weight(FontWeight::SEMIBOLD).text_color(rgba(INK)).child("协调者称呼"))
-                    .child(div().text_size(px(12.)).text_color(rgb(0x7f86a3)).child("所有项目通用；清空恢复默认 Leader")),
-            )
-            .when_some(self.services.leader_input.as_ref(), |d, inp| {
-                d.child(div().w(px(200.)).child(Input::new(inp).text_size(px(12.))))
-            })
-            .child(chip_btn("leader-save-btn", "保存", false).on_click(cx.listener(|this, _, window, cx| this.save_leader_name(window, cx))));
-
+        // 3. 默认工作文件夹（.self-avatar-row.workspace-row）
         let workspace_row = div()
+            .mb(px(18.))
             .flex()
             .items_center()
             .flex_wrap()
@@ -2292,70 +2149,79 @@ impl Hub {
             .px(px(18.))
             .py(px(14.))
             .rounded(px(18.))
-            .bg(rgba(0xffffff8c))
-            .border_1()
-            .border_color(rgba(0xffffff99))
+            .bg(rgba(0xffffff4d))
             .child(
                 div()
                     .flex_1()
-                    .min_w(px(220.))
+                    .min_w(px(200.))
                     .flex()
                     .flex_col()
                     .gap(px(2.))
                     .child(div().text_size(px(14.)).font_weight(FontWeight::SEMIBOLD).text_color(rgba(INK)).child("默认工作文件夹"))
-                    .child(div().text_size(px(12.)).text_color(rgb(0x7f86a3)).child("私聊没单独指定文件夹时，各成员各会话在这里分开建子文件夹；留空用同席数据目录")),
+                    .child(div().text_size(px(12.)).line_height(px(19.)).text_color(rgb(0x7f86a3)).child("私聊没单独指定文件夹时，各成员各会话在这里分开建子文件夹；留空用同席数据目录")),
             )
             .when_some(self.services.workspace_input.as_ref(), |d, inp| {
-                d.child(div().w(px(240.)).child(Input::new(inp).text_size(px(12.))))
+                d.child(
+                    div()
+                        .w(px(220.))
+                        .h(px(36.))
+                        .px(px(10.))
+                        .rounded(px(8.))
+                        .bg(rgba(0xffffff73))
+                        .border_1()
+                        .border_color(rgba(LINE))
+                        .flex()
+                        .items_center()
+                        .child(div().flex_1().min_w_0().child(Input::new(inp).appearance(false).text_size(px(12.)))),
+                )
             })
-            .child(chip_btn("workspace-pick-btn", "选择文件夹", false).on_click(cx.listener(|this, _, window, cx| this.pick_default_workspace(window, cx))))
-            .child(chip_btn("workspace-save-btn", "保存", false).on_click(cx.listener(|this, _, _, cx| this.save_default_workspace(cx))));
+            .when(is_desktop, |d| {
+                d.child(flat_btn("workspace-pick-btn", "选择…", false).on_click(cx.listener(|this, _, window, cx| this.pick_default_workspace(window, cx))))
+            })
+            .child(flat_btn("workspace-save-btn", "保存", false).on_click(cx.listener(|this, _, _, cx| this.save_default_workspace(cx))));
 
-        // 3. 成员与服务卡片网格
+        // 4. 成员与服务卡片网格（.service-grid：宽屏 2 列等宽等高 gap 16，≤600px 单列）
         let agents = self.agents.clone();
         let cards: Vec<AnyElement> = agents
             .iter()
-            .map(|a| self.render_service_card(a, narrow, btn, cx))
+            .map(|a| self.render_service_card(a, btn, cx))
             .collect();
-        let service_grid = div().flex().flex_wrap().gap(px(16.)).children(cards);
+        let service_grid = if single_col {
+            div().flex().flex_col().gap(px(16.)).children(cards)
+        } else {
+            let mut rows = Vec::new();
+            let mut iter = cards.into_iter();
+            loop {
+                let first = iter.next();
+                let Some(c1) = first else { break };
+                let second = iter.next();
+                rows.push(
+                    div()
+                        .w_full()
+                        .flex()
+                        .items_stretch()
+                        .gap(px(16.))
+                        .child(c1)
+                        .child(second.unwrap_or_else(|| div().flex_1().min_w_0().into_any_element())),
+                );
+            }
+            div().flex().flex_col().gap(px(16.)).children(rows)
+        };
 
-        // 4. 主题与背景区块
-        let theme_body = self.theme_picker_body(false, cx);
-        let theme_section = div()
-            .p(px(20.))
-            .rounded(px(18.))
-            .bg(rgba(0xffffff8c))
-            .border_1()
-            .border_color(rgba(0xffffffcc))
-            .flex()
-            .flex_col()
-            .gap(px(12.))
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(9.))
-                    .child(icon("palette", 16., rgb(0x6c6aa8)))
-                    .child(div().text_size(px(14.)).font_weight(FontWeight::SEMIBOLD).text_color(rgba(INK)).child("主题与背景"))
-                    .child(div().ml_auto().text_size(px(12.)).text_color(rgb(0x7f86a3)).child("点一下立即生效")),
-            )
-            .child(theme_body);
+        // 5. 远程访问区块（仅桌面）
+        let remote_card = is_desktop.then(|| self.render_remote_gateway_card(cx));
 
-        // 5. 远程访问区块
-        let remote_card = self.render_remote_gateway_card(cx);
-
-        // 6. 本地数据与应用更新区块
+        // 6. 独立的本地数据（.storage-card）
         let db_path = if self.info.database_path.is_empty() {
             "本机数据目录（同席 Core）".into()
         } else {
             self.info.database_path.clone()
         };
         let storage_card = div()
+            .mt(px(24.))
             .p(px(19.))
-            .rounded(px(12.))
-            .bg(rgba(0xf5f5f6cc))
-            .border_1()
-            .border_color(rgba(0xe0e2e5cc))
+            .rounded(px(18.))
+            .bg(rgba(0xffffff4d))
             .flex()
             .flex_col()
             .gap(px(8.))
@@ -2364,19 +2230,9 @@ impl Hub {
                     .flex()
                     .items_center()
                     .gap(px(9.))
-                    .child(icon("settings", 16., rgb(0x727d8c)))
+                    .child(icon("settings", 15., rgb(0x727d8c)))
                     .child(div().text_size(px(12.)).font_weight(FontWeight::MEDIUM).text_color(rgb(0x4b5373)).child("独立的本地数据"))
-                    .child(div().ml_auto().text_size(px(11.)).text_color(rgb(0x7f86a3)).child(format!("v{}", self.info.version)))
-                    .child(
-                        chip_btn(
-                            "check-app-update-btn",
-                            if self.services.checking_app_update { "检查中…" } else { "检查应用更新" },
-                            self.services.checking_app_update,
-                        )
-                        .when(!self.services.checking_app_update, |d| {
-                            d.on_click(cx.listener(|this, _, _, cx| this.check_app_update_cmd(cx)))
-                        }),
-                    ),
+                    .child(div().ml_auto().text_size(px(11.)).text_color(rgb(0x7f86a3)).child(format!("v{}", self.info.version))),
             )
             .child(div().text_size(px(11.5)).text_color(rgb(0x7f86a3)).child("会话与消息草稿保存到本机，现有 agent 的配置与服务不受影响。"))
             .child(div().font_family(MONO).text_size(px(11.)).text_color(rgb(0x838c99)).child(db_path));
@@ -2398,8 +2254,7 @@ impl Hub {
                     .on_click(cx.listener(|this, _, _, cx| {
                         let changed = this.services.open_menu_agent.take().is_some()
                             || this.services.open_avatar_target.take().is_some()
-                            || this.services.hermes_dropdown_open
-                            || this.services.model_dropdown_open.take().is_some();
+                            || this.services.hermes_dropdown_open;
                         this.services.hermes_dropdown_open = false;
                         if changed {
                             cx.notify();
@@ -2422,14 +2277,11 @@ impl Hub {
                                     .mx_auto()
                                     .flex()
                                     .flex_col()
-                                    .gap(px(16.))
                                     .child(setup_banner)
                                     .child(self_avatar_row)
-                                    .child(leader_row)
                                     .child(workspace_row)
                                     .child(service_grid)
-                                    .child(theme_section)
-                                    .child(remote_card)
+                                    .children(remote_card)
                                     .child(storage_card),
                             ),
                     ),
@@ -2437,6 +2289,7 @@ impl Hub {
     }
 
     fn render_remote_gateway_card(&self, cx: &mut Context<Self>) -> AnyElement {
+        let btn = self.btn;
         let desktop_only = self.services.remote_gateway_desktop_only;
         let missing = self.services.remote_gateway_missing;
         let status = self.services.remote_gateway.as_ref();
@@ -2445,7 +2298,7 @@ impl Hub {
         let toggle_disabled = desktop_only || status.is_none() || self.services.remote_busy;
 
         let (status_text, is_error) = if desktop_only {
-            ("连接进程内核心（S9）后可用 · 当前通过开发期网关运行，网关开关与令牌仅在桌面核心进程内启用".into(), false)
+            ("远程访问网关仅在桌面核心进程内启用".into(), false)
         } else if let Some(st) = status {
             if let Some(err) = &st.error {
                 (err.clone(), true)
@@ -2466,11 +2319,10 @@ impl Hub {
         };
 
         div()
+            .mt(px(24.))
             .p(px(19.))
-            .rounded(px(12.))
-            .bg(rgba(0xf5f5f6cc))
-            .border_1()
-            .border_color(rgba(0xe0e2e5cc))
+            .rounded(px(18.))
+            .bg(rgba(0xffffff4d))
             .flex()
             .flex_col()
             .gap(px(10.))
@@ -2479,7 +2331,7 @@ impl Hub {
                     .flex()
                     .items_center()
                     .gap(px(9.))
-                    .child(icon("panel", 16., rgb(0x727d8c)))
+                    .child(icon("panel", 15., rgb(0x727d8c)))
                     .child(div().text_size(px(12.)).font_weight(FontWeight::MEDIUM).text_color(rgb(0x4b5373)).child("远程访问"))
                     .child(
                         div()
@@ -2498,11 +2350,10 @@ impl Hub {
                             })
                             .child(
                                 div()
-                                    .size(px(15.))
-                                    .rounded(px(4.))
-                                    .border_1()
-                                    .border_color(if enabled { rgba(ACCENT2) } else { rgb(0x9ca4b2) })
-                                    .bg(if enabled { rgba(ACCENT2) } else { rgba(0xffffffcc) })
+                                    .size(px(16.))
+                                    .rounded(px(5.))
+                                    .when(enabled, |d| d.bg(btn))
+                                    .when(!enabled, |d| d.bg(rgba(0xffffffb3)).border_1().border_color(rgba(0xa598d899)))
                                     .flex()
                                     .items_center()
                                     .justify_center()
@@ -2526,7 +2377,7 @@ impl Hub {
                         .flex()
                         .items_center()
                         .gap(px(8.))
-                        .child(chip_btn("remote-copy-btn", "复制访问地址", false).on_click(cx.listener(move |this, _, _, cx| {
+                        .child(flat_btn("remote-copy-btn", "复制访问地址", false).on_click(cx.listener(move |this, _, _, cx| {
                             if let Some(u) = &url {
                                 cx.write_to_clipboard(ClipboardItem::new_string(u.clone()));
                                 this.toast("访问地址已复制，发到手机浏览器打开", false, cx);
@@ -2535,7 +2386,7 @@ impl Hub {
                             }
                         })))
                         .child(
-                            chip_btn(
+                            flat_btn(
                                 "remote-reset-btn",
                                 if reset_armed { "确认重置令牌？" } else { "重置令牌" },
                                 busy,

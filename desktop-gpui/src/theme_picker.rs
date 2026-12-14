@@ -21,7 +21,7 @@ use crate::{
     prefs,
     transport::invoke,
     types::Background,
-    ui::{self, primary_button, text_button, ACCENT2, INK, LINE},
+    ui::{self, primary_button, text_button, INK, LINE},
     Hub,
 };
 
@@ -631,7 +631,7 @@ impl Hub {
                         .round();
                     if is_veil {
                         let id_cur = this.theme_id.clone();
-                        this.apply_theme_choice(ThemeChoice { id: id_cur, veil: val }, true, cx);
+                        this.apply_theme_choice(ThemeChoice { id: id_cur, veil: val }, false, cx);
                     } else if let Some(cid) = this.theme_id.strip_prefix("custom:").map(str::to_string) {
                         if let Some(bg) = this.theme_picker.custom.iter_mut().find(|b| b.id == cid) {
                             bg.focus = Some(val as f64);
@@ -644,7 +644,11 @@ impl Hub {
                 MouseButton::Left,
                 cx.listener(move |this, _, _, cx| {
                     if is_veil {
-                        this.theme_picker.dragging_veil = false;
+                        if this.theme_picker.dragging_veil {
+                            this.theme_picker.dragging_veil = false;
+                            let choice = ThemeChoice { id: this.theme_id.clone(), veil: this.theme_veil };
+                            save_choice(&choice);
+                        }
                     } else if this.theme_picker.dragging_focus {
                         this.theme_picker.dragging_focus = false;
                         if let Some(cid) = this.theme_id.strip_prefix("custom:").map(str::to_string) {
@@ -741,18 +745,17 @@ impl Hub {
             cards.push(
                 div()
                     .id(SharedString::from(format!("theme-builtin-{}", theme.id)))
-                    .w(px(116.))
+                    .flex_1()
+                    .min_w_0()
                     .flex()
                     .flex_col()
                     .gap(px(6.))
                     .p(px(6.))
                     .rounded(px(12.))
-                    .bg(if selected { rgba(0xffffffe6) } else { rgba(0xffffff8c) })
-                    .border_1()
-                    .border_color(if selected { rgba(ACCENT2) } else { rgba(0xffffffe6) })
-                    .when(selected, |d| d.shadow(vec![ui::ring(rgba(ACCENT2).into(), 1.5)]))
+                    .bg(if selected { btn.opacity(0.14) } else { rgba(0x00000000).into() })
+                    .when(selected, |d| d.shadow(vec![ui::ring(btn, 1.5)]))
                     .cursor_pointer()
-                    .hover(|d| d.bg(rgba(0xffffffcc)))
+                    .hover(|d| d.bg(if selected { btn.opacity(0.18) } else { rgba(0xffffff80).into() }))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         let veil = this.theme_veil;
                         this.apply_theme_choice(ThemeChoice { id: tid.clone(), veil }, true, cx);
@@ -805,18 +808,17 @@ impl Hub {
             cards.push(
                 div()
                     .id(SharedString::from(format!("theme-custom-{raw_id}")))
-                    .w(px(116.))
+                    .flex_1()
+                    .min_w_0()
                     .flex()
                     .flex_col()
                     .gap(px(6.))
                     .p(px(6.))
                     .rounded(px(12.))
-                    .bg(if selected { rgba(0xffffffe6) } else { rgba(0xffffff8c) })
-                    .border_1()
-                    .border_color(if selected { rgba(ACCENT2) } else { rgba(0xffffffe6) })
-                    .when(selected, |d| d.shadow(vec![ui::ring(rgba(ACCENT2).into(), 1.5)]))
+                    .bg(if selected { btn.opacity(0.14) } else { rgba(0x00000000).into() })
+                    .when(selected, |d| d.shadow(vec![ui::ring(btn, 1.5)]))
                     .cursor_pointer()
-                    .hover(|d| d.bg(rgba(0xffffffcc)))
+                    .hover(|d| d.bg(if selected { btn.opacity(0.18) } else { rgba(0xffffff80).into() }))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         let veil = this.theme_veil;
                         this.apply_theme_choice(ThemeChoice { id: full_id.clone(), veil }, true, cx);
@@ -827,7 +829,7 @@ impl Hub {
                             .flex()
                             .items_center()
                             .justify_between()
-                            .gap(px(4.))
+                            .gap(px(2.))
                             .px(px(2.))
                             .pb(px(2.))
                             .child(div().min_w_0().flex_1().truncate().text_size(px(12.)).text_color(rgb(0x4b5373)).child(item.name))
@@ -836,20 +838,17 @@ impl Hub {
                                     .flex_none()
                                     .flex()
                                     .items_center()
-                                    .gap(px(3.))
+                                    .gap(px(0.))
                                     .child(
                                         div()
                                             .id(SharedString::from(format!("theme-mode-{raw_id_mode}")))
-                                            .px(px(5.))
+                                            .px(px(4.))
                                             .py(px(1.))
                                             .rounded(px(6.))
-                                            .bg(rgba(0xffffffcc))
-                                            .border_1()
-                                            .border_color(rgba(0xa598d859))
                                             .text_size(px(10.5))
                                             .text_color(rgb(0x6c62a8))
                                             .cursor_pointer()
-                                            .hover(|d| d.bg(white()))
+                                            .hover(|d| d.bg(rgba(0xffffffcc)))
                                             .on_click(cx.listener(move |this, _, _, cx| {
                                                 cx.stop_propagation();
                                                 this.toggle_background_mode(raw_id_mode.clone(), next_mode, cx);
@@ -859,12 +858,9 @@ impl Hub {
                                     .child(
                                         div()
                                             .id(SharedString::from(format!("theme-rm-{raw_id_del}")))
-                                            .px(px(5.))
+                                            .px(px(4.))
                                             .py(px(1.))
                                             .rounded(px(6.))
-                                            .bg(rgba(0xffffffcc))
-                                            .border_1()
-                                            .border_color(rgba(0xa598d859))
                                             .text_size(px(10.5))
                                             .text_color(rgb(0xad6659))
                                             .cursor_pointer()
@@ -886,16 +882,14 @@ impl Hub {
         cards.push(
             div()
                 .id("theme-import-btn")
-                .w(px(116.))
+                .flex_1()
+                .min_w_0()
                 .flex()
                 .flex_col()
                 .gap(px(6.))
                 .p(px(6.))
                 .rounded(px(12.))
-                .bg(rgba(0xffffff8c))
-                .border_1()
-                .border_color(rgba(0xffffffe6))
-                .when(!importing, |d| d.cursor_pointer().hover(|d| d.bg(rgba(0xffffffd8))))
+                .when(!importing, |d| d.cursor_pointer().hover(|d| d.bg(rgba(0xffffff80))))
                 .when(importing, |d| d.opacity(0.6))
                 .on_click(cx.listener(|this, _, _, cx| this.import_background_files(cx)))
                 .child(
@@ -998,17 +992,12 @@ impl Hub {
             .pt(px(12.))
             .border_t_1()
             .border_color(rgba(LINE))
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(8.))
-                    .child(div().size(px(14.)).rounded_full().bg(btn).border_1().border_color(rgba(0xffffffe6)))
-                    .child(div().text_size(px(12.)).text_color(rgb(0x7f86a3)).child("内置背景不含任何人物，按钮强调色随当前背景自动取色")),
-            )
+            .child(div().text_size(px(12.)).text_color(rgb(0x7f86a3)).child("内置背景不含任何人物，适合所有人"))
             .when(in_modal, |d| {
                 d.child(
                     primary_button("theme-done-btn", btn, "完成", false)
+                        .h(px(34.))
+                        .rounded(px(8.))
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.theme_picker.modal_open = false;
                             cx.notify();
@@ -1025,10 +1014,30 @@ impl Hub {
                 )
             });
 
+        let mut rows: Vec<AnyElement> = Vec::new();
+        let mut iter = cards.into_iter();
+        loop {
+            let chunk: Vec<AnyElement> = iter.by_ref().take(5).collect();
+            if chunk.is_empty() {
+                break;
+            }
+            let missing = 5usize.saturating_sub(chunk.len());
+            rows.push(
+                div()
+                    .w_full()
+                    .flex()
+                    .items_stretch()
+                    .gap(px(10.))
+                    .children(chunk)
+                    .children((0..missing).map(|_| div().flex_1().min_w_0().into_any_element()))
+                    .into_any_element(),
+            );
+        }
+
         div()
             .flex()
             .flex_col()
-            .child(div().flex().flex_wrap().gap(px(10.)).children(cards))
+            .child(div().flex().flex_col().gap(px(10.)).children(rows))
             .child(veil_row)
             .children(focus_row)
             .child(accent_row)
