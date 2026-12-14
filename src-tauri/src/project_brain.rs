@@ -1791,12 +1791,12 @@ pub fn preamble(db: &Path, conversation_id: &str) -> Option<Option<String>> {
         .map(|text| format!("
 
 ## 上一轮的交接
-这是新会话。下面是你上一轮做完时写的交接，照着接上：
+这是新会话，以下为上一轮交接内容，请据此继续推进：
 
 {}", tail(text.trim(), RESULT_LIMIT)))
         .unwrap_or_default();
     let cut = if native.is_empty() && metadata(&connection, &format!("brain_cut:{conversation_id}")).is_some() {
-        "\n\n## 上一轮被打断\n上一轮做到一半断了（多半是额度用完），没来得及写交接，上面的交接可能是更早的。先用 hub_plan、hub_team 看计划和还在外面的活，再看群里最近的消息，弄清做到哪再接着做；这一轮做完照常写交接。"
+        "\n\n## 上一轮被打断\n上一轮意外中断（通常因额度耗尽），未能更新交接，上述交接文件可能并非最新状态。请先通过 hub_plan、hub_team 查看计划进度与在途任务，并结合项目群近期消息确认当前状态后继续执行；本轮结束后照常更新交接。"
     } else {
         ""
     };
@@ -1896,7 +1896,7 @@ fn key_points(reply: &str) -> String {
 
 // ---------- 主程序这一侧：投递线程 ----------
 
-const WRAP_UP: &str = "【同席】用户要中断这轮协作（点了停止，或正在关闭同席）。不要再派活，也不要接着做手上的事：现在就把 .tongxi/交接.md 整份覆盖写好。这轮没做完也写：在做哪件事、做到哪、还在外面没交回的任务（编号、交给谁、做什么）、下一步，并注明是被用户中断的，恢复后先看用户在群里说了什么再接着做。写完就结束这一回合，不用发进度报告。";
+const WRAP_UP: &str = "【同席】用户请求中断本轮协作（点击停止或正在关闭同席）。请停止新任务委派及当前执行，立即整份覆盖更新 .tongxi/交接.md：记录当前事项与进度、未交回任务（编号、执行成员、任务内容）及下一步安排，注明本次为「用户中断」，并提示恢复后先查阅项目群最新消息。完成后直接结束本回合，无需发送进度报告。";
 
 pub struct Courier {
     events: Arc<crate::events::EventBus>,
@@ -2355,7 +2355,7 @@ impl Courier {
                 let cwd = job.worktree.clone().unwrap_or(root);
                 let mut content = format!("【主脑派活】任务 {}\n工作目录：{cwd}\n", short(&job.id));
                 if let Some(branch) = &job.branch {
-                    content.push_str(&format!("这是你自己的工作树，分支 {branch}（从项目当前 HEAD 开出），只在这里改、提交到这个分支（提交不了也没关系，合并时同席替你提交）。\n"));
+                    content.push_str(&format!("所属工作树分支：{branch}（自项目当前 HEAD 检出），仅在此工作树内修改并提交至该分支（若受限于权限无法提交，合并时由同席代为提交）。\n"));
                 }
                 if tier != "full" {
                     content.push_str(&format!("项目权限档：{}\n", tier_note(tier)));
