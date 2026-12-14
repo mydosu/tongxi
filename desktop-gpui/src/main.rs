@@ -348,6 +348,8 @@ pub struct Hub {
     questions_fetched: Option<(String, Instant)>,
     /// 已移交外部 CLI 的 (conversation_id, base_agent_id) 集合（G-003）。
     pub cli_handoffs: HashSet<(String, String)>,
+    /// 私聊 / 成员会话的右键菜单、作答弹窗、收回确认（G-001 / G-003 / G-015），Esc 先关它们。
+    pub chat_overlay: chat::OverlayState,
     /// 并发防乱序世代号与搜索防抖序号（G-004 / G-009）。
     pub list_generation: u64,
     pub detail_generation: u64,
@@ -464,6 +466,7 @@ impl Hub {
             team: None, chat: None, discussions_latest: None,
             pending_questions: Vec::new(), noticed_questions: HashSet::new(), question_poll_busy: false, question_poll_started: false, questions_fetched: None,
             cli_handoffs: HashSet::new(),
+            chat_overlay: Default::default(),
             list_generation: 0, detail_generation: 0, search_debounce_seq: 0,
             discussion_revision: 0, last_final_runs: HashMap::new(), last_final_seeded: HashSet::new(), project_chat_refresh_stamp: HashMap::new(),
             update_timer_started: false,
@@ -1612,6 +1615,7 @@ impl Hub {
             }
             EscAction::CloseTransientMenu => {
                 self.close_context_menu(cx);
+                self.chat_overlay.clear();
                 self.services.open_menu_agent = None;
                 self.services.open_avatar_target = None;
                 self.services.hermes_dropdown_open = false;
@@ -1667,6 +1671,7 @@ impl Hub {
     fn escape_snapshot(&self) -> EscapeSnapshot {
         let inline_renaming = self.renaming_conv.is_some() || self.services.renaming_agent.is_some();
         let transient_menu_open = self.dialogs.context_menu.is_some()
+            || self.chat_overlay.any()
             || self.services.open_menu_agent.is_some()
             || self.services.open_avatar_target.is_some()
             || self.services.hermes_dropdown_open

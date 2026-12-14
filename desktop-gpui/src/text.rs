@@ -43,6 +43,8 @@ impl Paragraph {
     }
     pub fn weight(mut self, weight: FontWeight) -> Self { self.weight = weight; self }
     pub fn code_bg(mut self, rgba: u32) -> Self { self.code_bg = rgba; self }
+    /// 行内的一小块（按内容宽、不折行）：本机文件链接要和文字同行时，文字切成小块摆进 flex-wrap 里。
+    pub fn inline(spans: Vec<Span>, size: f32, line_height: f32, color: Hsla) -> Self { let mut p = Self::new(spans, size, line_height, color); p.block = false; p }
     /// 带字间距的短标签（侧栏「AGENT HUB」「最近会话」、品牌字）：按内容宽，不折行。
     pub fn letters(text: &str, size: f32, line_height: f32, spacing: f32, weight: FontWeight, colors: Vec<Hsla>) -> Self {
         Self { spans: Rc::new(vec![Span { text: text.into(), kind: Kind::Plain }]), size, line_height, spacing, weight, colors: Rc::new(colors), block: false, code_bg: CODE_BG }

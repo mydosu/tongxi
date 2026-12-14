@@ -321,21 +321,45 @@ pub fn render(blocks: &[Block], id: u64, size: f32, line: f32, color: Hsla) -> D
     render_styled(blocks, id, size, line, color, Style::MEMBER, None)
 }
 
-/// 几行拼成一段；有本机链接就把链接拆出来竖着排（shortcut: 链接前后的文字各占一行，不和链接并排）。
+/// 文字按能断行的位置切成小块（中日文按字、英文按词、标点避头尾），拼回来等于原文。
+pub fn flow_tokens(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut prev: Option<char> = None;
+    for c in text.chars() {
+        if prev.is_some_and(|p| crate::text::can_break(p, c)) { out.push(std::mem::take(&mut cur)); }
+        cur.push(c);
+        prev = Some(c);
+    }
+    if !cur.is_empty() { out.push(cur); }
+    out
+}
+
+/// 几行拼成一段；有本机链接的行按网页那样同行排：文字切成小块、文件钮夹在中间，一起 flex-wrap；图片独占一行。
 fn inline_lines(lines: &[String], size: f32, line: f32, color: Hsla, style: &Style, id: u64, links: Option<&mut Links>) -> AnyElement {
     let rich_of = |ls: &[String]| rich(ls, size, line, color).code_bg(style.code_bg);
     let Some(links) = links.filter(|_| lines.iter().any(|l| l.contains("](") && !local_links(l).is_empty())) else { return rich_of(lines).into_any_element() };
-    let mut col = div().flex().flex_col().items_start().w_full();
+    let mut col = div().flex().flex_col().w_full();
     for (li, l) in lines.iter().enumerate() {
+        if local_links(l).is_empty() { col = col.child(rich_of(std::slice::from_ref(l))); continue; }
+        let mut row = div().flex().flex_wrap().items_center().w_full();
         for (si, seg) in line_segs(l).into_iter().enumerate() {
             let ix = li * 64 + si;
-            let el = match seg {
-                Seg::Text(t) if t.trim().is_empty() => None,
-                Seg::Text(t) => Some(div().w_full().child(rich_of(&[t])).into_any_element()),
-                Seg::Link(k) => Some(link_element(&k, id, ix, &links.hub, links.cx)),
-            };
-            if let Some(el) = el { col = col.child(el); }
+            match seg {
+                Seg::Text(t) => for (pi, (piece, kind)) in spans(&t).into_iter().enumerate() {
+                    let kind = match kind { Span::Plain => Kind::Plain, Span::Bold => Kind::Bold, Span::Code => Kind::Code };
+                    for tok in flow_tokens(&piece) {
+                        let gap = if tok.ends_with(' ') { size * 0.28 } else { 0. };
+                        let p = Paragraph::inline(vec![TextSpan { text: tok, kind }], size, line, color).code_bg(style.code_bg);
+                        row = row.child(div().mr(px(gap)).child(p));
+                    }
+                    let _ = pi;
+                },
+                Seg::Link(k) if k.image => row = row.child(div().w_full().child(link_element(&k, id, ix, &links.hub, links.cx))),
+                Seg::Link(k) => row = row.child(link_element(&k, id, ix, &links.hub, links.cx)),
+            }
         }
+        col = col.child(row);
     }
     col.into_any_element()
 }
@@ -371,19 +395,23 @@ pub fn render_styled(blocks: &[Block], id: u64, size: f32, line: f32, color: Hsl
                 let lh = if style.bubble { font * 1.6 } else { 22. };
                 let widths = table_col_widths(rows, font);
                 let last = rows.len() - 1;
+                let mut body = div().min_w_full().flex().flex_col().text_size(px(font)).line_height(px(lh));
+                for (r, cells) in rows.iter().enumerate() {
+                    let mut tr = div().flex().when(r == 0, |d| d.font_weight(FontWeight::SEMIBOLD).bg(rgba(0xf0eefacc)).text_color(rgb(0x4d567c)))
+                        .when(r > 0 && r % 2 == 0, |d| d.bg(rgba(0xf6f5fc80))).when(r != last, |d| d.border_b_1().border_color(rgba(0xcdcde480)));
+                    for (c, w) in widths.iter().enumerate() {
+                        let mut cell = div().flex_basis(px(*w)).flex_shrink_0().px(px(12.)).py(px(6.))
+                            .when(align.get(c) == Some(&Align::Center), |d| d.flex().justify_center())
+                            .when(align.get(c) == Some(&Align::Right), |d| d.flex().justify_end());
+                        cell.style().flex_grow = Some(*w);
+                        let text = cells.get(c).cloned().unwrap_or_default();
+                        // 单元格里的本机链接也认（和正文一样）。
+                        tr = tr.child(cell.child(inline_lines(&[text], font, lh, color, &style, id.wrapping_add((r * 16 + c) as u64 + 1000), links.as_deref_mut())));
+                    }
+                    body = body.child(tr);
+                }
                 m(div().child(div().id(("table", id.wrapping_mul(1000).wrapping_add(i as u64))).max_w_full().overflow_x_scroll().rounded(px(10.)).border_1().border_color(rgba(0xcdcde4b2)).bg(rgba(0xffffff8c))
-                    .child(div().min_w_full().flex().flex_col().text_size(px(font)).line_height(px(lh)).children(rows.iter().enumerate().map(|(r, cells)| {
-                        div().flex().when(r == 0, |d| d.font_weight(FontWeight::SEMIBOLD).bg(rgba(0xf0eefacc)).text_color(rgb(0x4d567c)))
-                            .when(r > 0 && r % 2 == 0, |d| d.bg(rgba(0xf6f5fc80))).when(r != last, |d| d.border_b_1().border_color(rgba(0xcdcde480)))
-                            .children(widths.iter().enumerate().map(|(c, w)| {
-                                let mut cell = div().flex_basis(px(*w)).flex_shrink_0().px(px(12.)).py(px(6.))
-                                    .when(align.get(c) == Some(&Align::Center), |d| d.flex().justify_center())
-                                    .when(align.get(c) == Some(&Align::Right), |d| d.flex().justify_end());
-                                cell.style().flex_grow = Some(*w);
-                                let text = cells.get(c).cloned().unwrap_or_default();
-                                cell.child(rich(&[text], font, lh, color).code_bg(style.code_bg))
-                            }))
-                    }))))).into_any_element()
+                    .child(body))).into_any_element()
             }
         });
     }
@@ -449,6 +477,15 @@ mod tests {
         let links: Vec<_> = segs.iter().filter_map(|s| match s { super::Seg::Link(l) => Some(l.path.clone()), _ => None }).collect();
         assert_eq!(links, vec!["C:\\b.txt".to_string()]);
         assert!(matches!(&segs[0], super::Seg::Text(t) if t.contains("`![x](C:\\a.png)`")));
+    }
+
+    #[test]
+    fn flow_tokens_rejoin_and_break_at_cjk_and_spaces() {
+        let t = "打开 the report.md 看看，好的";
+        let toks = super::flow_tokens(t);
+        assert_eq!(toks.concat(), t);
+        assert!(toks.len() > 5 && toks.iter().all(|s| !s.is_empty()));
+        assert!(!toks.iter().any(|s| s.starts_with('，'))); // 标点不排行首
     }
 
     #[test]

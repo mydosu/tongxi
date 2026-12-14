@@ -383,8 +383,9 @@ pub fn page(hub: &mut Hub, narrow: bool, window: &mut Window, cx: &mut Context<H
     for id in senders { faces.insert(id.clone(), hub.agent_face(&id)); }
     let rows = team.items.clone();
     let empty = rows.is_empty();
+    let arrive = crate::chat::arrive_frames(hub, &group, rows.iter().map(|i| i.id()));
     let tc = Rc::new(TeamCx { faces, leader: leader.clone(), thumbs: hub.thumbs.clone(), btn_soft: hub.btn_soft, hub: cx.weak_entity(), group: group.clone() });
-    let list = MessageScroller::new("team", hub.scroller.clone(), move |ix, _, cx| item_row(&rows, ix, &tc, cx))
+    let list = MessageScroller::new("team", hub.scroller.clone(), move |ix, _, cx| crate::chat::arrive_wrap(item_row(&rows, ix, &tc, cx), arrive.get(rows[ix].id())))
         .with_jump_button_label("回到最新 ↓").flex_1().min_h_0();
 
     // 项目群里的话交给主脑，发送钮没有停止钮（正式版也没有）；停止在主脑会话里。
@@ -430,9 +431,9 @@ pub fn page(hub: &mut Hub, narrow: bool, window: &mut Window, cx: &mut Context<H
         .child(div().flex_1().min_h_0().flex().flex_col().px(px(side)).pt(px(12.)).pb(px(14.))
             .when_some(controls, |d, c| d.child(c))
             .child(div().flex_1().min_h_0().flex().flex_col().px(px(8.)).py(px(18.))
-                .child(if empty { welcome.into_any_element() } else { list.into_any_element() }))
+                .child(if empty { welcome.into_any_element() } else { crate::chat::scroll_area(list.into_any_element(), cx).into_any_element() }))
             .child(composer))
-        .children(crate::chat::overlays(window, cx))
+        .children(crate::chat::overlays(hub, window, cx))
 }
 
 // ---------------- 一条记录 ----------------

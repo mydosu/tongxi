@@ -27,6 +27,9 @@ use crate::{
     Hub, Thumbs,
 };
 
+/// F-1 的 hud.rs / sidebar.rs 还按这个旧名字调用（函数已挪到 data.rs）。
+pub use data::visible_question_reply as strip_question_blocks;
+
 /// 原生支持中途插话的成员（和 room.rs 同一份规则）。
 pub const NATIVE_STEER: [&str; 2] = ["codex-win", "claude-win"];
 
@@ -51,6 +54,19 @@ pub struct Chat {
     pub discussion: Option<Discussion>,
     /// 模型设置改的是哪位成员（群聊可切换）。
     pub settings_agent: String,
+    /// 模型栏里选中的提供商（按成员记，只影响显示哪些模型）。
+    pub provider_pick: HashMap<String, String>,
+    /// 设置保存排队（main.ts 的 settingsQueue / settingsPending）：一次只发一个，保存中不能发消息。
+    pub settings_queue: std::collections::VecDeque<SettingsOp>,
+    pub settings_inflight: bool,
+    pub settings_last: Option<(String, Option<String>, Option<String>)>,
+}
+
+#[derive(Clone, Debug)]
+pub enum SettingsOp { Model { agent: String, model: Option<String>, effort: Option<String> }, Profile { profile: Option<String> } }
+
+impl Chat {
+    pub fn saving(&self) -> bool { self.settings_inflight || !self.settings_queue.is_empty() }
 }
 
 impl Chat {
@@ -69,6 +85,10 @@ impl Chat {
             rounds: gp.rounds as i64,
             discussion: None,
             settings_agent: members.first().cloned().unwrap_or_default(),
+            provider_pick: HashMap::new(),
+            settings_queue: Default::default(),
+            settings_inflight: false,
+            settings_last: None,
         }
     }
 
@@ -90,6 +110,14 @@ impl Chat {
 pub struct MsgTarget { pub conversation: String, pub kind: &'static str, pub id: String, pub text: String }
 struct MsgMenu { at: Point<Pixels>, target: MsgTarget }
 struct AnswerState { q: ChatQuestion, input: Entity<TextareaState>, busy: bool, error: String }
+
+/// 右键菜单、作答弹窗、收回确认：放在 Hub 里，main.rs 的 Esc 分层先问它们（`any`）再决定停不停回复。
+#[derive(Default)]
+pub struct OverlayState { menu: Option<MsgMenu>, answer: Option<AnswerState>, reclaim: Option<(String, String)> }
+impl OverlayState {
+    pub fn any(&self) -> bool { self.menu.is_some() || self.answer.is_some() || self.reclaim.is_some() }
+    pub fn clear(&mut self) { *self = Self::default(); }
+}
 /// 拖动输入框顶边：（按下时的 y，按下时的高度，现在的高度）。
 struct ComposerDrag { y: f32, from: f32, now: f32 }
 
@@ -97,10 +125,6 @@ thread_local! {
     // 思考 / 工具的展开：用户点过的记下来，没点过的按默认（思考中展开、其余收起）。
     static CHOSEN: RefCell<HashMap<String, bool>> = RefCell::new(HashMap::new());
     static SCROLLS: RefCell<HashMap<String, ScrollHandle>> = RefCell::new(HashMap::new());
-    static MENU: RefCell<Option<MsgMenu>> = RefCell::new(None);
-    static ANSWER: RefCell<Option<AnswerState>> = RefCell::new(None);
-    static RECLAIM: RefCell<Option<(String, String)>> = RefCell::new(None);
-    static OVERLAY_FOCUS: RefCell<Option<FocusHandle>> = RefCell::new(None);
     static OPENING_CLIENT: Cell<bool> = Cell::new(false);
     static DRAG: RefCell<Option<ComposerDrag>> = RefCell::new(None);
     // 失败重试复用同一个 messageId（后端据此幂等）；正在停下上一条回复、停下后再发的会话。
@@ -126,10 +150,6 @@ pub fn disclosed(key: &str, default: bool) -> bool { CHOSEN.with(|m| m.borrow().
 
 fn scroll_handle(key: &str) -> ScrollHandle { SCROLLS.with(|m| m.borrow_mut().entry(key.to_string()).or_default().clone()) }
 
-fn overlay_focus(cx: &mut App) -> FocusHandle {
-    OVERLAY_FOCUS.with(|f| f.borrow_mut().get_or_insert_with(|| cx.focus_handle()).clone())
-}
-
 /// 把一个铺满父元素的浮层放到整个窗口上（页面只占右侧，弹窗要盖住侧栏）。
 fn window_overlay(window: &Window, child: AnyElement) -> AnyElement {
     let vp = window.viewport_size();
@@ -144,15 +164,13 @@ impl Hub {
         cx.notify();
     }
 
-    pub fn open_message_menu(&mut self, target: MsgTarget, at: Point<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
-        MENU.with(|m| *m.borrow_mut() = Some(MsgMenu { at, target }));
-        let focus = overlay_focus(cx);
-        window.focus(&focus, cx);
+    pub fn open_message_menu(&mut self, target: MsgTarget, at: Point<Pixels>, _window: &mut Window, cx: &mut Context<Self>) {
+        self.chat_overlay.menu = Some(MsgMenu { at, target });
         cx.notify();
     }
 
     pub fn close_message_menu(&mut self, cx: &mut Context<Self>) {
-        if MENU.with(|m| m.borrow_mut().take()).is_some() { cx.notify(); }
+        if self.chat_overlay.menu.take().is_some() { cx.notify(); }
     }
 
     /// message_menu 的「删除消息」：只删本机这一条，成功后重载列表和当前会话。
@@ -177,36 +195,33 @@ impl Hub {
     pub fn open_answer(&mut self, q: ChatQuestion, window: &mut Window, cx: &mut Context<Self>) {
         let input = cx.new(|cx| TextareaState::new(window, cx));
         input.update(cx, |s, cx| { s.set_placeholder("选择一个选项，或输入你的回答；可粘贴或拖入文件…", window, cx); s.focus(window, cx); });
-        ANSWER.with(|a| *a.borrow_mut() = Some(AnswerState { q, input, busy: false, error: String::new() }));
-        let focus = overlay_focus(cx);
-        window.focus(&focus, cx);
+        self.chat_overlay.answer = Some(AnswerState { q, input, busy: false, error: String::new() });
         cx.notify();
     }
 
     pub fn close_answer(&mut self, cx: &mut Context<Self>) {
-        if ANSWER.with(|a| a.borrow_mut().take()).is_some() { cx.notify(); }
+        if self.chat_overlay.answer.take().is_some() { cx.notify(); }
     }
 
     /// 提交回答（content 为空串时取输入框；「忽略」传 IGNORED_ANSWER）。
     pub fn submit_answer(&mut self, ignore: bool, cx: &mut Context<Self>) {
-        let Some((q, content)) = ANSWER.with(|a| {
-            let mut a = a.borrow_mut();
-            let st = a.as_mut()?;
+        let Some((q, content)) = (|| {
+            let st = self.chat_overlay.answer.as_mut()?;
             if st.busy { return None; }
             let content = if ignore { IGNORED_ANSWER.to_string() } else { st.input.read(cx).value().to_string() };
             if content.trim().is_empty() { st.error = "请先选择一个选项或输入回答".into(); return None; }
             st.busy = true;
             st.error.clear();
             Some((st.q.clone(), content))
-        }) else { cx.notify(); return };
+        })() else { cx.notify(); return };
         let task = invoke::<serde_json::Value>(cx, "answer_chat_question", json!({ "conversationId": q.conversation_id, "questionId": q.id, "content": content }));
         cx.notify();
         cx.spawn(async move |this, cx| {
             let result = task.await;
             let _ = this.update(cx, |this, cx| {
                 match result {
-                    Ok(_) => { ANSWER.with(|a| *a.borrow_mut() = None); this.after_question_change(cx); }
-                    Err(e) => ANSWER.with(|a| if let Some(st) = a.borrow_mut().as_mut() { st.busy = false; st.error = e; }),
+                    Ok(_) => { this.chat_overlay.answer = None; this.after_question_change(cx); }
+                    Err(e) => if let Some(st) = this.chat_overlay.answer.as_mut() { st.busy = false; st.error = e; },
                 }
                 cx.notify();
             });
@@ -232,12 +247,10 @@ impl Hub {
     }
 
     /// 「在 CLI 中打开」；已交给 CLI 时是「收回到同席」，先问一句（它会结束 CLI 窗口）。
-    pub fn toggle_cli(&mut self, agent: String, conv: String, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn toggle_cli(&mut self, agent: String, conv: String, _window: &mut Window, cx: &mut Context<Self>) {
         let name = self.member_name(&agent);
         if self.is_handed_off(&agent, &conv) {
-            RECLAIM.with(|r| *r.borrow_mut() = Some((agent, conv)));
-            let focus = overlay_focus(cx);
-            window.focus(&focus, cx);
+            self.chat_overlay.reclaim = Some((agent, conv));
             cx.notify();
             return;
         }
@@ -251,7 +264,7 @@ impl Hub {
     }
 
     fn reclaim_cli(&mut self, cx: &mut Context<Self>) {
-        let Some((agent, conv)) = RECLAIM.with(|r| r.borrow_mut().take()) else { return };
+        let Some((agent, conv)) = self.chat_overlay.reclaim.take() else { return };
         let task = invoke::<serde_json::Value>(cx, "reclaim_cli_session", json!({ "conversationId": conv, "agentId": base_agent(&agent) }));
         cx.notify();
         cx.spawn(async move |this, cx| {
@@ -285,10 +298,9 @@ pub fn shows_cli_button(base: &str) -> bool { base != "albion-wsl" }
 pub fn shows_client_button(member: &str) -> bool { CLIENT_AGENTS.contains(&member) }
 
 /// 页面底部要叠上去的浮层：右键菜单、作答弹窗、收回确认。
-pub fn overlays(window: &Window, cx: &mut Context<Hub>) -> Vec<AnyElement> {
+pub fn overlays(hub: &Hub, window: &Window, cx: &mut Context<Hub>) -> Vec<AnyElement> {
     let mut out = Vec::new();
-    let esc = |ev: &KeyDownEvent| ev.keystroke.key.eq_ignore_ascii_case("escape");
-    if let Some((at, target)) = MENU.with(|m| m.borrow().as_ref().map(|m| (m.at, m.target.clone()))) {
+    if let Some((at, target)) = hub.chat_overlay.menu.as_ref().map(|m| (m.at, m.target.clone())) {
         let vp = window.viewport_size();
         let (x, y) = (f32::from(at.x).min(f32::from(vp.width) - 202.).max(8.), f32::from(at.y).min(f32::from(vp.height) - 110.).max(8.));
         let (copy_text, del) = (target.text.clone(), target.clone());
@@ -305,15 +317,12 @@ pub fn overlays(window: &Window, cx: &mut Context<Hub>) -> Vec<AnyElement> {
                 this.delete_message(del.clone(), window, cx);
             })))
             .child(div().px(px(10.)).pt(px(2.)).pb(px(6.)).text_size(px(10.)).text_color(rgb(0x96a0ae)).child("删除本机的这条消息"));
-        let focus = overlay_focus(cx);
-        out.push(window_overlay(window, div().id("msg-menu-bg").absolute().inset_0().occlude().track_focus(&focus)
-            .on_key_down(cx.listener(move |this, ev: &KeyDownEvent, _, cx| if esc(ev) { this.close_message_menu(cx); cx.stop_propagation(); }))
+        out.push(window_overlay(window, div().id("msg-menu-bg").absolute().inset_0().occlude()
             .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| this.close_message_menu(cx)))
             .on_mouse_down(MouseButton::Right, cx.listener(|this, _, _, cx| this.close_message_menu(cx)))
             .child(menu).into_any_element()));
     }
-    if let Some((q, input, busy, error)) = ANSWER.with(|a| a.borrow().as_ref().map(|s| (s.q.clone(), s.input.clone(), s.busy, s.error.clone()))) {
-        let focus = overlay_focus(cx);
+    if let Some((q, input, busy, error)) = hub.chat_overlay.answer.as_ref().map(|s| (s.q.clone(), s.input.clone(), s.busy, s.error.clone())) {
         let options = (!q.options.is_empty()).then(|| {
             let mut row = div().flex().items_center().flex_wrap().gap(px(6.));
             for (i, opt) in q.options.iter().enumerate() {
@@ -334,29 +343,75 @@ pub fn overlays(window: &Window, cx: &mut Context<Hub>) -> Vec<AnyElement> {
             .child(div().flex().items_center().gap(px(10.)).child(div().flex_1().text_size(px(12.)).text_color(rgb(FAINT)).child("提交后继续此私聊"))
                 .child(small_button("answer-ignore", "忽略").on_click(cx.listener(|this, _, _, cx| this.submit_answer(true, cx))))
                 .child(primary_button("answer-submit", Hsla::from(rgb(0x8c84c2)), "提交回答并继续", busy).on_click(cx.listener(|this, _, _, cx| this.submit_answer(false, cx)))));
-        let name = cx.entity().read(cx).member_name(&q.agent_id);
+        let name = hub.member_name(&q.agent_id);
         let modal = ui::modal_shell("answer-modal", 520., format!("{name} 等待你的回答"), q.prompt.clone(), 1., ui::ModalBackdropGuard::default(), body.into_any_element(),
             cx.listener(|this, _, _, cx| this.close_answer(cx)));
-        out.push(window_overlay(window, div().id("answer-focus").absolute().inset_0().track_focus(&focus)
-            .on_key_down(cx.listener(move |this, ev: &KeyDownEvent, _, cx| if esc(ev) { this.close_answer(cx); cx.stop_propagation(); }))
-            .child(modal).into_any_element()));
+        out.push(window_overlay(window, div().id("answer-focus").absolute().inset_0().child(modal).into_any_element()));
     }
-    if let Some((agent, conv)) = RECLAIM.with(|r| r.borrow().clone()) {
-        let focus = overlay_focus(cx);
-        let name = cx.entity().read(cx).member_name(&agent);
-        let _ = conv;
+    if let Some((agent, _)) = hub.chat_overlay.reclaim.clone() {
+        let name = hub.member_name(&agent);
         let body = div().flex().flex_col().gap(px(14.))
             .child(div().text_size(px(13.)).line_height(px(21.)).text_color(rgb(0x4b5373)).child(format!("收回到同席会结束 {name} 的 CLI 窗口（CLI 里已说的内容都保存在会话里）。继续？")))
             .child(div().flex().justify_end().gap(px(10.))
-                .child(small_button("reclaim-no", "取消").on_click(cx.listener(|_, _, _, cx| { RECLAIM.with(|r| *r.borrow_mut() = None); cx.notify(); })))
+                .child(small_button("reclaim-no", "取消").on_click(cx.listener(|this, _, _, cx| { this.chat_overlay.reclaim = None; cx.notify(); })))
                 .child(primary_button("reclaim-yes", Hsla::from(rgb(0x8c84c2)), "继续", false).on_click(cx.listener(|this, _, _, cx| this.reclaim_cli(cx)))));
         let modal = ui::modal_shell("reclaim-modal", 420., "收回到同席", "", 1., ui::ModalBackdropGuard::default(), body.into_any_element(),
-            cx.listener(|_, _, _, cx| { RECLAIM.with(|r| *r.borrow_mut() = None); cx.notify(); }));
-        out.push(window_overlay(window, div().id("reclaim-focus").absolute().inset_0().track_focus(&focus)
-            .on_key_down(cx.listener(move |_, ev: &KeyDownEvent, _, cx| if esc(ev) { RECLAIM.with(|r| *r.borrow_mut() = None); cx.stop_propagation(); cx.notify(); }))
-            .child(modal).into_any_element()));
+            cx.listener(|this, _, _, cx| { this.chat_overlay.reclaim = None; cx.notify(); }));
+        out.push(window_overlay(window, div().id("reclaim-focus").absolute().inset_0().child(modal).into_any_element()));
     }
     out
+}
+
+// ---------------- 消息列表的键盘上翻（G-059） ----------------
+
+thread_local! { static LIST_FOCUS: RefCell<Option<FocusHandle>> = RefCell::new(None); }
+
+impl Hub {
+    /// 焦点在消息列表上时：↑ / PageUp / Home 往上翻，同时停掉自动跟到底（main.ts 的 keydown 上翻暂停）。
+    pub fn scroll_list_key(&mut self, key: &str, cx: &mut Context<Self>) {
+        let n = self.scroller.read(cx).item_count();
+        if n == 0 { return; }
+        let top = self.scroller.read(cx).logical_scroll_top();
+        let ix = top.item_ix.min(n - 1);
+        let to = match key {
+            "home" => 0,
+            "up" if top.offset_in_item > px(1.) && top.item_ix < n => ix,
+            _ => ix.saturating_sub(1),
+        };
+        self.scroller.update(cx, |s, cx| s.scroll_to_item(to, cx));
+        cx.notify();
+    }
+}
+
+/// 把消息列表包成可聚焦的区域：点一下拿到焦点，之后上翻键才作用在列表上（输入框有焦点时上下键归输入框）。
+pub fn scroll_area(list: AnyElement, cx: &mut Context<Hub>) -> Stateful<Div> {
+    let focus = LIST_FOCUS.with(|f| f.borrow_mut().get_or_insert_with(|| cx.focus_handle()).clone());
+    let click_focus = focus.clone();
+    div().id("msg-area").flex_1().min_h_0().flex().flex_col().track_focus(&focus)
+        .on_mouse_down(MouseButton::Left, move |_, window, cx| window.focus(&click_focus, cx))
+        .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| {
+            let key = ev.keystroke.key.as_str();
+            if matches!(key, "up" | "pageup" | "home") && !ev.keystroke.modifiers.control && !ev.keystroke.modifiers.alt { this.scroll_list_key(key, cx); cx.stop_propagation(); }
+        }))
+        .child(list)
+}
+
+// ---------------- 新消息浮现（G-026） ----------------
+
+/// 记下这一帧各条消息的浮现进度（opacity, 向下偏移）；会话刚切过来时已有的整批不播，之后新出现的才播。
+pub fn arrive_frames<'a>(hub: &mut Hub, view: &str, ids: impl Iterator<Item = &'a str>) -> Rc<HashMap<String, (f32, f32)>> {
+    let now = hub.motion.now();
+    let ids: Vec<&str> = ids.collect();
+    hub.motion.arrivals.observe(view, ids.iter().copied(), now);
+    Rc::new(ids.iter().filter_map(|id| hub.motion.arrivals.frame(id, now).map(|f| (id.to_string(), (f.opacity, f.offset_y)))).collect())
+}
+
+/// 套上浮现：淡入并从下面几 px 浮上来（相对定位偏移，不改兄弟布局）。
+pub fn arrive_wrap(el: AnyElement, frame: Option<&(f32, f32)>) -> AnyElement {
+    match frame {
+        Some((opacity, dy)) => div().w_full().opacity(*opacity).relative().top(px(*dy)).child(el).into_any_element(),
+        None => el,
+    }
 }
 
 // ---------------- 输入框高度（自动增高 + 顶边拖动，G-027） ----------------
@@ -686,6 +741,7 @@ impl Hub {
 
     pub fn toggle_tools(&mut self, cx: &mut Context<Self>) {
         if recently_closed_by_backdrop() { return; }
+        if self.chat.as_ref().is_some_and(|c| base_agent(&c.settings_agent) == "hermes-win") { self.ensure_hermes_profiles(cx); }
         if let Some(chat) = self.chat.as_mut() {
             chat.model_open = !chat.model_open;
             if chat.model_open { chat.discussion_open = false; }
@@ -703,6 +759,7 @@ impl Hub {
     }
 
     pub fn pick_settings_agent(&mut self, agent: String, cx: &mut Context<Self>) {
+        if base_agent(&agent) == "hermes-win" { self.ensure_hermes_profiles(cx); }
         if let Some(chat) = self.chat.as_mut() { chat.settings_agent = agent; }
         cx.notify();
     }
@@ -721,27 +778,64 @@ impl Hub {
         cx.notify();
     }
 
-    /// set_session_settings：只换模型或只换强度，另一项沿用当前值（和网页里两个下拉各改一个一样）。
+    /// set_session_settings：只换模型或只换强度，另一项沿用最近一次要存的值（和网页里两个下拉各改一个一样）；排队一个个存。
     pub fn set_session_setting(&mut self, model: Option<Option<String>>, effort: Option<Option<String>>, cx: &mut Context<Self>) {
-        let (Some(detail), Some(chat)) = (self.detail.clone(), self.chat.clone()) else { return };
+        let (Some(detail), Some(chat)) = (self.detail.clone(), self.chat.as_mut()) else { return };
         let agent = chat.settings_agent.clone();
-        if agent.is_empty() { return; }
+        if agent.is_empty() || detail.conversation.archived { return; }
         let session = detail.sessions.iter().find(|s| s.agent_id == agent).cloned().unwrap_or_default();
-        let next_model = model.unwrap_or(session.model.clone());
-        let next_effort = effort.unwrap_or(session.reasoning_effort.clone());
+        let (cur_m, cur_e) = match &chat.settings_last { Some((a, m, e)) if *a == agent => (m.clone(), e.clone()), _ => (session.model, session.reasoning_effort) };
+        let (m, e) = (model.unwrap_or(cur_m), effort.unwrap_or(cur_e));
+        chat.settings_last = Some((agent.clone(), m.clone(), e.clone()));
+        chat.settings_queue.push_back(SettingsOp::Model { agent, model: m, effort: e });
+        self.drain_settings(cx);
+    }
+
+    /// Hermes 这条会话用哪个 profile（set_session_profile）；也排在同一个队里。
+    pub fn set_session_profile(&mut self, profile: Option<String>, cx: &mut Context<Self>) {
+        let Some(chat) = self.chat.as_mut() else { return };
+        chat.settings_queue.push_back(SettingsOp::Profile { profile });
+        self.drain_settings(cx);
+    }
+
+    /// 队里没在存的话取下一个去存；存完（成败都算）再取下一个，队空了保存中的标记才撤掉。
+    fn drain_settings(&mut self, cx: &mut Context<Self>) {
+        let (Some(detail), Some(chat)) = (self.detail.as_ref(), self.chat.as_mut()) else { return };
+        if chat.settings_inflight { cx.notify(); return; }
+        let Some(op) = chat.settings_queue.pop_front() else { chat.settings_last = None; cx.notify(); return };
+        chat.settings_inflight = true;
         let id = detail.conversation.id.clone();
-        let task = invoke::<ConversationDetail>(cx, "set_session_settings",
-            json!({ "id": id, "agentId": base_agent(&agent), "model": next_model, "reasoningEffort": next_effort }));
+        let task = match &op {
+            SettingsOp::Model { agent, model, effort } => invoke::<ConversationDetail>(cx, "set_session_settings",
+                json!({ "id": id, "agentId": base_agent(agent), "model": model, "reasoningEffort": effort })),
+            SettingsOp::Profile { profile } => invoke::<ConversationDetail>(cx, "set_session_profile", json!({ "id": id, "agentId": "hermes-win", "profile": profile })),
+        };
+        cx.notify();
         cx.spawn(async move |this, cx| {
-            match task.await {
-                Ok(saved) => {
-                    let _ = this.update(cx, |this, cx| {
+            let result = task.await;
+            let _ = this.update(cx, |this, cx| {
+                if let Some(chat) = this.chat.as_mut() { chat.settings_inflight = false; }
+                match result {
+                    Ok(saved) => {
                         if let Some(detail) = this.detail.as_mut().filter(|d| d.conversation.id == saved.conversation.id) { detail.sessions = saved.sessions; }
-                        cx.notify();
-                    });
+                        if let SettingsOp::Profile { profile } = &op {
+                            let text = match profile { Some(p) => format!("这个会话的 Hermes 改用 profile「{p}」，下一条消息起生效"), None => "这个会话的 Hermes 改用默认 profile，下一条消息起生效".into() };
+                            this.toast(text, false, cx);
+                        }
+                    }
+                    Err(e) => this.toast(e, true, cx),
                 }
-                Err(e) => { let _ = this.update(cx, |this, cx| this.toast(e, true, cx)); }
-            }
+                this.drain_settings(cx);
+            });
+        }).detach();
+    }
+
+    /// 选 Hermes 时把 profile 列表取回来（模型栏里的 Hermes profile 一行用；main.ts 的 hermesProfileInfo）。
+    fn ensure_hermes_profiles(&mut self, cx: &mut Context<Self>) {
+        if self.services.hermes_profiles.is_some() { return; }
+        let task = invoke::<crate::types::HermesProfiles>(cx, "hermes_profiles", json!({}));
+        cx.spawn(async move |this, cx| {
+            if let Ok(p) = task.await { let _ = this.update(cx, |this, cx| { this.services.hermes_profiles = Some(p); cx.notify(); }); }
         }).detach();
     }
 
@@ -780,6 +874,7 @@ impl Hub {
         let staged = self.staged_for(&room).to_vec();
         if text.is_empty() && staged.is_empty() { return; }
         if self.is_staging(&room) { return self.toast("附件还在保存中，稍等片刻再发送", true, cx); }
+        if chat.saving() { return self.toast("模型设置正在保存，稍等片刻再发送", true, cx); }
         if too_long(&text) { return self.toast(format!("消息不能超过 {MAX_CHARS} 个字符"), true, cx); }
         if detail.conversation.kind == "direct" {
             let agent = detail.conversation.members.first().cloned().unwrap_or_default();
@@ -1155,11 +1250,15 @@ pub fn page(hub: &mut Hub, narrow: bool, window: &mut Window, cx: &mut Context<H
     let connected = settings_runtime.as_ref().is_some_and(|r| r.connection == "connected");
     let models: Vec<ModelOption> = if connected { settings_runtime.as_ref().map(|r| r.models.clone()).unwrap_or_default() } else { Vec::new() };
     let default_model = settings_runtime.as_ref().and_then(|r| r.default_model.clone());
-    let selected_model = session.model.clone().or(default_model);
-    let mut model_text = selected_model.as_ref()
-        .map(|id| models.iter().find(|m| &m.id == id).map(|m| m.name.clone()).unwrap_or_else(|| id.clone()))
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| if connected { "默认模型".into() } else { "未连接".into() });
+    let selected_model = session.model.clone().or(default_model.clone());
+    let name_of = |id: &str| models.iter().find(|m| m.id == id).map(|m| m.name.clone()).unwrap_or_else(|| id.to_string());
+    // 摘要胶囊上的模型文字（main.ts 的 paintToolChips）：没选＝「默认 · 默认模型名」，目录里没有的＝「… · 待验证」。
+    let mut model_text = match (&session.model, &default_model) {
+        (Some(id), _) if models.iter().any(|m| &m.id == id) => name_of(id),
+        (Some(id), _) => format!("{id} · 待验证"),
+        (None, Some(d)) => format!("默认 · {}", name_of(d)),
+        (None, None) => "默认".to_string(),
+    };
     if model_text.chars().count() > 30 { model_text = model_text.chars().take(29).collect::<String>() + "…"; }
     let effort = selected_model.as_ref().and_then(|id| models.iter().find(|m| &m.id == id)).map(|m| m.efforts.clone()).unwrap_or_default();
     let effort_text = session.reasoning_effort.as_deref().map(effort_label).unwrap_or("默认").to_string();
@@ -1169,13 +1268,20 @@ pub fn page(hub: &mut Hub, narrow: bool, window: &mut Window, cx: &mut Context<H
         .on_click(cx.listener(|this, _, _, cx| this.toggle_tools(cx)));
 
     let rows = chat.entries.clone();
+    let arrive = arrive_frames(hub, &conversation.id, rows.iter().map(|e| e.id.as_str()));
     let mut questions: HashMap<String, Vec<ChatQuestion>> = HashMap::new();
     for q in detail.chat_questions.iter() { questions.entry(q.message_id.clone()).or_default().push(q.clone()); }
     let ctx = Rc::new(RowCx { direct, conversation: conversation.id.clone(), faces, names, questions, hub: cx.weak_entity(), btn: hub.btn, btn_soft: hub.btn_soft, thumbs: hub.thumbs.clone() });
     let empty = rows.is_empty();
-    let list = MessageScroller::new("chat", hub.scroller.clone(), move |ix, _, cx| row(&rows[ix], ix, &ctx, cx))
+    let list = MessageScroller::new("chat", hub.scroller.clone(), move |ix, _, cx| arrive_wrap(row(&rows[ix], ix, &ctx, cx), arrive.get(&rows[ix].id)))
         .with_jump_button_label("回到最新 ↓").flex_1().min_h_0();
 
+    // 欢迎页的 96px 圆形立绘：这位成员自己的头像是图就用它，否则用陪伴的（main.ts 的 portrait）。
+    let hero_src: Option<ImageSource> = {
+        let own = if direct { Some(hub.agent_face(&agent)) } else { None };
+        let companion = hub.agent_face("albion-wsl");
+        [own, Some(companion)].into_iter().flatten().find_map(|f| match &*f { ui::Face::Image(i) => Some(i.clone()), _ => None })
+    };
     let welcome = {
         let text = if direct {
             if base == "albion-wsl" { "聊聊今天吧。".to_string() } else { format!("和 {name} 说点什么。") }
@@ -1191,6 +1297,7 @@ pub fn page(hub: &mut Hub, narrow: bool, window: &mut Window, cx: &mut Context<H
             col
         });
         div().flex_1().min_h_0().flex().flex_col().items_center().justify_center().gap(px(10.))
+            .children(hero_src.map(|src| div().size(px(96.)).mb(px(2.)).rounded_full().overflow_hidden().child(img(src).size(px(96.)).object_fit(ObjectFit::Cover))))
             .child(div().text_size(px(18.)).font_weight(FontWeight::SEMIBOLD).text_color(rgb(0x4b5373)).child(text))
             .children(suggestions)
     };
@@ -1199,7 +1306,7 @@ pub fn page(hub: &mut Hub, narrow: bool, window: &mut Window, cx: &mut Context<H
     let steering = busy && live_status.as_deref() != Some("cancelling") && live_status.is_some();
     let cancelling = live_status.as_deref() == Some("cancelling");
     let ready = if direct { connection == "connected" && !handed } else { participants_ready && !discussion_busy && !another_busy };
-    let can_send = ready && !conversation.archived && !chat.sending && !cancelling && !hub.is_staging(&conversation.id);
+    let can_send = ready && !conversation.archived && !chat.sending && !cancelling && !chat.saving() && !hub.is_staging(&conversation.id);
     let steer_label = if steering { if NATIVE_STEER.contains(&base.as_str()) { "插话引导" } else { "停止并发送" } } else { "" };
     let send_label = if direct { if steer_label.is_empty() { format!("发送给 {name}") } else { steer_label.to_string() } }
         else if detail.project.is_some() { "发送给项目组".to_string() } else { "开始群聊".to_string() };
@@ -1241,7 +1348,7 @@ pub fn page(hub: &mut Hub, narrow: bool, window: &mut Window, cx: &mut Context<H
     let panels = panel_open.then(|| {
         let inner = div().flex().flex_col().gap(px(8.))
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .when(chat.model_open, |d| d.child(model_panel(hub, &conversation.id, &roster, &settings_agent, direct, &models, selected_model.as_deref(),
+            .when(chat.model_open, |d| d.child(model_panel(hub, &chat, &conversation.id, &roster, &settings_agent, direct, &models, default_model.as_deref(),
                 &effort, &session, settings_runtime.as_ref(), conversation.archived, cx)))
             .when(!direct && chat.discussion_open, |d| d.child(discussion_panel(hub, &conversation.id, &roster, &chat.participants, chat.rounds, &disc_status, participants_ready, connecting_members, cx)));
         deferred(div().absolute().bottom(relative(1.)).left_0().right_0().pb(px(8.)).child(inner)).with_priority(2)
@@ -1279,64 +1386,146 @@ pub fn page(hub: &mut Hub, narrow: bool, window: &mut Window, cx: &mut Context<H
         .child(div().flex_1().min_h_0().flex().flex_col().px(px(side)).pt(px(12.)).pb(px(14.))
             .when_some(note, |d, n| d.child(n))
             .child(div().flex_1().min_h_0().flex().flex_col().px(px(8.)).py(px(18.))
-                .child(if empty { welcome.into_any_element() } else { list.into_any_element() }))
+                .child(if empty { welcome.into_any_element() } else { scroll_area(list.into_any_element(), cx).into_any_element() }))
             .child(composer))
         .when(panel_open, |d| d.child(panel_backdrop(cx)))
-        .children(overlays(window, cx))
+        .children(overlays(hub, window, cx))
 }
 
-/// 模型 / 思考强度（网页里是 #live-settings 浮层；这里放在输入区上方，展开时才占位）。
+/// 模型目录按提供商分组（model_select.ts 的 modelProviders）：（id，显示名，模型们）。
+pub fn model_providers(models: &[ModelOption]) -> Vec<(String, String, Vec<ModelOption>)> {
+    let mut out: Vec<(String, String, Vec<ModelOption>)> = Vec::new();
+    for m in models {
+        let id = m.provider_id.clone().unwrap_or_else(|| "__default__".into());
+        let ix = match out.iter().position(|(i, ..)| *i == id) {
+            Some(ix) => ix,
+            None => { out.push((id.clone(), provider_label(&id), Vec::new())); out.len() - 1 }
+        };
+        if let Some(n) = m.provider_name.as_ref().filter(|n| !n.is_empty()) { out[ix].1 = n.clone(); }
+        out[ix].2.push(m.clone());
+    }
+    out
+}
+
+fn provider_label(id: &str) -> String {
+    if id == "__default__" { return "默认提供商".into(); }
+    let mut out = String::new();
+    let (mut prev_word, mut prev_sep) = (false, false);
+    for c in id.chars() {
+        if c == '_' || c == '-' { prev_sep = true; continue; }
+        if prev_sep { out.push(' '); prev_sep = false; }
+        if !prev_word && c.is_alphanumeric() { out.extend(c.to_uppercase()); } else { out.push(c); }
+        prev_word = c.is_alphanumeric();
+    }
+    out
+}
+
+/// 当前模型所在的提供商；没选（或目录里没有）取第一组。
+pub fn selected_provider(models: &[ModelOption], model: Option<&str>) -> String {
+    model.and_then(|id| models.iter().find(|m| m.id == id)).and_then(|m| m.provider_id.clone())
+        .or_else(|| model_providers(models).first().map(|p| p.0.clone())).unwrap_or_else(|| "__default__".into())
+}
+
+/// 强度的完整清单（目录没给时 main.ts 取 effortLabels 的全部键）。
+const ALL_EFFORTS: [&str; 9] = ["none", "off", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"];
+
+/// 模型 / 思考强度浮层（main.ts 的 renderLiveSettings）：成员、提供商、模型、Hermes profile、思考强度、状态与恢复默认。
 #[allow(clippy::too_many_arguments)]
-fn model_panel(hub: &Hub, conv_id: &str, roster: &[String], settings_agent: &str, direct: bool, models: &[ModelOption], selected: Option<&str>,
+fn model_panel(hub: &Hub, chat: &Chat, conv_id: &str, roster: &[String], settings_agent: &str, direct: bool, models: &[ModelOption], default_model: Option<&str>,
                efforts: &[String], session: &Session, runtime: Option<&RuntimeSnapshot>, archived: bool, cx: &mut Context<Hub>) -> Div {
+    let label = |t: &'static str| div().flex_none().text_size(px(11.)).text_color(rgb(FAINT)).child(t);
+    let row = |l: &'static str, chips: Div| div().flex().items_center().gap(px(8.)).child(label(l)).child(chips);
+    let chips_box = || div().flex().items_center().flex_wrap().gap(px(6.));
     let mut rows = div().flex().flex_col().gap(px(8.));
     if !direct && roster.len() > 1 {
-        let mut chips = div().flex().items_center().flex_wrap().gap(px(6.));
+        let mut chips = chips_box();
         for (i, id) in roster.iter().enumerate() {
             chips = chips.child(option_chip(SharedString::from(format!("settings-agent-{i}")), hub.member_name(id), id == settings_agent)
                 .on_click({ let id = id.clone(); cx.listener(move |this, _, _, cx| this.pick_settings_agent(id.clone(), cx)) }));
         }
-        rows = rows.child(div().flex().items_center().gap(px(8.))
-            .child(div().flex_none().text_size(px(11.)).text_color(rgb(FAINT)).child("设置哪位成员")).child(chips));
+        rows = rows.child(row("设置哪位成员", chips));
     }
-    let mut model_chips = div().flex().items_center().flex_wrap().gap(px(6.))
-        .child(option_chip("model-default", "默认".to_string(), session.model.is_none())
-            .on_click(cx.listener(|this, _, _, cx| this.set_session_setting(Some(None), None, cx))));
-    for (i, model) in models.iter().enumerate() {
-        model_chips = model_chips.child(option_chip(SharedString::from(format!("model-{i}")), model.name.clone(), selected == Some(model.id.as_str()))
-            .on_click({ let id = model.id.clone(); cx.listener(move |this, _, _, cx| this.set_session_setting(Some(Some(id.clone())), None, cx)) }));
+    // 提供商：目录里不止一家才出现；选哪家决定下面列哪些模型。
+    let providers = model_providers(models);
+    let picked = chat.provider_pick.get(settings_agent).cloned()
+        .unwrap_or_else(|| selected_provider(models, session.model.as_deref().or(default_model)));
+    if providers.len() > 1 {
+        let mut chips = chips_box();
+        for (i, (id, name, list)) in providers.iter().enumerate() {
+            let (agent, pid, first) = (settings_agent.to_string(), id.clone(), list.first().map(|m| m.id.clone()));
+            chips = chips.child(option_chip(SharedString::from(format!("provider-{i}")), name.clone(), *id == picked).on_click(cx.listener(move |this, _, _, cx| {
+                if let Some(chat) = this.chat.as_mut() { chat.provider_pick.insert(agent.clone(), pid.clone()); }
+                this.set_session_setting(Some(first.clone()), Some(None), cx);
+            })));
+        }
+        rows = rows.child(row("提供商", chips));
     }
-    rows = rows.child(div().flex().items_center().gap(px(8.))
-        .child(div().flex_none().text_size(px(11.)).text_color(rgb(FAINT)).child("模型")).child(model_chips));
-    let effort_options: Vec<String> = if efforts.is_empty() {
-        ["none", "minimal", "low", "medium", "high", "xhigh", "max"].iter().map(|s| s.to_string()).collect()
-    } else { efforts.to_vec() };
-    let mut effort_chips = div().flex().items_center().flex_wrap().gap(px(6.))
-        .child(option_chip("effort-default", "默认".to_string(), session.reasoning_effort.is_none())
-            .on_click(cx.listener(|this, _, _, cx| this.set_session_setting(None, Some(None), cx))));
+    let default_name = default_model.map(|d| models.iter().find(|m| m.id == d).map(|m| m.name.clone()).unwrap_or_else(|| d.to_string()));
+    let mut model_chips = chips_box().child(option_chip("model-default", match default_name { Some(n) => format!("默认 · {n}"), None => "默认".to_string() }, session.model.is_none())
+        .on_click(cx.listener(|this, _, _, cx| this.set_session_setting(Some(None), Some(None), cx))));
+    let shown: Vec<&ModelOption> = if providers.len() > 1 { providers.iter().find(|p| p.0 == picked).map(|p| p.2.iter().collect()).unwrap_or_default() } else { models.iter().collect() };
+    for (i, model) in shown.iter().enumerate() {
+        let (id, keep) = (model.id.clone(), model.efforts.clone());
+        let (agent, pid) = (settings_agent.to_string(), model.provider_id.clone());
+        let selected = session.model.as_deref() == Some(model.id.as_str());
+        model_chips = model_chips.child(option_chip(SharedString::from(format!("model-{i}")), model.name.clone(), selected).on_click(cx.listener(move |this, _, _, cx| {
+            if let (Some(chat), Some(p)) = (this.chat.as_mut(), pid.clone()) { chat.provider_pick.insert(agent.clone(), p); }
+            // 新模型不支持当前强度就退回默认（网页里重填强度下拉那一步）。
+            let keep_effort = this.detail.as_ref().and_then(|d| d.sessions.iter().find(|s| s.agent_id == agent)).and_then(|s| s.reasoning_effort.clone())
+                .filter(|e| keep.is_empty() || keep.contains(e));
+            this.set_session_setting(Some(Some(id.clone())), Some(keep_effort), cx);
+        })));
+    }
+    // 存着的模型目录里没有（没连接、或已下线）：照样列出来，标「待验证」。
+    if let Some(id) = session.model.as_ref().filter(|id| !models.iter().any(|m| &m.id == *id)) {
+        model_chips = model_chips.child(option_chip("model-unverified", format!("{id} · 待验证"), true));
+    }
+    rows = rows.child(row("模型", model_chips));
+    // Hermes 每条会话可以各用一个 profile；没选就跟随 Hermes 卡片上的默认。
+    if base_agent(settings_agent) == "hermes-win" {
+        if let Some(info) = hub.services.hermes_profiles.as_ref() {
+            let mut names: Vec<String> = info.options.clone();
+            if let Some(p) = session.profile.as_ref().filter(|p| !names.contains(p)) { names.push(p.clone()); }
+            let mut chips = chips_box().child(option_chip("profile-default", match &info.current { Some(c) => format!("默认 · {c}"), None => "默认".to_string() }, session.profile.is_none())
+                .on_click(cx.listener(|this, _, _, cx| this.set_session_profile(None, cx))));
+            for (i, name) in names.into_iter().enumerate() {
+                let selected = session.profile.as_deref() == Some(name.as_str());
+                chips = chips.child(option_chip(SharedString::from(format!("profile-{i}")), name.clone(), selected)
+                    .on_click(cx.listener(move |this, _, _, cx| this.set_session_profile(Some(name.clone()), cx))));
+            }
+            rows = rows.child(row("Hermes profile", chips));
+        }
+    }
+    let effort_options: Vec<String> = if efforts.is_empty() { ALL_EFFORTS.iter().map(|s| s.to_string()).collect() } else { efforts.to_vec() };
+    let mut effort_chips = chips_box().child(option_chip("effort-default", "默认".to_string(), session.reasoning_effort.is_none())
+        .on_click(cx.listener(|this, _, _, cx| this.set_session_setting(None, Some(None), cx))));
     for (i, value) in effort_options.iter().enumerate() {
         effort_chips = effort_chips.child(option_chip(SharedString::from(format!("effort-{i}")), effort_label(value).to_string(),
             session.reasoning_effort.as_deref() == Some(value.as_str()))
             .on_click({ let value = value.clone(); cx.listener(move |this, _, _, cx| this.set_session_setting(None, Some(Some(value.clone())), cx)) }));
     }
-    rows = rows.child(div().flex().items_center().gap(px(8.))
-        .child(div().flex_none().text_size(px(11.)).text_color(rgb(FAINT)).child("思考强度")).child(effort_chips));
+    rows = rows.child(row("思考强度", effort_chips));
     let connected = runtime.is_some_and(|r| r.connection == "connected");
-    let status = if archived { "会话已归档，恢复后才能修改设置" } else if connected { "切换即保存 · 下一条消息生效" } else { "未连接；连接后可读取模型目录，设置会先存进本机会话。" };
+    let busy = data::busy_in(runtime, conv_id);
+    let status = if archived { "会话已归档，恢复后才能修改设置" } else if chat.saving() { "正在保存…" } else if busy { "下一条生效 · 当前回复保留原参数" }
+        else if connected { "切换即保存 · 下一条消息生效" } else { "切换即保存 · 连接后应用" };
     let (cid_modal, aid_modal) = (conv_id.to_string(), settings_agent.to_string());
     div().rounded(px(16.)).px(px(16.)).py(px(14.)).bg(rgba(0xfbfbfffb)).border_1().border_color(rgba(0xffffffeb)).when(archived, |d| d.opacity(0.6))
         .shadow(vec![BoxShadow { color: rgba(0x5a60a024).into(), offset: point(px(0.), px(8.)), blur_radius: px(24.), spread_radius: px(0.), inset: false }])
         .flex().flex_col().gap(px(9.)).child(rows)
         .child(div().flex().items_center().gap(px(8.))
             .child(div().text_size(px(11.)).text_color(rgb(FAINT)).child(status)).child(div().flex_1())
-            .child(small_button("model-reset", "恢复默认").on_click(cx.listener(|this, _, _, cx| this.set_session_setting(Some(None), Some(None), cx))))
+            .child(small_button("model-reset", "恢复默认").on_click(cx.listener(|this, _, _, cx| {
+                if let Some(chat) = this.chat.as_mut() { let a = chat.settings_agent.clone(); chat.provider_pick.remove(&a); }
+                this.set_session_setting(Some(None), Some(None), cx)
+            })))
             .child(small_button("model-open-modal", "弹窗设置").on_click(cx.listener(move |this, _, window, cx| {
                 if let Some(c) = this.chat.as_mut() { c.model_open = false; }
                 this.open_session_model_modal(cid_modal.clone(), Some(aid_modal.clone()), window, cx);
             })))
             .when(!connected, |d| {
                 let agent = settings_agent.to_string();
-                d.child(secondary_button("settings-connect", "连接并读取模型", true).h(px(26.)).px(px(10.))
+                d.child(secondary_button("settings-connect", if runtime.is_some_and(|r| r.connection == "connecting") { "连接中…" } else { "连接并读取模型" }, true).h(px(26.)).px(px(10.))
                     .on_click(cx.listener(move |this, _, _, cx| this.connect_member(agent.clone(), cx))))
             }))
 }
@@ -1545,7 +1734,7 @@ fn row(e: &Entry, ix: usize, c: &RowCx, cx: &mut App) -> AnyElement {
 #[cfg(test)]
 mod tests {
     // 不能 use super::*：gpui 的 test 宏会盖掉标准 #[test]。
-    use super::{date_label, effort_label, entries, forget_message_id, loose_tools, message_id_for, shows_cli_button, shows_client_button, signature, status_label, too_long, MAX_CHARS};
+    use super::{model_providers, selected_provider, OverlayState, date_label, effort_label, entries, forget_message_id, loose_tools, message_id_for, shows_cli_button, shows_client_button, signature, status_label, too_long, MAX_CHARS};
     use crate::types::{Conversation, ConversationDetail, Message, RunRecord, RunSnapshot, RuntimeSnapshot};
     use std::collections::HashMap;
 
@@ -1660,6 +1849,29 @@ mod tests {
         forget_message_id("room-x", "内容");
         assert_ne!(first, message_id_for("room-x", "内容"));
         assert!(!too_long(&"字".repeat(MAX_CHARS)) && too_long(&"字".repeat(MAX_CHARS + 1)));
+    }
+
+    #[test]
+    fn models_group_by_provider_and_pick_the_selected_one() {
+        use crate::types::ModelOption;
+        let m = |id: &str, p: Option<&str>, n: Option<&str>| ModelOption { id: id.into(), name: id.into(), provider_id: p.map(str::to_string), provider_name: n.map(str::to_string), ..Default::default() };
+        let models = vec![m("a", Some("open_ai"), None), m("b", Some("anthropic-x"), Some("Anthropic")), m("c", Some("open_ai"), None), m("d", None, None)];
+        let g = model_providers(&models);
+        assert_eq!(g.iter().map(|p| (p.0.as_str(), p.1.as_str(), p.2.len())).collect::<Vec<_>>(),
+            vec![("open_ai", "Open Ai", 2), ("anthropic-x", "Anthropic", 1), ("__default__", "默认提供商", 1)]);
+        assert_eq!(selected_provider(&models, Some("b")), "anthropic-x");
+        assert_eq!(selected_provider(&models, Some("没有的")), "open_ai");
+        assert_eq!(selected_provider(&[], None), "__default__");
+    }
+
+    #[test]
+    fn overlay_state_reports_open_overlays_for_esc() {
+        let mut o = OverlayState::default();
+        assert!(!o.any());
+        o.reclaim = Some(("claude-win".into(), "c".into()));
+        assert!(o.any());
+        o.clear();
+        assert!(!o.any());
     }
 
     #[test]
