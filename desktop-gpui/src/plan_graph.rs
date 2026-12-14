@@ -966,6 +966,8 @@ impl Hub {
                                 .absolute()
                                 .top(px(32.))
                                 .left_0()
+                                .occlude()
+                                .on_click(|_, _, cx| cx.stop_propagation())
                                 .min_w(px(230.))
                                 .max_h(px(260.))
                                 .overflow_y_scroll()

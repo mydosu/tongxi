@@ -5,6 +5,7 @@
 use image::{imageops, Rgba, RgbaImage};
 
 /// 浓淡 0～100 对应的参数（theme_picker.ts 的 VEILS / veilAt）。
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Veil { pub cover: f32, pub figure: f32, pub blur: f32, pub panel: f32 }
 
 pub fn veil_at(value: f32) -> Veil {
@@ -20,10 +21,13 @@ pub fn veil_at(value: f32) -> Veil {
 #[derive(Clone, Copy, PartialEq)]
 pub struct Rect { pub x: f32, pub y: f32, pub w: f32, pub h: f32 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Mode { Figure, Cover }
 
 /// 整窗背景（物理像素）。
 pub fn compose(picture: Option<&RgbaImage>, mode: &Mode, veil: &Veil, w: u32, h: u32, scale: f32) -> RgbaImage {
+    let (w, h) = (w.max(1), h.max(1));
+    let scale = scale.max(0.1);
     let mut out = gradient(w, h, scale);
     let Some(pic) = picture else { return out };
     let (lw, lh) = (w as f32 / scale, h as f32 / scale);
@@ -76,7 +80,7 @@ pub fn panel(full: &RgbaImage, r: Rect, scale: f32, blur_px: f32, white: [f32; 3
     // 多取一圈再裁回来，边上的模糊才取得到面板外的颜色（和 backdrop-filter 一样）。
     let pad = (blur_px * scale * 2.0).ceil() as i64;
     let (x0, y0) = ((r.x * scale) as i64 - pad, (r.y * scale) as i64 - pad);
-    let (cw, ch) = ((r.w * scale) as i64 + pad * 2, (r.h * scale) as i64 + pad * 2);
+    let (cw, ch) = (((r.w * scale).round().max(1.0) as i64 + pad * 2).max(1), ((r.h * scale).round().max(1.0) as i64 + pad * 2).max(1));
     let mut crop = RgbaImage::new(cw as u32, ch as u32);
     for y in 0..ch {
         for x in 0..cw {
@@ -86,8 +90,10 @@ pub fn panel(full: &RgbaImage, r: Rect, scale: f32, blur_px: f32, white: [f32; 3
         }
     }
     let blurred = if blur_px > 0.5 { blur(&crop, blur_px * scale) } else { crop };
-    let mut out = imageops::crop_imm(&blurred, pad as u32, pad as u32, (r.w * scale) as u32, (r.h * scale) as u32).to_image();
-    let width = out.width() as f32;
+    let out_w = ((r.w * scale).round().max(1.0) as u32).min(blurred.width().saturating_sub(pad as u32).max(1));
+    let out_h = ((r.h * scale).round().max(1.0) as u32).min(blurred.height().saturating_sub(pad as u32).max(1));
+    let mut out = imageops::crop_imm(&blurred, pad as u32, pad as u32, out_w, out_h).to_image();
+    let width = (out.width() as f32).max(1.0);
     for (x, _, p) in out.enumerate_pixels_mut() {
         let t = x as f32 / width;
         let a = if t < 0.55 { white[0] + (white[1] - white[0]) * t / 0.55 } else { white[1] + (white[2] - white[1]) * (t - 0.55) / 0.45 };
@@ -100,14 +106,39 @@ pub fn panel(full: &RgbaImage, r: Rect, scale: f32, blur_px: f32, white: [f32; 3
 /// 整窗底图：侧栏、主区贴满窗口成一层（v3.8.8 起的扁平化），各自按同席参数磨砂、铺白后贴回同一张图。
 /// 侧栏：白底至少 .32、磨砂至少 8px；立绘主题主区白底横向渐淡（a、55% 处 a*.77、右 a*.38）、磨砂 .67 倍（theme.css @media min-width 601）。
 pub fn flat(full: &RgbaImage, sidebar: f32, scale: f32, veil: &Veil, figure: bool) -> RgbaImage {
-    let (w, h) = (full.width() as f32 / scale, full.height() as f32 / scale);
+    let scale = scale.max(0.1);
+    let (w, h) = ((full.width() as f32 / scale).max(2.0), (full.height() as f32 / scale).max(1.0));
+    let sidebar_w = sidebar.clamp(1.0, (w - 1.0).max(1.0));
+    let main_w = (w - sidebar_w).max(1.0);
     let mut out = full.clone();
-    let side = panel(full, Rect { x: 0.0, y: 0.0, w: sidebar, h }, scale, veil.blur.max(8.0), [veil.panel.max(0.32); 3]);
+    let side = panel(full, Rect { x: 0.0, y: 0.0, w: sidebar_w, h }, scale, veil.blur.max(8.0), [veil.panel.max(0.32); 3]);
     let a = veil.panel;
-    let main = panel(full, Rect { x: sidebar, y: 0.0, w: w - sidebar, h }, scale, veil.blur * if figure { 0.67 } else { 1.0 }, if figure { [a, a * 0.77, a * 0.38] } else { [a; 3] });
+    let main = panel(full, Rect { x: sidebar_w, y: 0.0, w: main_w, h }, scale, veil.blur * if figure { 0.67 } else { 1.0 }, if figure { [a, a * 0.77, a * 0.38] } else { [a; 3] });
     imageops::replace(&mut out, &side, 0, 0);
-    imageops::replace(&mut out, &main, (sidebar * scale) as i64, 0);
+    let main_x = ((sidebar_w * scale).round() as i64).clamp(0, (full.width().saturating_sub(1)) as i64);
+    imageops::replace(&mut out, &main, main_x, 0);
     out
+}
+
+/// 后台线程专用：一次完成整窗合成、磨砂铺白与 RGBA→BGRA 转换，主线程只需零拷贝包装为 `RenderImage`。
+pub fn compose_flat_bgra(
+    picture: Option<&RgbaImage>,
+    mode: &Mode,
+    veil: &Veil,
+    width: f32,
+    height: f32,
+    sidebar_w: f32,
+    scale: f32,
+) -> RgbaImage {
+    let scale = scale.max(0.1);
+    let pw = (width * scale).round().max(1.0) as u32;
+    let ph = (height * scale).round().max(1.0) as u32;
+    let full = compose(picture, mode, veil, pw, ph, scale);
+    let mut flat = flat(&full, sidebar_w, scale, veil, matches!(mode, Mode::Figure));
+    for p in flat.pixels_mut() {
+        p.0.swap(0, 2);
+    }
+    flat
 }
 
 /// 按钮色的色相（accent.ts 的 hueOf）：按饱和度给色相投票，洋红到桃那段只算一成，几乎全是白灰时用默认 248。
@@ -235,5 +266,19 @@ mod tests {
         // 纯色背景糊完还是那个色，再铺 30% 白。
         let px = p.get_pixel(50, 40);
         assert!((px[0] as i32 - (100.0 * 0.7 + 255.0 * 0.3) as i32).abs() <= 3, "{px:?}");
+    }
+
+    #[test]
+    fn compose_flat_bgra_handles_tiny_dimensions_and_swaps_rb() {
+        let pic = RgbaImage::from_pixel(16, 16, Rgba([220, 40, 20, 255]));
+        let veil = veil_at(50.0);
+        let tiny = compose_flat_bgra(Some(&pic), &Mode::Cover, &veil, 1.0, 1.0, 252.0, 1.0);
+        assert_eq!((tiny.width(), tiny.height()), (1, 1));
+
+        let out = compose_flat_bgra(Some(&pic), &Mode::Cover, &veil, 400.0, 200.0, 252.0, 1.0);
+        assert_eq!((out.width(), out.height()), (400, 200));
+        // BGRA：原本偏红（R>B）在 BGRA 里应为 B_byte > R_byte（index 2 > index 0）。
+        let p = out.get_pixel(320, 100);
+        assert!(p[2] > p[0], "expected BGRA channel order, got {p:?}");
     }
 }

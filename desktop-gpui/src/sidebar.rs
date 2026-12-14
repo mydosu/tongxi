@@ -36,20 +36,22 @@ impl Hub {
         let muted = rgb(0x8d949e);
         let has_update = self.services.app_update.is_some();
         div().w(px(width)).h_full().flex_none().flex().flex_col().pt(px(16.)).px(px(12.)).border_r_1().border_color(rgba(LINE))
-            // 顶部：logo、同席 / AGENT HUB、版本号、新建；这一块是拖动窗口的地方。
-            .child(div().id("brand").flex().items_center().gap(px(10.)).pt(px(2.)).px(px(6.)).pb(px(16.)).window_control_area(WindowControlArea::Drag)
-                .child(img(self.brand.clone()).size(px(34.)).flex_none())
-                .child(div().flex().flex_col()
-                    // 「同席」：19px 粗体、字间距 3px，120° 渐变字（#4f587f → #8a7cc0）。渐变 GPUI 文字填不了，逐字取渐变上的色。
-                    .child(Paragraph::letters("同席", 19., 23.75, 3., FontWeight::BOLD, vec![rgb(0x5a6290).into(), rgb(0x7f74b4).into()]))
-                    .child(div().mt(px(6.)).child(Paragraph::letters("AGENT HUB", 8.5, 12., 2.7, FontWeight::NORMAL, vec![rgb(0x898e94).into()]))))
-                .child(div().id("app-version").ml(px(10.)).px(px(5.)).py(px(3.)).rounded(px(5.)).text_size(px(11.))
+            // 顶部：只有左侧 logo + 同席标题与中间空白区挂 Drag；版本号、新建钮放在独立非 Drag 区，避免 Windows 吞点击。
+            .child(div().id("brand").flex().items_center().gap(px(10.)).pt(px(2.)).px(px(6.)).pb(px(16.))
+                .child(div().id("brand-drag").flex().items_center().gap(px(10.)).window_control_area(WindowControlArea::Drag)
+                    .child(img(self.brand.clone()).size(px(34.)).flex_none())
+                    .child(div().flex().flex_col()
+                        // 「同席」：19px 粗体、字间距 3px，120° 渐变字（#4f587f → #8a7cc0）。渐变 GPUI 文字填不了，逐字取渐变上的色。
+                        .child(Paragraph::letters("同席", 19., 23.75, 3., FontWeight::BOLD, vec![rgb(0x5a6290).into(), rgb(0x7f74b4).into()]))
+                        .child(div().mt(px(6.)).child(Paragraph::letters("AGENT HUB", 8.5, 12., 2.7, FontWeight::NORMAL, vec![rgb(0x898e94).into()])))))
+                .child(div().id("app-version").px(px(5.)).py(px(3.)).rounded(px(5.)).text_size(px(11.))
                     .text_color(if has_update { self.btn } else { rgb(0x8f949b).into() })
                     .when(has_update, |d| d.bg(self.btn.opacity(0.14)))
                     .cursor_pointer().hover(|d| d.bg(rgba(0xffffff8c)))
                     .on_click(cx.listener(|this, _, _, cx| this.check_app_update_cmd(cx)))
                     .child(if self.info.version.is_empty() { "…".into() } else { self.info.version.clone() }))
-                .child(div().id("new-conversation").ml_auto().size(px(32.)).rounded(px(9.)).flex().items_center().justify_center().cursor_pointer().hover(|d| d.bg(rgba(0xffffff99)))
+                .child(div().id("brand-drag-spacer").flex_1().h(px(34.)).window_control_area(WindowControlArea::Drag))
+                .child(div().id("new-conversation").size(px(32.)).flex_none().rounded(px(9.)).flex().items_center().justify_center().cursor_pointer().hover(|d| d.bg(rgba(0xffffff99)))
                     .on_click(cx.listener(|this, _, window, cx| this.open_new_conversation(window, cx)))
                     .child(icon("plus", 19., rgb(0x7f74b4)))))
             .child(div().h(px(37.)).flex().items_center().gap(px(7.)).px(px(10.)).rounded(px(12.)).bg(rgba(0xffffff59))
@@ -200,7 +202,7 @@ impl Hub {
                 .when(inquiries > 0, |d| d.child(div().px(px(6.)).rounded_full().bg(rgba(0xb5873a21)).text_size(px(11.)).line_height(px(17.)).text_color(rgb(0xb5873a)).child(format!("{inquiries} 问"))))
                 .child(match time { Some(t) => div().child(t), None => div().size(px(4.)).rounded_full().bg(rgb(0xb4b9c1)) })))
             // 项目群右侧的展开钮：收起时平常看不见（opacity 0，悬停才出来），展开时是淡紫圆底、箭头朝下。
-            .when(!rooms.is_empty(), |d| d.child(div().id(("expand", i)).absolute().right(px(7.)).top(px(18.)).size(px(24.)).rounded_full().flex().items_center().justify_center()
+            .when(!rooms.is_empty(), |d| d.child(div().id(("expand", i)).absolute().right(px(7.)).top(px(18.)).size(px(24.)).rounded_full().flex().items_center().justify_center().cursor_pointer()
                 .when(expanded, |d| d.bg(rgba(0xa598d824)).child(icon("chevron", 14., rgba(ACCENT2)).with_transformation(Transformation::rotate(percentage(0.25)))))
                 .when(!expanded, |d| d.opacity(0.).hover(|d| d.opacity(1.).bg(rgba(0xffffffe6))).child(icon("chevron", 14., rgba(ACCENT2))))
                 .on_click({ let id = id.clone(); cx.listener(move |this, _, _, cx| { cx.stop_propagation(); this.expanded = if this.expanded.as_deref() == Some(&id) { None } else { Some(id.clone()) }; cx.notify(); }) })));

@@ -892,6 +892,7 @@ impl Hub {
                 .id("native-sessions-backdrop")
                 .absolute()
                 .inset_0()
+                .occlude()
                 .bg(rgba(0x403e6433))
                 .flex()
                 .items_center()

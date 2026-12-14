@@ -57,6 +57,28 @@ const DEFAULT_DB: &str = r"D:\AI\tongxi\_tmp\gpui\hub-copy.db";
 const LOG: &str = r"D:\AI\tongxi\_tmp\gpui\sample.log";
 const BUILTIN_THEMES: &str = r"D:\AI\tongxi\src\assets\themes";
 const BRAND: &str = include_str!("../../src/assets/brand.svg");
+const BACKDROP_DEBOUNCE_MS: u64 = 80;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BackdropAction {
+    Hit,
+    ComposeSync,
+    UseStaleAndSchedule { schedule: bool },
+}
+
+fn decide_backdrop_action<K: PartialEq>(
+    cached_key: Option<K>,
+    pending_key: Option<K>,
+    current_key: K,
+) -> BackdropAction {
+    match cached_key {
+        Some(k) if k == current_key => BackdropAction::Hit,
+        Some(_) => BackdropAction::UseStaleAndSchedule {
+            schedule: pending_key.as_ref() != Some(&current_key),
+        },
+        None => BackdropAction::ComposeSync,
+    }
+}
 /// 七个成员运行时（main.ts 的 harnesses）和它们的 key（harnessKey）。
 pub const HARNESSES: [(&str, &str); 7] = [
     ("codex-win", "codex"), ("hermes-win", "hermes"), ("dsh-win", "dsh"), ("claude-win", "claude"),
@@ -288,6 +310,8 @@ pub struct Hub {
     mode: Mode,
     veil: Veil,
     backdrop: Option<((Size<Pixels>, f32), Arc<RenderImage>)>,
+    backdrop_seq: u64,
+    backdrop_pending: Option<(Size<Pixels>, f32)>,
     // ---- 测量 ----
     started: Instant,
     first_frame: bool,
@@ -330,7 +354,7 @@ impl Hub {
             hud_active: false, main_window: gpui_kit::Window::window_handle(window),
             thumbs, scroller, input, search, sidebar_scroll: ScrollHandle::new(), sidebar_scrolled: false, faces: HashMap::new(),
             btn: hsla(248. / 360., 0.34, 0.64, 1.), btn_soft: hsla(0., 0., 1., 0.64), brand: ui::svg_image(BRAND).expect("brand.svg"),
-            theme_id: "chenwu".into(), theme_veil: 50., picture: None, mode: Mode::Cover, veil: backdrop::veil_at(50.), backdrop: None,
+            theme_id: "chenwu".into(), theme_veil: 50., picture: None, mode: Mode::Cover, veil: backdrop::veil_at(50.), backdrop: None, backdrop_seq: 0, backdrop_pending: None,
             started, first_frame: false, switching: None, open_arg: args.open.clone(), scroll_to: args.scroll_to, autoscroll: args.autoscroll, switch_test: args.switch_test,
             auto: None, _subscriptions: subscriptions,
         };
@@ -660,21 +684,69 @@ impl Hub {
         }).detach();
     }
 
-    /// 侧栏和主区贴满窗口，背景连同两块的磨砂一起合成一张图；窗口尺寸或缩放变了才重算。
-    // shortcut: 拖动改窗口大小时每次都同步重合成（约百毫秒），拖起来会顿；真做时改成停手后再合成、期间拉伸旧图。
-    fn ensure_backdrop(&mut self, window: &mut Window) -> Arc<RenderImage> {
+    /// 侧栏和主区贴满窗口，背景连同两块的磨砂一起合成一张图；窗口尺寸或缩放变了后走 80ms 去抖异步合成，期间直接复用旧图拉伸显示（0ms 阻塞）。
+    fn ensure_backdrop(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Arc<RenderImage> {
         let key = (window.viewport_size(), window.scale_factor());
-        if let Some((k, img)) = &self.backdrop { if *k == key { return img.clone(); } }
-        let t = Instant::now();
+        let cached_key = self.backdrop.as_ref().map(|(k, _)| *k);
+        match decide_backdrop_action(cached_key, self.backdrop_pending, key) {
+            BackdropAction::Hit => self.backdrop.as_ref().unwrap().1.clone(),
+            BackdropAction::UseStaleAndSchedule { schedule } => {
+                if schedule {
+                    self.schedule_backdrop_compose(key, window, cx);
+                }
+                self.backdrop.as_ref().unwrap().1.clone()
+            }
+            BackdropAction::ComposeSync => {
+                self.backdrop_seq = self.backdrop_seq.wrapping_add(1);
+                self.backdrop_pending = None;
+                let t = Instant::now();
+                let (vp, scale) = key;
+                let (w, h) = (f32::from(vp.width), f32::from(vp.height));
+                let bgra = backdrop::compose_flat_bgra(self.picture.as_ref(), &self.mode, &self.veil, w, h, sidebar::width(w), scale);
+                let img = Arc::new(RenderImage::new(vec![image::Frame::new(bgra)]));
+                self.backdrop = Some((key, img.clone()));
+                log(format!("backdrop {}x{} scale {scale} 同步合成 {:.1}ms", (w * scale) as u32, (h * scale) as u32, t.elapsed().as_secs_f32() * 1000.0));
+                img
+            }
+        }
+    }
+
+    fn schedule_backdrop_compose(&mut self, key: (Size<Pixels>, f32), window: &mut Window, cx: &mut Context<Self>) {
+        self.backdrop_seq = self.backdrop_seq.wrapping_add(1);
+        self.backdrop_pending = Some(key);
+        let seq = self.backdrop_seq;
         let (vp, scale) = key;
         let (w, h) = (f32::from(vp.width), f32::from(vp.height));
-        let full = backdrop::compose(self.picture.as_ref(), &self.mode, &self.veil, (w * scale) as u32, (h * scale) as u32, scale);
-        let flat = backdrop::flat(&full, sidebar::width(w), scale, &self.veil, matches!(self.mode, Mode::Figure));
-        if let Some((_, old)) = self.backdrop.take() { let _ = window.drop_image(old); }
-        let img = ui::render_image(flat);
-        self.backdrop = Some((key, img.clone()));
-        log(format!("backdrop {}x{} scale {scale} 合成 {:.1}ms", (w * scale) as u32, (h * scale) as u32, t.elapsed().as_secs_f32() * 1000.0));
-        img
+        cx.spawn_in(window, async move |this, cx| {
+            cx.background_executor().timer(Duration::from_millis(BACKDROP_DEBOUNCE_MS)).await;
+            let Ok(Some((picture, mode, veil))) = this.update(cx, |this, _| {
+                (this.backdrop_seq == seq && this.backdrop.is_some())
+                    .then(|| (this.picture.clone(), this.mode, this.veil))
+            }) else {
+                return;
+            };
+            let t = Instant::now();
+            let bgra = cx
+                .background_executor()
+                .spawn(async move {
+                    backdrop::compose_flat_bgra(picture.as_ref(), &mode, &veil, w, h, sidebar::width(w), scale)
+                })
+                .await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                if this.backdrop_seq != seq || this.backdrop.is_none() {
+                    return;
+                }
+                if let Some((_, old)) = this.backdrop.take() {
+                    let _ = window.drop_image(old);
+                }
+                let img = Arc::new(RenderImage::new(vec![image::Frame::new(bgra)]));
+                this.backdrop = Some((key, img));
+                this.backdrop_pending = None;
+                log(format!("backdrop {}x{} scale {scale} 异步合成 {:.1}ms", (w * scale) as u32, (h * scale) as u32, t.elapsed().as_secs_f32() * 1000.0));
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     // ---------- 测量 ----------
@@ -740,7 +812,7 @@ impl Hub {
 
 impl Render for Hub {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let bg = self.ensure_backdrop(window);
+        let bg = self.ensure_backdrop(window, cx);
         if !self.first_frame {
             self.first_frame = true;
             let started = self.started;
@@ -756,7 +828,7 @@ impl Render for Hub {
 
         let vp = window.viewport_size();
         let side_w = sidebar::width(f32::from(vp.width));
-        let window_button = |id: &'static str, glyph: &'static str| div().id(id).size(px(32.)).rounded(px(8.)).flex().items_center().justify_center()
+        let window_button = |id: &'static str, glyph: &'static str| div().id(id).size(px(32.)).rounded(px(8.)).flex().items_center().justify_center().cursor_pointer()
             // □ × 用 Noto Sans SC 会是全角大方块；Chromium 实际落到了 Segoe UI 上，这里也指定它。
             .font_family("Segoe UI").text_size(px(15.)).text_color(rgb(0x666d8c)).hover(|d| d.bg(rgba(0xffffff8c))).child(glyph);
         let main = self.main_area(window, cx);
@@ -764,7 +836,7 @@ impl Render for Hub {
         let toast = self.toast.clone();
         let hud_active = self.hud_active;
         div().size_full().relative().font_family(SANS).text_size(px(14.)).text_color(rgba(INK))
-            .child(img(bg).absolute().top_0().left_0().w(vp.width).h(vp.height))
+            .child(img(bg).absolute().top_0().left_0().w(vp.width).h(vp.height).object_fit(ObjectFit::Fill))
             .child(div().absolute().top_0().left_0().size_full().flex().child(self.sidebar(side_w, window, cx)).child(main))
             // 窗口按钮：和会话头同一行、贴主区右上角（HUD、最小化、最大化、退出）。
             .child(div().absolute().top(px(18.)).right(px(12.)).flex().gap(px(2.))
@@ -1385,7 +1457,7 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
-    use super::parse_args;
+    use super::{decide_backdrop_action, parse_args, BackdropAction};
 
     #[test]
     fn cli_mode_selection_keeps_gateway_and_snapshot_while_defaulting_to_in_process() {
@@ -1400,5 +1472,52 @@ mod tests {
 
         let db_args = parse_args(["--db", r"D:\tmp\copy.db"]);
         assert!(db_args.explicit_db && db_args.gateway.is_none());
+    }
+
+    #[test]
+    fn backdrop_resize_uses_stale_cache_and_debounces_async_compose() {
+        assert_eq!(
+            decide_backdrop_action(None, None, (960, 818)),
+            BackdropAction::ComposeSync
+        );
+        assert_eq!(
+            decide_backdrop_action(Some((960, 818)), None, (960, 818)),
+            BackdropAction::Hit
+        );
+        assert_eq!(
+            decide_backdrop_action(Some((960, 818)), None, (1024, 840)),
+            BackdropAction::UseStaleAndSchedule { schedule: true }
+        );
+        // 同一新尺寸的中间重绘不重复起定时器。
+        assert_eq!(
+            decide_backdrop_action(Some((960, 818)), Some((1024, 840)), (1024, 840)),
+            BackdropAction::UseStaleAndSchedule { schedule: false }
+        );
+        // 拖到新尺寸重新调度，取消旧防抖任务。
+        assert_eq!(
+            decide_backdrop_action(Some((960, 818)), Some((1024, 840)), (1100, 880)),
+            BackdropAction::UseStaleAndSchedule { schedule: true }
+        );
+    }
+
+    #[test]
+    fn drag_areas_never_wrap_header_actions_or_sidebar_buttons() {
+        let ui_src = include_str!("ui.rs");
+        let page_header_src = ui_src.split("pub fn page_header(").nth(1).unwrap().split("pub fn title_block(").next().unwrap();
+        // 外层 chat-header 不得挂 Drag，只有 chat-header-drag 包裹 heading 才挂 Drag。
+        let outer_header = page_header_src.split("chat-header-drag").next().unwrap();
+        assert!(!outer_header.contains("WindowControlArea::Drag"), "outer page_header must not carry Drag");
+        let after_drag = page_header_src.split("WindowControlArea::Drag").nth(1).unwrap();
+        assert!(after_drag.contains(".child(heading)") && after_drag.contains(".child(actions)"));
+
+        let sidebar_src = include_str!("sidebar.rs");
+        let brand_src = sidebar_src.split(r#".id("brand")"#).nth(1).unwrap().split(r#".id("conversations")"#).next().unwrap();
+        // #brand 外层和按钮自身不得在 Drag 内，Drag 只在 brand-drag 与 brand-drag-spacer 上。
+        let before_brand_drag = brand_src.split(r#".id("brand-drag")"#).next().unwrap();
+        assert!(!before_brand_drag.contains("WindowControlArea::Drag"));
+        let app_version_segment = brand_src.split(r#".id("app-version")"#).nth(1).unwrap().split(r#".id("brand-drag-spacer")"#).next().unwrap();
+        assert!(!app_version_segment.contains("WindowControlArea::Drag"));
+        let new_conv_segment = brand_src.split(r#".id("new-conversation")"#).nth(1).unwrap().split(r#".child(icon("search""#).next().unwrap();
+        assert!(!new_conv_segment.contains("WindowControlArea::Drag"));
     }
 }
