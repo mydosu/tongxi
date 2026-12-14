@@ -15,6 +15,7 @@ mod dialogs;
 mod gpui_shell;
 mod hud;
 mod inquiries;
+mod math;
 mod md;
 mod member_panel;
 mod native_sessions;
