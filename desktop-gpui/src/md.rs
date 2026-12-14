@@ -1,13 +1,13 @@
-//! 同席成员输出的小 Markdown（src/agent_markdown.ts 的同款规则）：段内每行硬换行、标题一律 h3、
-//! 只认行内代码和 **粗体**；排版数值照 agent_transcript.css + styles.css（气泡）+ theme.css，块间距按网页 margin 折叠取大值。
-//! 本机图片 `![说明](绝对路径)` 画成预览、`[文件名](绝对路径)` 画成可定位的文件钮；公式另立一步（原样显示文字）。
+//! 同席成员输出的小 Markdown（src/agent_markdown.ts + src/math.ts 的同款规则）：段内每行硬换行、标题一律 h3、
+//! 只认行内代码、**粗体** 与 LaTeX 公式（`$…$` / `$$…$$` / `\(…\)` / `\[…\]`）；排版数值照 agent_transcript.css + styles.css + theme.css，块间距按网页 margin 折叠取大值。
+//! 本机图片 `![说明](绝对路径)` 画成预览、`[文件名](绝对路径)` 画成可定位的文件钮。
 
 use std::{cell::RefCell, collections::HashMap, ops::Range, path::{Path, PathBuf}, sync::Arc};
 
 use gpui_kit::{prelude::FluentBuilder as _, *};
 use serde_json::json;
 
-use crate::{text::{Kind, Paragraph, Span as TextSpan}, transport::invoke, ui::{self, MONO}, Hub};
+use crate::{math, text::{Kind, Paragraph, Span as TextSpan}, transport::invoke, ui::{self, MONO}, Hub};
 
 #[derive(Clone, Copy, PartialEq)]
 enum Span { Plain, Bold, Code }
@@ -15,23 +15,61 @@ enum Span { Plain, Bold, Code }
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Align { Left, Center, Right }
 
-pub enum Block { Para(Vec<String>), List(bool, Vec<String>), Code(String), Heading(String), Quote(String), Table(Vec<Vec<String>>, Vec<Align>) }
+pub enum Block {
+    Para(Vec<String>),
+    List(bool, Vec<String>),
+    Code(String),
+    Heading(String),
+    Quote(String),
+    Table(Vec<Vec<String>>, Vec<Align>),
+    MathBlock(String),
+}
 
 pub fn parse(text: &str) -> Vec<Block> {
     let mut out = Vec::new();
     let (mut para, mut list, mut table): (Vec<String>, Option<(bool, Vec<String>)>, Vec<String>) = (Vec::new(), None, Vec::new());
     let mut fence: Option<String> = None;
     let mut code: Vec<String> = Vec::new();
+    // 跨行公式块（$$ 或 \[ 独占行首且同行未闭合），对齐 agent_markdown.ts 46-59
+    let mut math_block: Option<(&'static str, Vec<String>)> = None;
     let flush = |para: &mut Vec<String>, out: &mut Vec<Block>| if !para.is_empty() { out.push(Block::Para(std::mem::take(para))); };
     let close = |list: &mut Option<(bool, Vec<String>)>, out: &mut Vec<Block>| if let Some((o, items)) = list.take() { out.push(Block::List(o, items)); };
     for line in text.split('\n') {
         let trimmed = line.trim_start();
-        if fence.is_none() && line.trim().starts_with('|') && line.trim().ends_with('|') && line.trim().len() > 1 {
+        if fence.is_none() && math_block.is_none() && line.trim().starts_with('|') && line.trim().ends_with('|') && line.trim().len() > 1 {
             if table.is_empty() { flush(&mut para, &mut out); close(&mut list, &mut out); }
             table.push(line.to_string());
             continue;
         }
         flush_table(&mut table, &mut para, &mut out);
+        if let Some((close_tok, ref mut mlines)) = math_block {
+            if let Some(end) = line.find(close_tok) {
+                mlines.push(line[..end].to_string());
+                out.push(Block::MathBlock(mlines.join("\n")));
+                math_block = None;
+            } else {
+                mlines.push(line.to_string());
+            }
+            continue;
+        }
+        if fence.is_none() {
+            let t = line.trim();
+            if let Some(rest) = t.strip_prefix("$$") {
+                if !rest.contains("$$") {
+                    flush(&mut para, &mut out);
+                    close(&mut list, &mut out);
+                    math_block = Some(("$$", vec![rest.to_string()]));
+                    continue;
+                }
+            } else if let Some(rest) = t.strip_prefix("\\[") {
+                if !rest.contains("\\]") {
+                    flush(&mut para, &mut out);
+                    close(&mut list, &mut out);
+                    math_block = Some(("\\]", vec![rest.to_string()]));
+                    continue;
+                }
+            }
+        }
         let marker = { let t = trimmed; let n = t.chars().take_while(|c| *c == '`').count().max(t.chars().take_while(|c| *c == '~').count()); (n >= 3).then(|| t[..n].to_string()) };
         if let Some(f) = &fence {
             if marker.as_ref().is_some_and(|m| m.as_bytes()[0] == f.as_bytes()[0] && m.len() >= f.len()) { out.push(Block::Code(code.join("\n"))); code.clear(); fence = None; } else { code.push(line.to_string()); }
@@ -55,6 +93,16 @@ pub fn parse(text: &str) -> Vec<Block> {
     flush(&mut para, &mut out);
     close(&mut list, &mut out);
     if fence.is_some() { out.push(Block::Code(code.join("\n"))); }
+    if let Some((close_tok, mut mlines)) = math_block {
+        // 流式中未闭合的块级公式先按原文段落显示（agent_markdown.ts 84 行）。
+        let open_tok = if close_tok == "$$" { "$$" } else { "\\[" };
+        if let Some(first) = mlines.first_mut() {
+            *first = format!("{open_tok}{first}");
+        } else {
+            mlines.push(open_tok.into());
+        }
+        out.push(Block::Para(mlines));
+    }
     out
 }
 
@@ -171,23 +219,110 @@ pub fn local_links(text: &str) -> Vec<Link> {
     out
 }
 
-/// 一行里的片段：普通文字（含行内代码，原样交给 rich 去排）或本机链接。反引号里的链接不算。
-enum Seg { Text(String), Link(Link) }
+/// 对照 `src/math.ts` `MATH` 正则：按从左到右扫描 `$$…$$`、`\[…\]`、`\(…\)`、`(?<![\\$\w])\$(?![\s$])([^$\n]+?)(?<![\s\\])\$(?![\w$])`。
+fn find_next_math(s: &str, from: usize) -> Option<(usize, usize, &str, bool)> {
+    let bytes = s.as_bytes();
+    if from >= bytes.len() || (!bytes[from..].contains(&b'$') && !bytes[from..].contains(&b'\\')) {
+        return None;
+    }
+    let is_js_word = |c: char| c.is_ascii_alphanumeric() || c == '_';
+    for (rel, ch) in s[from..].char_indices() {
+        let i = from + rel;
+        let rest = &s[i..];
+        if rest.starts_with("$$") {
+            if let Some(end_rel) = rest[2..].find("$$").filter(|r| *r > 0) {
+                let end = i + 2 + end_rel + 2;
+                return Some((i, end, &rest[2..2 + end_rel], true));
+            }
+        } else if rest.starts_with("\\[") {
+            if let Some(end_rel) = rest[2..].find("\\]").filter(|r| *r > 0) {
+                let end = i + 2 + end_rel + 2;
+                return Some((i, end, &rest[2..2 + end_rel], true));
+            }
+        } else if rest.starts_with("\\(") {
+            if let Some(end_rel) = rest[2..].find("\\)").filter(|r| *r > 0) {
+                let end = i + 2 + end_rel + 2;
+                return Some((i, end, &rest[2..2 + end_rel], false));
+            }
+        } else if ch == '$' {
+            let prev = s[..i].chars().next_back();
+            let prev_ok = prev.is_none_or(|c| c != '\\' && c != '$' && !is_js_word(c));
+            let after_open = rest[1..].chars().next();
+            let open_ok = after_open.is_some_and(|c| !c.is_whitespace() && c != '$');
+            if !prev_ok || !open_ok {
+                continue;
+            }
+            for (c_rel, c) in rest[1..].char_indices() {
+                if c == '\n' {
+                    break;
+                }
+                if c == '$' {
+                    let close = i + 1 + c_rel;
+                    let before_close = s[..close].chars().next_back();
+                    let close_prev_ok = before_close.is_some_and(|pc| !pc.is_whitespace() && pc != '\\');
+                    let after_close = s[close + 1..].chars().next();
+                    let close_next_ok = after_close.is_none_or(|nc| nc != '$' && !is_js_word(nc));
+                    if close_prev_ok && close_next_ok {
+                        return Some((i, close + 1, &s[i + 1..close], false));
+                    }
+                    break;
+                }
+            }
+        }
+    }
+    None
+}
+
+fn has_math_delimiter(s: &str) -> bool {
+    s.contains('$') || s.contains("\\(") || s.contains("\\[")
+}
+
+/// 一行里的片段：普通文字（含行内代码）、LaTeX 公式或本机链接。反引号里的公式/链接都不算；公式先于本机链接识别。
+enum Seg {
+    Text(String),
+    Link(Link),
+    Math { raw: String, tex: String, display: bool },
+}
+
+fn push_plain_links(plain: &str, out: &mut Vec<Seg>) {
+    let push_text = |t: &str, out: &mut Vec<Seg>| if !t.is_empty() {
+        match out.last_mut() {
+            Some(Seg::Text(p)) => p.push_str(t),
+            _ => out.push(Seg::Text(t.to_string())),
+        }
+    };
+    let mut last = 0;
+    for l in local_links(plain) {
+        push_text(&plain[last..l.range.start], out);
+        last = l.range.end;
+        out.push(Seg::Link(l));
+    }
+    push_text(&plain[last..], out);
+}
 
 fn line_segs(line: &str) -> Vec<Seg> {
     let mut out: Vec<Seg> = Vec::new();
-    let push_text = |t: &str, out: &mut Vec<Seg>| if !t.is_empty() { match out.last_mut() { Some(Seg::Text(p)) => p.push_str(t), _ => out.push(Seg::Text(t.to_string())) } };
+    let push_text = |t: &str, out: &mut Vec<Seg>| if !t.is_empty() {
+        match out.last_mut() {
+            Some(Seg::Text(p)) => p.push_str(t),
+            _ => out.push(Seg::Text(t.to_string())),
+        }
+    };
     let mut rest = line;
     loop {
         let code = rest.find('`').and_then(|a| rest[a + 1..].find('`').map(|b| (a, b)));
         let plain = &rest[..code.map_or(rest.len(), |(a, _)| a)];
-        let mut last = 0;
-        for l in local_links(plain) {
-            push_text(&plain[last..l.range.start], &mut out);
-            last = l.range.end;
-            out.push(Seg::Link(l));
+        let mut cursor = 0;
+        while let Some((start, end, tex, display)) = find_next_math(plain, cursor) {
+            push_plain_links(&plain[cursor..start], &mut out);
+            out.push(Seg::Math {
+                raw: plain[start..end].to_string(),
+                tex: tex.to_string(),
+                display,
+            });
+            cursor = end;
         }
-        push_text(&plain[last..], &mut out);
+        push_plain_links(&plain[cursor..], &mut out);
         let Some((a, b)) = code else { break };
         push_text(&rest[a..a + b + 2], &mut out);
         rest = &rest[a + b + 2..];
@@ -284,6 +419,7 @@ impl Style {
             Block::Code(_) => (self.pre_m, self.pre_m),
             Block::List(..) => (self.list_mt, self.list_mb),
             Block::Table(..) => (self.table_mt, self.table_mb),
+            Block::MathBlock(_) => (6., 6.),
         }
     }
 }
@@ -335,31 +471,118 @@ pub fn flow_tokens(text: &str) -> Vec<String> {
     out
 }
 
-/// 几行拼成一段；有本机链接的行按网页那样同行排：文字切成小块、文件钮夹在中间，一起 flex-wrap；图片独占一行。
-fn inline_lines(lines: &[String], size: f32, line: f32, color: Hsla, style: &Style, id: u64, links: Option<&mut Links>) -> AnyElement {
-    let rich_of = |ls: &[String]| rich(ls, size, line, color).code_bg(style.code_bg);
-    let Some(links) = links.filter(|_| lines.iter().any(|l| l.contains("](") && !local_links(l).is_empty())) else { return rich_of(lines).into_any_element() };
+fn render_math_block_el(formula: math::RenderedFormula, eid: SharedString) -> AnyElement {
+    div()
+        .id(eid)
+        .w_full()
+        .max_w_full()
+        .overflow_x_scroll()
+        .py(px(2.))
+        .child(
+            div()
+                .min_w_full()
+                .flex()
+                .justify_center()
+                .child(
+                    img(formula.image)
+                        .flex_none()
+                        .w(px(formula.width))
+                        .h(px(formula.height))
+                        .object_fit(ObjectFit::Contain),
+                ),
+        )
+        .into_any_element()
+}
+
+fn render_math_inline_el(formula: math::RenderedFormula, body_size: f32, line_height: f32) -> AnyElement {
+    let text_desc = math::estimated_text_descent(body_size, line_height);
+    let shift = text_desc - formula.depth;
+    let w = formula.width;
+    let h = formula.height;
+    let pic = img(formula.image).flex_none().w(px(w)).h(px(h)).object_fit(ObjectFit::Contain);
+    if shift >= 0.0 {
+        div().flex_none().pb(px(shift)).child(pic).into_any_element()
+    } else {
+        div().flex_none().relative().top(px(-shift)).child(pic).into_any_element()
+    }
+}
+
+/// 几行拼成一段；含本机链接或 LaTeX 公式的行按网页那样同行排：文字切成小块、公式按基线对齐；块级公式居中独立成行并支持横向滚动。
+fn inline_lines(lines: &[String], size: f32, line: f32, color: Hsla, weight: FontWeight, style: &Style, id: u64, mut links: Option<&mut Links>) -> AnyElement {
+    let rich_of = |ls: &[String]| rich(ls, size, line, color).code_bg(style.code_bg).weight(weight);
+    let has_links = links.is_some() && lines.iter().any(|l| l.contains("](") && !local_links(l).is_empty());
+    let has_math = lines.iter().any(|l| has_math_delimiter(l));
+    if !has_links && !has_math {
+        return rich_of(lines).into_any_element();
+    }
     let mut col = div().flex().flex_col().w_full();
-    for (li, l) in lines.iter().enumerate() {
-        if local_links(l).is_empty() { col = col.child(rich_of(std::slice::from_ref(l))); continue; }
-        let mut row = div().flex().flex_wrap().items_center().w_full();
-        for (si, seg) in line_segs(l).into_iter().enumerate() {
-            let ix = li * 64 + si;
-            match seg {
-                Seg::Text(t) => for (pi, (piece, kind)) in spans(&t).into_iter().enumerate() {
-                    let kind = match kind { Span::Plain => Kind::Plain, Span::Bold => Kind::Bold, Span::Code => Kind::Code };
-                    for tok in flow_tokens(&piece) {
-                        let gap = if tok.ends_with(' ') { size * 0.28 } else { 0. };
-                        let p = Paragraph::inline(vec![TextSpan { text: tok, kind }], size, line, color).code_bg(style.code_bg);
-                        row = row.child(div().mr(px(gap)).child(p));
-                    }
-                    let _ = pi;
-                },
-                Seg::Link(k) if k.image => row = row.child(div().w_full().child(link_element(&k, id, ix, &links.hub, links.cx))),
-                Seg::Link(k) => row = row.child(link_element(&k, id, ix, &links.hub, links.cx)),
+    let push_text_tokens = |mut row: Div, text: &str| -> Div {
+        for (piece, kind) in spans(text) {
+            let kind = match kind { Span::Plain => Kind::Plain, Span::Bold => Kind::Bold, Span::Code => Kind::Code };
+            for tok in flow_tokens(&piece) {
+                let gap = if tok.ends_with(' ') { size * 0.28 } else { 0. };
+                let p = Paragraph::inline(vec![TextSpan { text: tok, kind }], size, line, color).code_bg(style.code_bg).weight(weight);
+                row = row.child(div().mr(px(gap)).child(p));
             }
         }
-        col = col.child(row);
+        row
+    };
+    for (li, l) in lines.iter().enumerate() {
+        let segs = line_segs(l);
+        if segs.iter().all(|s| matches!(s, Seg::Text(_))) {
+            col = col.child(rich_of(std::slice::from_ref(l)));
+            continue;
+        }
+        let mut row = div().flex().flex_wrap().items_end().w_full();
+        let mut row_has_items = false;
+        for (si, seg) in segs.into_iter().enumerate() {
+            let ix = li * 64 + si;
+            match seg {
+                Seg::Text(t) => {
+                    row = push_text_tokens(row, &t);
+                    row_has_items = true;
+                }
+                Seg::Math { raw, tex, display } => match math::render_math(&tex, display, size, color) {
+                    Some(formula) if display => {
+                        if row_has_items {
+                            col = col.child(row);
+                            row = div().flex().flex_wrap().items_end().w_full();
+                            row_has_items = false;
+                        }
+                        let eid = SharedString::from(format!("md-math-{id}-{ix}"));
+                        col = col.child(div().w_full().my(px(6.)).child(render_math_block_el(formula, eid)));
+                    }
+                    Some(formula) => {
+                        row = row.child(render_math_inline_el(formula, size, line));
+                        row_has_items = true;
+                    }
+                    None => {
+                        row = push_text_tokens(row, &raw);
+                        row_has_items = true;
+                    }
+                },
+                Seg::Link(k) if k.image => {
+                    if let Some(ref mut lks) = links {
+                        row = row.child(div().w_full().child(link_element(&k, id, ix, &lks.hub, lks.cx)));
+                        row_has_items = true;
+                    } else {
+                        row = push_text_tokens(row, &k.label);
+                        row_has_items = true;
+                    }
+                }
+                Seg::Link(k) => {
+                    if let Some(ref mut lks) = links {
+                        row = row.child(link_element(&k, id, ix, &lks.hub, lks.cx));
+                    } else {
+                        row = push_text_tokens(row, &k.label);
+                    }
+                    row_has_items = true;
+                }
+            }
+        }
+        if row_has_items {
+            col = col.child(row);
+        }
     }
     col.into_any_element()
 }
@@ -370,23 +593,34 @@ pub fn render_styled(blocks: &[Block], id: u64, size: f32, line: f32, color: Hsl
     for (i, b) in blocks.iter().enumerate() {
         let (top, bottom) = gaps[i];
         let m = |d: Div| d.mt(px(top)).mb(px(bottom));
+        let bid = id.wrapping_mul(1000).wrapping_add(i as u64);
         out = out.child(match b {
-            Block::Para(lines) => m(div().child(inline_lines(lines, size, line, color, &style, id, links.as_deref_mut()))).into_any_element(),
-            Block::Heading(t) => m(div().child(rich(std::slice::from_ref(t), style.h_size, style.h_line, color).code_bg(style.code_bg).weight(FontWeight::SEMIBOLD))).into_any_element(),
+            Block::Para(lines) => m(div().child(inline_lines(lines, size, line, color, FontWeight::NORMAL, &style, id, links.as_deref_mut()))).into_any_element(),
+            Block::Heading(t) => m(div().child(inline_lines(std::slice::from_ref(t), style.h_size, style.h_line, color, FontWeight::SEMIBOLD, &style, bid, links.as_deref_mut()))).into_any_element(),
             // 第二轮扁平（theme.css）：引用块去左线，圆角 8、淡白底、内边距 8/14。
             Block::Quote(t) => m(div().px(px(14.)).py(px(8.)).rounded(px(8.)).bg(rgba(0xffffff59))
-                .child(rich(std::slice::from_ref(t), size, line, rgb(style.quote_color).into()).code_bg(style.code_bg))).into_any_element(),
-            Block::Code(code) => m(div().child(div().id(("pre", id.wrapping_mul(1000).wrapping_add(i as u64))).overflow_x_scroll().px(px(style.pre_px)).py(px(style.pre_py)).rounded(px(7.)).bg(rgba(style.pre_bg))
+                .child(inline_lines(std::slice::from_ref(t), size, line, rgb(style.quote_color).into(), FontWeight::NORMAL, &style, bid, links.as_deref_mut()))).into_any_element(),
+            Block::Code(code) => m(div().child(div().id(("pre", bid)).overflow_x_scroll().px(px(style.pre_px)).py(px(style.pre_py)).rounded(px(7.)).bg(rgba(style.pre_bg))
                 // pre 的字号 × .9 是里面 code 的字号，行高仍是 pre 自己的（成员 13px×1.7，气泡 12.5px×1.7）。
                 .font_family(MONO).text_size(px(style.pre_font)).line_height(px(style.pre_line)).text_color(rgb(0x57677b)).whitespace_nowrap()
                 .child(code.clone()))).into_any_element(),
+            Block::MathBlock(tex) => {
+                if let Some(formula) = math::render_math(tex, true, size, color) {
+                    let eid = SharedString::from(format!("md-math-blk-{bid}"));
+                    m(div().w_full().child(render_math_block_el(formula, eid))).into_any_element()
+                } else {
+                    m(div().child(div().id(("pre-math", bid)).overflow_x_scroll().px(px(style.pre_px)).py(px(style.pre_py)).rounded(px(7.)).bg(rgba(style.pre_bg))
+                        .font_family(MONO).text_size(px(style.pre_font)).line_height(px(style.pre_line)).text_color(rgb(0x57677b)).whitespace_nowrap()
+                        .child(tex.clone()))).into_any_element()
+                }
+            }
             Block::List(ordered, items) => {
                 let (ls, ll) = if style.bubble { (size, line) } else { (14., 25.9) };
                 let mut list = div().flex().flex_col().text_size(px(ls)).line_height(px(ll));
                 for (k, item) in items.iter().enumerate() {
                     let marker = if *ordered { format!("{}.", k + 1) } else { "•".into() };
                     list = list.child(div().flex().my(px(style.li_my)).child(div().w(px(22.)).flex_none().flex().justify_end().pr(px(6.)).child(marker))
-                        .child(div().flex_1().min_w_0().child(inline_lines(std::slice::from_ref(item), ls, ll, color, &style, id.wrapping_add(k as u64 + 1), links.as_deref_mut()))));
+                        .child(div().flex_1().min_w_0().child(inline_lines(std::slice::from_ref(item), ls, ll, color, FontWeight::NORMAL, &style, id.wrapping_add(k as u64 + 1), links.as_deref_mut()))));
                 }
                 m(list).into_any_element()
             }
@@ -406,11 +640,11 @@ pub fn render_styled(blocks: &[Block], id: u64, size: f32, line: f32, color: Hsl
                         cell.style().flex_grow = Some(*w);
                         let text = cells.get(c).cloned().unwrap_or_default();
                         // 单元格里的本机链接也认（和正文一样）。
-                        tr = tr.child(cell.child(inline_lines(&[text], font, lh, color, &style, id.wrapping_add((r * 16 + c) as u64 + 1000), links.as_deref_mut())));
+                        tr = tr.child(cell.child(inline_lines(&[text], font, lh, color, FontWeight::NORMAL, &style, id.wrapping_add((r * 16 + c) as u64 + 1000), links.as_deref_mut())));
                     }
                     body = body.child(tr);
                 }
-                m(div().child(div().id(("table", id.wrapping_mul(1000).wrapping_add(i as u64))).max_w_full().overflow_x_scroll().rounded(px(10.)).border_1().border_color(rgba(0xcdcde4b2)).bg(rgba(0xffffff8c))
+                m(div().child(div().id(("table", bid)).max_w_full().overflow_x_scroll().rounded(px(10.)).border_1().border_color(rgba(0xcdcde4b2)).bg(rgba(0xffffff8c))
                     .child(body))).into_any_element()
             }
         });
@@ -500,5 +734,33 @@ mod tests {
         assert_eq!(l[0].path, "C:\\a b\\c.txt");
         assert_eq!(l[1].path, "C:/a b/c.txt");
         assert_eq!(local_links("`![x](C:\\a.png)`").len(), 1); // 链接识别本身不管反引号，行内由 line_segs 排除
+    }
+
+    #[test]
+    fn dollar_inside_backticks_is_not_math_and_math_beats_local_links() {
+        let segs = super::line_segs("看 `$E=mc^2$` 再看速度 $v=\\frac{\\Delta x}{\\Delta t}$ 以及花费 $5 和 $10");
+        let math_count = segs.iter().filter(|s| matches!(s, super::Seg::Math { .. })).count();
+        assert_eq!(math_count, 1);
+        assert!(segs.iter().any(|s| matches!(s, super::Seg::Text(t) if t.contains("`$E=mc^2$`"))));
+        assert!(segs.iter().any(|s| matches!(s, super::Seg::Text(t) if t.contains("$5 和 $10"))));
+
+        // 公式里的 [a](C:\x.txt) 不会被当成本机文件链接
+        let segs2 = super::line_segs(r"公式 $[x](C:\a.txt)$ 完了");
+        assert!(!segs2.iter().any(|s| matches!(s, super::Seg::Link(_))));
+        assert!(segs2.iter().any(|s| matches!(s, super::Seg::Math { .. })));
+    }
+
+    #[test]
+    fn parses_block_math_delimiters_and_streaming_unclosed() {
+        let b = parse("前言\n$$\n\\sum_{i=1}^n i\n$$\n\\[\nx^2+1\n\\]\n未闭合：\n$$\na+b");
+        assert!(matches!(&b[1], Block::MathBlock(t) if t.contains(r"\sum_{i=1}^n i")));
+        assert!(matches!(&b[2], Block::MathBlock(t) if t.contains("x^2+1")));
+        // 未闭合的块级公式先按普通段落原样显示
+        assert!(matches!(&b[4], Block::Para(lines) if lines[0].starts_with("$$")));
+
+        // 单行 \[...\] / \(...\) 也识别
+        let segs = super::line_segs(r"行内 \(a+b\) 和单行块 \[c+d\]");
+        assert_eq!(segs.iter().filter(|s| matches!(s, super::Seg::Math { display: false, .. })).count(), 1);
+        assert_eq!(segs.iter().filter(|s| matches!(s, super::Seg::Math { display: true, .. })).count(), 1);
     }
 }
