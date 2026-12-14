@@ -5,7 +5,7 @@
 use std::collections::{HashMap, HashSet};
 
 use gpui_kit::{
-    component::input::{Input, InputEvent, InputState},
+    component::input::{Input, InputEvent, InputState, Textarea},
     prelude::FluentBuilder as _,
     *,
 };
@@ -28,7 +28,7 @@ use crate::{
     snapshot::base_agent,
     transport::{invoke, supports_desktop_only},
     types::{
-        BindingChoice, Conversation, ConversationDetail, Discussion, Project, RoleChoice,
+        BindingChoice, ChatQuestion, Conversation, ConversationDetail, Discussion, Project, RoleChoice,
         RuntimeSnapshot,
     },
     ui::{self, icon, primary_button, text_button, ModalBackdropGuard, ACCENT2, INK, LINE},
@@ -1681,6 +1681,324 @@ impl Hub {
         )
     }
 
+    /// 消息右键菜单（src/styles.css:29-36 / src/theme.css:263，R4-A-5）：
+    /// min-width 204px（190 + padding*2 + border*2）、圆角 12px、高不透亮奶白底 + 双层投影。
+    pub fn render_message_context_menu(
+        hub: &Hub,
+        window: &Window,
+        cx: &mut Context<Hub>,
+    ) -> Option<AnyElement> {
+        let (at, target) = hub.chat_overlay.msg_menu()?;
+        let vp = window.viewport_size();
+        let x = f32::from(at.x).min((f32::from(vp.width) - 216.).max(8.));
+        let y = f32::from(at.y).min((f32::from(vp.height) - 116.).max(8.));
+        let copy_text = target.text.clone();
+        let del = target.clone();
+        let item = |id: &'static str, label: &'static str, color: u32, hover: u32| {
+            div()
+                .id(id)
+                .w_full()
+                .px(px(10.))
+                .py(px(9.))
+                .rounded(px(5.))
+                .text_size(px(13.))
+                .text_color(rgb(color))
+                .cursor_pointer()
+                .hover(move |d| d.bg(rgb(hover)))
+                .child(label)
+        };
+        let menu = div()
+            .id("msg-menu")
+            .absolute()
+            .left(px(x))
+            .top(px(y))
+            .min_w(px(204.))
+            .max_w(px(260.))
+            .p(px(6.))
+            .rounded(px(12.))
+            .bg(rgba(0xfafafffa))
+            .border_1()
+            .border_color(rgba(0xffffffeb))
+            .shadow(vec![
+                BoxShadow {
+                    color: rgba(0x2834482e).into(),
+                    offset: point(px(0.), px(8.)),
+                    blur_radius: px(28.),
+                    spread_radius: px(0.),
+                    inset: false,
+                },
+                BoxShadow {
+                    color: rgba(0x28344812).into(),
+                    offset: point(px(0.), px(2.)),
+                    blur_radius: px(8.),
+                    spread_radius: px(0.),
+                    inset: false,
+                },
+            ])
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+            .child(item("msg-copy", "复制", 0x536277, 0xeef1f6).on_click(cx.listener(
+                move |this, _, _, cx| {
+                    cx.write_to_clipboard(ClipboardItem::new_string(copy_text.clone()));
+                    this.close_message_menu(cx);
+                },
+            )))
+            .child(
+                item("msg-delete", "删除消息", 0xab6659, 0xfaf1ef).on_click(cx.listener(
+                    move |this, _, window, cx| {
+                        this.close_message_menu(cx);
+                        this.delete_message(del.clone(), window, cx);
+                    },
+                )),
+            )
+            .child(
+                div()
+                    .px(px(10.))
+                    .pt(px(2.))
+                    .pb(px(6.))
+                    .text_size(px(10.))
+                    .text_color(rgb(0x96a0ae))
+                    .child("删除本机的这条消息"),
+            );
+
+        Some(
+            div()
+                .id("msg-menu-bg")
+                .absolute()
+                .inset_0()
+                .occlude()
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, _, cx| this.close_message_menu(cx)),
+                )
+                .on_mouse_down(
+                    MouseButton::Right,
+                    cx.listener(|this, _, _, cx| this.close_message_menu(cx)),
+                )
+                .child(menu)
+                .into_any_element(),
+        )
+    }
+
+    /// 聊天提问作答弹窗（src/chat_questions.ts:19-33，R4-A-4）：
+    /// 只要存在预置选项，统一使用「选项」下拉（默认「自行输入回答」，选中选项后同步写入下方回答框）。
+    pub fn render_answer_modal(
+        hub: &Hub,
+        _window: &Window,
+        cx: &mut Context<Hub>,
+    ) -> Option<AnyElement> {
+        let st = hub.chat_overlay.answer.as_ref()?;
+        let q: ChatQuestion = st.q.clone();
+        let input = st.input.clone();
+        let selected_idx = st.selected_option;
+        let opt_open = st.option_open;
+        let guard = st.guard.clone();
+        let busy = st.busy;
+        let error = st.error.clone();
+        let btn = hub.btn;
+
+        let selected_label = selected_idx
+            .and_then(|i| q.options.get(i))
+            .cloned()
+            .unwrap_or_else(|| "自行输入回答".to_string());
+
+        let option_field = (!q.options.is_empty()).then(|| {
+            let input_custom = input.clone();
+            let mut menu_list = div()
+                .flex()
+                .flex_col()
+                .gap(px(1.))
+                .child(
+                    ui::dropdown_option(
+                        "answer-opt-custom",
+                        "自行输入回答",
+                        selected_idx.is_none(),
+                        btn,
+                    )
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        cx.stop_propagation();
+                        if let Some(a) = this.chat_overlay.answer.as_mut() {
+                            a.selected_option = None;
+                            a.option_open = false;
+                            a.error.clear();
+                        }
+                        input_custom.update(cx, |s, cx| s.set_value(String::new(), window, cx));
+                        cx.notify();
+                    })),
+                );
+            for (i, opt) in q.options.iter().enumerate() {
+                let opt_text = opt.clone();
+                let opt_label = opt.clone();
+                let input_opt = input.clone();
+                menu_list = menu_list.child(
+                    ui::dropdown_option(
+                        ("answer-opt", i),
+                        opt_label,
+                        selected_idx == Some(i),
+                        btn,
+                    )
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        cx.stop_propagation();
+                        if let Some(a) = this.chat_overlay.answer.as_mut() {
+                            a.selected_option = Some(i);
+                            a.option_open = false;
+                            a.error.clear();
+                        }
+                        input_opt.update(cx, |s, cx| s.set_value(opt_text.clone(), window, cx));
+                        cx.notify();
+                    })),
+                );
+            }
+
+            div()
+                .relative()
+                .mb(px(21.))
+                .flex()
+                .flex_col()
+                .gap(px(9.))
+                .child(div().text_size(px(12.)).text_color(rgb(0x666d8c)).child("选项"))
+                .child(
+                    div()
+                        .id("answer-opt-trigger")
+                        .h(px(40.))
+                        .px(px(12.))
+                        .rounded(px(8.))
+                        .bg(rgba(0xffffff73))
+                        .border_1()
+                        .border_color(if opt_open { btn.into() } else { rgba(LINE) })
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(8.))
+                        .text_size(px(13.))
+                        .text_color(rgba(INK))
+                        .cursor_pointer()
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            cx.stop_propagation();
+                            if let Some(a) = this.chat_overlay.answer.as_mut() {
+                                a.option_open = !a.option_open;
+                            }
+                            cx.notify();
+                        }))
+                        .child(div().flex_1().min_w_0().truncate().child(selected_label))
+                        .child(div().text_size(px(11.)).text_color(rgba(ACCENT2)).child("⌄")),
+                )
+                .when(opt_open, |d| {
+                    d.child(ui::dropdown_overlay(
+                        "answer-opt-menu",
+                        66.,
+                        426.,
+                        220.,
+                        menu_list.into_any_element(),
+                    ))
+                })
+        });
+
+        let (group, drop_input) = (q.conversation_id.clone(), input.clone());
+        let body = div()
+            .id("answer-modal-body")
+            .flex()
+            .flex_col()
+            .on_click(cx.listener(|this, _, _, cx| {
+                if let Some(a) = this.chat_overlay.answer.as_mut() {
+                    if a.option_open {
+                        a.option_open = false;
+                        cx.notify();
+                    }
+                }
+            }))
+            .when_some(option_field, |d, f| d.child(f))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(9.))
+                    .child(div().text_size(px(12.)).text_color(rgb(0x666d8c)).child("回答"))
+                    .child(
+                        div()
+                            .id("answer-box")
+                            .min_h(px(86.))
+                            .px(px(12.))
+                            .py(px(10.))
+                            .rounded(px(8.))
+                            .bg(rgba(0xffffff73))
+                            .border_1()
+                            .border_color(rgba(LINE))
+                            .on_drop(cx.listener(
+                                move |this, paths: &ExternalPaths, window, cx| {
+                                    this.stage_external_paths_for_answer(
+                                        group.clone(),
+                                        drop_input.clone(),
+                                        paths.paths().to_vec(),
+                                        window,
+                                        cx,
+                                    )
+                                },
+                            ))
+                            .child(Textarea::new(&input).appearance(false).h(px(64.))),
+                    ),
+            )
+            .when(!error.is_empty(), |d| {
+                d.child(
+                    div()
+                        .mt(px(10.))
+                        .text_size(px(12.))
+                        .text_color(rgb(0xb0634f))
+                        .child(error),
+                )
+            })
+            .child(
+                div()
+                    .mt(px(25.))
+                    .flex()
+                    .items_center()
+                    .gap(px(10.))
+                    .child(
+                        div()
+                            .flex_1()
+                            .text_size(px(12.))
+                            .text_color(rgb(0x7f86a3))
+                            .child("提交后继续此私聊"),
+                    )
+                    .child(text_button("answer-ignore", "忽略").when(busy, |d| d.opacity(0.55)).when(!busy, |d| {
+                        d.on_click(cx.listener(|this, _, _, cx| this.submit_answer(true, cx)))
+                    }))
+                    .child(
+                        primary_button(
+                            "answer-submit",
+                            btn,
+                            if busy { "提交中…" } else { "提交回答并继续" },
+                            busy,
+                        )
+                        .h(px(34.))
+                        .rounded(px(9.))
+                        .when(!busy, |d| {
+                            d.on_click(cx.listener(|this, _, _, cx| this.submit_answer(false, cx)))
+                        }),
+                    ),
+            );
+
+        let name = hub.member_name(&q.agent_id);
+        let modal = ui::modal_shell(
+            "answer-modal",
+            480.,
+            format!("{name} 等待你的回答"),
+            q.prompt,
+            1.,
+            guard,
+            body.into_any_element(),
+            cx.listener(|this, _, _, cx| this.close_answer(cx)),
+        );
+        Some(
+            div()
+                .id("answer-focus")
+                .absolute()
+                .inset_0()
+                .child(modal)
+                .into_any_element(),
+        )
+    }
+
     pub fn render_dialogs_modal(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
         match self.dialogs.active.as_ref()? {
             ActiveDialog::NewConversation(_) => self.render_new_conversation_modal(cx),
@@ -1762,8 +2080,9 @@ impl Hub {
         let selected_members = m.selected_members.clone();
 
         let kind_tabs = div()
-            .p(px(3.))
-            .rounded(px(10.))
+            .p(px(4.))
+            .mb(px(10.))
+            .rounded(px(9.))
             .bg(rgba(0xffffff80))
             .flex()
             .gap(px(4.))
@@ -1889,14 +2208,15 @@ impl Hub {
             .child(kind_tabs)
             .child(
                 div()
+                    .mb(px(9.))
                     .flex()
                     .flex_col()
-                    .gap(px(4.))
+                    .gap(px(9.))
                     .child(div().text_size(px(12.)).text_color(rgb(0x666d8c)).child("会话名称"))
                     .child(
                         div()
-                            .h(px(36.))
-                            .px(px(10.))
+                            .h(px(40.))
+                            .px(px(12.))
                             .rounded(px(8.))
                             .bg(rgba(0xffffff73))
                             .border_1()
@@ -1910,16 +2230,16 @@ impl Hub {
                 div()
                     .flex()
                     .flex_col()
-                    .gap(px(6.))
+                    .gap(px(9.))
                     .child(div().text_size(px(12.)).text_color(rgb(0x666d8c)).child(member_hint))
                     .child(
                         div()
                             .id("new-conv-members")
-                            .max_h(px(340.))
+                            .max_h(px(370.))
                             .overflow_y_scroll()
                             .flex()
                             .flex_col()
-                            .gap(px(8.))
+                            .gap(px(9.))
                             .children(member_rows),
                     ),
             )
@@ -1928,7 +2248,7 @@ impl Hub {
             })
             .child(
                 div()
-                    .pt(px(4.))
+                    .pt(px(13.))
                     .flex()
                     .items_center()
                     .justify_between()
@@ -2005,16 +2325,7 @@ impl Hub {
             .flex_col()
             .gap(px(1.))
             .child(
-                div()
-                    .id("bind-proj-opt-new")
-                    .px(px(8.))
-                    .py(px(6.))
-                    .rounded(px(6.))
-                    .text_size(px(12.))
-                    .text_color(if selected_pid.is_none() { rgba(INK) } else { rgb(0x4b5373).into() })
-                    .when(selected_pid.is_none(), |d| d.bg(btn.opacity(0.14)))
-                    .cursor_pointer()
-                    .hover(move |d| d.bg(btn.opacity(0.10)))
+                ui::dropdown_option("bind-proj-opt-new", "登记新项目", selected_pid.is_none(), btn)
                     .on_click(cx.listener(|this, _, _, cx| {
                         cx.stop_propagation();
                         if let Some(ActiveDialog::ProjectBinding(m)) = this.dialogs.active.as_mut() {
@@ -2024,23 +2335,13 @@ impl Hub {
                             m.project_dropdown_open = false;
                         }
                         cx.notify();
-                    }))
-                    .child("登记新项目"),
+                    })),
             )
             .children(projects.into_iter().enumerate().map(|(idx, pr)| {
                 let pid = pr.id.clone();
                 let se = pr.summary_enabled;
                 let selected = selected_pid.as_deref() == Some(pid.as_str());
-                div()
-                    .id(("bind-proj-opt", idx))
-                    .px(px(8.))
-                    .py(px(6.))
-                    .rounded(px(6.))
-                    .text_size(px(12.))
-                    .text_color(if selected { rgba(INK) } else { rgb(0x4b5373).into() })
-                    .when(selected, |d| d.bg(btn.opacity(0.14)))
-                    .cursor_pointer()
-                    .hover(move |d| d.bg(btn.opacity(0.10)))
+                ui::dropdown_option(("bind-proj-opt", idx), pr.name, selected, btn)
                     .on_click(cx.listener(move |this, _, _, cx| {
                         cx.stop_propagation();
                         if let Some(ActiveDialog::ProjectBinding(m)) = this.dialogs.active.as_mut() {
@@ -2051,7 +2352,6 @@ impl Hub {
                         }
                         cx.notify();
                     }))
-                    .child(pr.name)
             }))
             .into_any_element();
 
@@ -2062,16 +2362,7 @@ impl Hub {
             .children(members.iter().cloned().enumerate().map(|(idx, id)| {
                 let name = self.global_name(&id);
                 let selected = id == coordinator;
-                div()
-                    .id(("bind-coord-opt", idx))
-                    .px(px(8.))
-                    .py(px(6.))
-                    .rounded(px(6.))
-                    .text_size(px(12.))
-                    .text_color(if selected { rgba(INK) } else { rgb(0x4b5373).into() })
-                    .when(selected, |d| d.bg(btn.opacity(0.14)))
-                    .cursor_pointer()
-                    .hover(move |d| d.bg(btn.opacity(0.10)))
+                ui::dropdown_option(("bind-coord-opt", idx), name, selected, btn)
                     .on_click(cx.listener(move |this, _, _, cx| {
                         cx.stop_propagation();
                         if let Some(ActiveDialog::ProjectBinding(m)) = this.dialogs.active.as_mut() {
@@ -2086,7 +2377,6 @@ impl Hub {
                         }
                         cx.notify();
                     }))
-                    .child(name)
             }))
             .into_any_element();
 
@@ -2266,33 +2556,27 @@ impl Hub {
                     .children(menu_opts.into_iter().enumerate().map(|(idx, (sid, scwd, lbl))| {
                         let is_sel = sid.as_deref().unwrap_or("") == selected_id;
                         let rkey_p = rkey_pick.clone();
-                        div()
-                            .id(SharedString::from(format!("bind-sess-opt-{rkey_p}-{idx}")))
-                            .px(px(8.))
-                            .py(px(6.))
-                            .rounded(px(6.))
-                            .text_size(px(12.))
-                            .text_color(if is_sel { rgba(INK) } else { rgb(0x4b5373).into() })
-                            .when(is_sel, |d| d.bg(btn.opacity(0.14)))
-                            .cursor_pointer()
-                            .hover(move |d| d.bg(btn.opacity(0.10)))
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                cx.stop_propagation();
-                                if let Some(ActiveDialog::ProjectBinding(m)) = this.dialogs.active.as_mut() {
-                                    if let Some(item) = m.picker_rows.iter_mut().find(|r| r.row_key == rkey_p) {
-                                        item.native_session_id = sid.clone();
-                                        item.native_cwd = scwd.clone();
-                                    }
-                                    m.open_picker_dd = None;
+                        ui::dropdown_option(
+                            SharedString::from(format!("bind-sess-opt-{rkey_p}-{idx}")),
+                            lbl,
+                            is_sel,
+                            btn,
+                        )
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            if let Some(ActiveDialog::ProjectBinding(m)) = this.dialogs.active.as_mut() {
+                                if let Some(item) = m.picker_rows.iter_mut().find(|r| r.row_key == rkey_p) {
+                                    item.native_session_id = sid.clone();
+                                    item.native_cwd = scwd.clone();
                                 }
-                                cx.notify();
-                            }))
-                            .child(lbl)
+                                m.open_picker_dd = None;
+                            }
+                            cx.notify();
+                        }))
                     }))
                     .into_any_element();
 
                 div()
-                    .relative()
                     .p(px(8.))
                     .rounded(px(8.))
                     .bg(rgba(0xffffff59))
@@ -2302,44 +2586,48 @@ impl Hub {
                     .child(head)
                     .child(
                         div()
-                            .id(SharedString::from(format!("bind-sess-trigger-{rkey}")))
-                            .h(px(32.))
-                            .px(px(10.))
-                            .rounded(px(8.))
-                            .bg(rgba(0xffffff73))
-                            .border_1()
-                            .border_color(if dd_is_open { btn.into() } else { rgba(LINE) })
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .text_size(px(12.))
-                            .text_color(rgba(INK))
-                            .cursor_pointer()
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                cx.stop_propagation();
-                                if let Some(ActiveDialog::ProjectBinding(m)) = this.dialogs.active.as_mut() {
-                                    m.project_dropdown_open = false;
-                                    m.coordinator_dropdown_open = false;
-                                    m.open_picker_dd = if m.open_picker_dd.as_deref() == Some(rkey_toggle.as_str()) {
-                                        None
-                                    } else {
-                                        Some(rkey_toggle.clone())
-                                    };
-                                }
-                                cx.notify();
-                            }))
-                            .child(div().flex_1().min_w_0().truncate().child(selected_label))
-                            .child(div().text_size(px(11.)).text_color(rgba(ACCENT2)).child("⌄")),
+                            .relative()
+                            .child(
+                                div()
+                                    .id(SharedString::from(format!("bind-sess-trigger-{rkey}")))
+                                    .h(px(32.))
+                                    .px(px(10.))
+                                    .rounded(px(8.))
+                                    .bg(rgba(0xffffff73))
+                                    .border_1()
+                                    .border_color(if dd_is_open { btn.into() } else { rgba(LINE) })
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .text_size(px(12.))
+                                    .text_color(rgba(INK))
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        if let Some(ActiveDialog::ProjectBinding(m)) = this.dialogs.active.as_mut() {
+                                            m.project_dropdown_open = false;
+                                            m.coordinator_dropdown_open = false;
+                                            m.open_picker_dd = if m.open_picker_dd.as_deref() == Some(rkey_toggle.as_str()) {
+                                                None
+                                            } else {
+                                                Some(rkey_toggle.clone())
+                                            };
+                                        }
+                                        cx.notify();
+                                    }))
+                                    .child(div().flex_1().min_w_0().truncate().child(selected_label))
+                                    .child(div().text_size(px(11.)).text_color(rgba(ACCENT2)).child("⌄")),
+                            )
+                            .when(dd_is_open, |d| {
+                                d.child(ui::dropdown_overlay(
+                                    SharedString::from(format!("bind-sess-menu-{rkey}")),
+                                    36.,
+                                    320.,
+                                    210.,
+                                    menu_content,
+                                ))
+                            }),
                     )
-                    .when(dd_is_open, |d| {
-                        d.child(ui::dropdown_overlay(
-                            SharedString::from(format!("bind-sess-menu-{rkey}")),
-                            72.,
-                            320.,
-                            210.,
-                            menu_content,
-                        ))
-                    })
                     .child(note_el)
                     .into_any_element()
             })
@@ -2606,7 +2894,7 @@ impl Hub {
             })
             .child(
                 div()
-                    .pt(px(4.))
+                    .pt(px(13.))
                     .flex()
                     .items_center()
                     .justify_between()
@@ -2669,8 +2957,8 @@ impl Hub {
             let color = if danger { rgb(0xb08271).into() } else { rgba(INK) };
             let mut row = div()
                 .id(id)
-                .px(px(12.))
-                .py(px(10.))
+                .px(px(8.))
+                .py(px(13.))
                 .rounded(px(10.))
                 .bg(transparent_black())
                 .flex()
@@ -2682,7 +2970,7 @@ impl Hub {
                 row = row.cursor_pointer().hover(|d| d.bg(rgba(0xffffff80)));
             }
             row.child(icon(glyph, 16., color))
-                .child(div().text_size(px(13.)).text_color(color).child(title))
+                .child(div().text_size(px(12.5)).text_color(color).child(title))
                 .child(div().ml_auto().text_size(px(11.5)).text_color(rgb(0x8a90a8)).child(note))
         };
 
@@ -2694,24 +2982,30 @@ impl Hub {
         let body = div()
             .flex()
             .flex_col()
-            .gap(px(10.))
+            .gap(px(4.))
             .child(
                 div()
                     .flex()
                     .flex_col()
-                    .gap(px(8.))
-                    .child(div().text_size(px(12.)).text_color(rgb(0x666d8c)).child("会话名称"))
                     .child(
                         div()
-                            .h(px(36.))
-                            .px(px(10.))
-                            .rounded(px(8.))
-                            .bg(rgba(0xffffff73))
-                            .border_1()
-                            .border_color(rgba(LINE))
+                            .mb(px(21.))
                             .flex()
-                            .items_center()
-                            .child(div().flex_1().min_w_0().child(Input::new(&m.title_input).appearance(false).text_size(px(13.)))),
+                            .flex_col()
+                            .gap(px(9.))
+                            .child(div().text_size(px(12.)).text_color(rgb(0x666d8c)).child("会话名称"))
+                            .child(
+                                div()
+                                    .h(px(40.))
+                                    .px(px(12.))
+                                    .rounded(px(8.))
+                                    .bg(rgba(0xffffff73))
+                                    .border_1()
+                                    .border_color(rgba(LINE))
+                                    .flex()
+                                    .items_center()
+                                    .child(div().flex_1().min_w_0().child(Input::new(&m.title_input).appearance(false).text_size(px(13.)))),
+                            ),
                     )
                     .child(
                         modal_primary_icon_button(
@@ -2721,6 +3015,7 @@ impl Hub {
                             if busy { "保存中…" } else { "保存名称" },
                             busy,
                         )
+                        .h(px(38.))
                         .w_full()
                         .when(!busy, |d| {
                             d.on_click(cx.listener(|this, _, window, cx| {
@@ -2730,9 +3025,9 @@ impl Hub {
                     ),
             )
             .when(!err.is_empty(), |d| {
-                d.child(div().text_size(px(12.)).text_color(rgb(0xad6659)).child(err))
+                d.child(div().mt(px(8.)).text_size(px(12.)).text_color(rgb(0xad6659)).child(err))
             })
-            .child(div().h(px(1.)).my(px(4.)).bg(rgba(LINE)))
+            .child(div().h(px(1.)).mt(px(21.)).mb(px(9.)).bg(rgba(LINE)))
             .when(is_group, |d| {
                 let mut proj_row = action_row(
                     "act-bind-proj",
@@ -2824,12 +3119,19 @@ impl Hub {
             .flex()
             .flex_col()
             .gap(px(14.))
-            .child(div().text_size(px(12.5)).text_color(rgb(0xad8b77)).child("此操作不可撤销。其他会话保持独立。"))
+            .child(
+                div()
+                    .text_size(px(12.5))
+                    .line_height(px(21.))
+                    .text_color(rgb(0xad8b77))
+                    .child("此操作不可撤销。其他会话保持独立。"),
+            )
             .when(!err.is_empty(), |d| {
                 d.child(div().text_size(px(12.)).text_color(rgb(0xad6659)).child(err))
             })
             .child(
                 div()
+                    .pt(px(11.))
                     .flex()
                     .items_center()
                     .justify_between()
@@ -3002,16 +3304,7 @@ impl Hub {
             .children([1u32, 2, 3].into_iter().map(|r| {
                 let cid_r = cid_rounds.clone();
                 let is_sel = rounds == r;
-                div()
-                    .id(("disc-round-opt", r as usize))
-                    .px(px(8.))
-                    .py(px(6.))
-                    .rounded(px(6.))
-                    .text_size(px(12.))
-                    .text_color(if is_sel { rgba(INK) } else { rgb(0x4b5373).into() })
-                    .when(is_sel, |d| d.bg(btn.opacity(0.14)))
-                    .cursor_pointer()
-                    .hover(move |d| d.bg(btn.opacity(0.10)))
+                ui::dropdown_option(("disc-round-opt", r as usize), format!("{r} 轮"), is_sel, btn)
                     .on_click(cx.listener(move |this, _, _, cx| {
                         cx.stop_propagation();
                         if let Some(ActiveDialog::GroupDiscussion(m)) = this.dialogs.active.as_mut() {
@@ -3034,7 +3327,6 @@ impl Hub {
                             cx.notify();
                         }
                     }))
-                    .child(format!("{r} 轮"))
             }))
             .into_any_element();
 
@@ -3095,6 +3387,7 @@ impl Hub {
             })
             .child(
                 div()
+                    .pt(px(13.))
                     .flex()
                     .items_center()
                     .justify_between()
@@ -3222,25 +3515,20 @@ impl Hub {
                 .children(options.into_iter().enumerate().map(|(idx, (v, l))| {
                     let cb = on_pick.clone();
                     let is_sel = v == current_val;
-                    div()
-                        .id(SharedString::from(format!("sm-opt-{key}-{idx}")))
-                        .px(px(8.))
-                        .py(px(6.))
-                        .rounded(px(6.))
-                        .text_size(px(12.))
-                        .text_color(if is_sel { rgba(INK) } else { rgb(0x4b5373).into() })
-                        .when(is_sel, |d| d.bg(btn.opacity(0.14)))
-                        .cursor_pointer()
-                        .hover(move |d| d.bg(btn.opacity(0.10)))
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            cx.stop_propagation();
-                            cb(this, v.clone());
-                            if let Some(ActiveDialog::SessionModel(m)) = this.dialogs.active.as_mut() {
-                                m.open_dropdown = None;
-                            }
-                            cx.notify();
-                        }))
-                        .child(l)
+                    ui::dropdown_option(
+                        SharedString::from(format!("sm-opt-{key}-{idx}")),
+                        l,
+                        is_sel,
+                        btn,
+                    )
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        cb(this, v.clone());
+                        if let Some(ActiveDialog::SessionModel(m)) = this.dialogs.active.as_mut() {
+                            m.open_dropdown = None;
+                        }
+                        cx.notify();
+                    }))
                 }))
                 .into_any_element();
 
@@ -3519,6 +3807,7 @@ impl Hub {
             })
             .child(
                 div()
+                    .pt(px(13.))
                     .flex()
                     .items_center()
                     .justify_end()
