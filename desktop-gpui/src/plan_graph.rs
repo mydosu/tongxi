@@ -5,13 +5,16 @@ use std::{
     cell::Cell,
     collections::{HashMap, HashSet},
     rc::Rc,
+    time::{Duration, Instant},
 };
 
+use gpui::{DispatchPhase, linear_color_stop, linear_gradient};
 use gpui_kit::{prelude::FluentBuilder as _, *};
 
 use crate::{
+    motion::{FLOW_CYCLE_PX, FLOW_SPEED_PX_S, PULSE_CALL_MS},
     types::{BrainJob, BrainOverview, PlanStep},
-    ui::{text_button, ACCENT2, INK},
+    ui::{self, text_button, ACCENT2, INK},
     Hub,
 };
 
@@ -699,18 +702,41 @@ pub struct DragState {
     moved: bool,
 }
 
+#[derive(Clone, Copy, Debug)]
+pub struct ZoomGlide {
+    pub from_scale: f32,
+    pub to_scale: f32,
+    pub from_pan_x: f32,
+    pub from_pan_y: f32,
+    pub to_pan_x: f32,
+    pub to_pan_y: f32,
+    pub start: Instant,
+}
+
 pub struct PlanGraphState {
     pub filter: String,
     pub pick: Option<i64>,
     pub show_history: Option<i64>,
     pub history_open: bool,
     pub hovered: Option<i64>,
+    pub raw_hovered: Option<i64>,
+    pub tip_node: Option<i64>,
+    pub stage_hovered: bool,
+    pub trace_seq: u64,
+    pub tip_seq: u64,
+    pub hover_lift: Option<(i64, Instant)>,
+    pub spin_start: Instant,
     pub view_key: String,
     pub mode: ViewMode,
     pub scale: f32,
     pub pan_x: f32,
     pub pan_y: f32,
+    pub pan_initialized: bool,
+    pub glide: Option<ZoomGlide>,
+    pub cached_layout: Option<(String, PlanLayout)>,
     pub stage_bounds: Rc<Cell<Bounds<Pixels>>>,
+    pub history_trig_bounds: Rc<Cell<Bounds<Pixels>>>,
+    pub history_menu_bounds: Rc<Cell<Bounds<Pixels>>>,
     pub drag: Option<DragState>,
     pub suppress_click: bool,
 }
@@ -723,16 +749,307 @@ impl Default for PlanGraphState {
             show_history: None,
             history_open: false,
             hovered: None,
+            raw_hovered: None,
+            tip_node: None,
+            stage_hovered: false,
+            trace_seq: 0,
+            tip_seq: 0,
+            hover_lift: None,
+            spin_start: Instant::now(),
             view_key: String::new(),
             mode: ViewMode::Auto,
             scale: 1.0,
             pan_x: 0.0,
             pan_y: 0.0,
+            pan_initialized: false,
+            glide: None,
+            cached_layout: None,
             stage_bounds: Rc::new(Cell::new(Bounds::default())),
+            history_trig_bounds: Rc::new(Cell::new(Bounds::default())),
+            history_menu_bounds: Rc::new(Cell::new(Bounds::default())),
             drag: None,
             suppress_click: false,
         }
     }
+}
+
+/// 链路追踪防闪烁延迟：进入节点 160ms、移到画布空白 240ms、离开画布 120ms（project_brain_jobs.ts:242-254）。
+pub fn trace_delay_ms(entering_node: bool, on_canvas: bool) -> u64 {
+    if entering_node {
+        160
+    } else if on_canvas {
+        240
+    } else {
+        120
+    }
+}
+
+/// 计算点击节点或前置依赖胶囊时把节点平滑挪回画布视口内（四周留 28px）所需的平移偏移。
+pub fn reveal_pan_for_node(
+    node_x: f32,
+    node_y: f32,
+    node_w: f32,
+    node_h: f32,
+    scale: f32,
+    pan_x: f32,
+    pan_y: f32,
+    stage_w: f32,
+    stage_h: f32,
+) -> (f32, f32) {
+    const EDGE_PAD: f32 = 28.0;
+    let sx = pan_x + node_x * scale;
+    let sy = pan_y + node_y * scale;
+    let sw = node_w * scale;
+    let sh = node_h * scale;
+    let mut nx = pan_x;
+    let mut ny = pan_y;
+    if sw + EDGE_PAD * 2.0 > stage_w {
+        nx = stage_w * 0.5 - (node_x + node_w * 0.5) * scale;
+    } else if sx < EDGE_PAD {
+        nx += EDGE_PAD - sx;
+    } else if sx + sw > stage_w - EDGE_PAD {
+        nx -= (sx + sw) - (stage_w - EDGE_PAD);
+    }
+    if sh + EDGE_PAD * 2.0 > stage_h {
+        ny = stage_h * 0.5 - (node_y + node_h * 0.5) * scale;
+    } else if sy < EDGE_PAD {
+        ny += EDGE_PAD - sy;
+    } else if sy + sh > stage_h - EDGE_PAD {
+        ny -= (sy + sh) - (stage_h - EDGE_PAD);
+    }
+    (nx, ny)
+}
+
+pub fn steps_signature(nodes: &[LayoutNode], edges: &[(String, String)]) -> String {
+    let mut s = String::new();
+    for n in nodes {
+        s.push_str(&n.id);
+        s.push(';');
+    }
+    s.push('|');
+    for (a, b) in edges {
+        s.push_str(a);
+        s.push('>');
+        s.push_str(b);
+        s.push(';');
+    }
+    s
+}
+
+/// 按字符宽估算折行并截断到最多 `max_lines` 行，返回 `(文本, 是否发生截断)`。
+pub fn clamp_title_lines(text: &str, max_lines: usize, line_units: f32) -> (String, bool) {
+    if max_lines == 0 {
+        return (String::new(), !text.is_empty());
+    }
+    let char_unit = |ch: char| -> f32 {
+        if ch.is_ascii() { 0.58 } else { 1.0 }
+    };
+    let cap = line_units.max(3.0);
+    let mut lines: Vec<String> = vec![String::new()];
+    let mut cur_w = 0.0f32;
+    let mut truncated = false;
+    let mut chars = text.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\n' {
+            if lines.len() >= max_lines {
+                truncated = chars.peek().is_some();
+                break;
+            }
+            lines.push(String::new());
+            cur_w = 0.0;
+            continue;
+        }
+        let w = char_unit(ch);
+        if cur_w + w > cap && !lines.last().unwrap().is_empty() {
+            if lines.len() >= max_lines {
+                truncated = true;
+                break;
+            }
+            lines.push(String::new());
+            cur_w = 0.0;
+        }
+        lines.last_mut().unwrap().push(ch);
+        cur_w += w;
+    }
+    if truncated {
+        if let Some(last) = lines.last_mut() {
+            last.pop();
+            last.push('…');
+        }
+    }
+    (lines.join("\n"), truncated)
+}
+
+pub fn should_show_plan_tip(
+    scale: f32,
+    title_truncated: bool,
+    foot_text: &str,
+    foot_avail_units: f32,
+    held: usize,
+) -> bool {
+    if scale < 0.85 || title_truncated || (held > 0 && scale < 0.85) {
+        return true;
+    }
+    let foot_units: f32 = foot_text.chars().map(|c| if c.is_ascii() { 0.58 } else { 1.0 }).sum();
+    let held_reserve = if held > 0 { 6.5 } else { 0.0 };
+    foot_units + held_reserve > foot_avail_units.max(4.0)
+}
+
+fn step_note_non_empty(step: &PlanStep) -> Option<&str> {
+    step.note.as_deref().filter(|s| !s.is_empty())
+}
+
+fn flatten_edge_points(edge: &RoutedEdge, ox: f32, oy: f32, scale: f32) -> Vec<(f32, f32)> {
+    let mut pts = Vec::new();
+    let mut cur = (0.0f32, 0.0f32);
+    for seg in &edge.segments {
+        match *seg {
+            PathSeg::MoveTo(x, y) => {
+                cur = (ox + x * scale, oy + y * scale);
+                pts.push(cur);
+            }
+            PathSeg::LineTo(x, y) => {
+                cur = (ox + x * scale, oy + y * scale);
+                pts.push(cur);
+            }
+            PathSeg::QuadTo(cx, cy, x, y) => {
+                let p0 = cur;
+                let pc = (ox + cx * scale, oy + cy * scale);
+                let p1 = (ox + x * scale, oy + y * scale);
+                const SUBS: usize = 8;
+                for s in 1..=SUBS {
+                    let t = s as f32 / SUBS as f32;
+                    let u = 1.0 - t;
+                    pts.push((
+                        u * u * p0.0 + 2.0 * u * t * pc.0 + t * t * p1.0,
+                        u * u * p0.1 + 2.0 * u * t * pc.1 + t * t * p1.1,
+                    ));
+                }
+                cur = p1;
+            }
+        }
+    }
+    pts
+}
+
+fn paint_flowing_edge(
+    window: &mut Window,
+    edge: &RoutedEdge,
+    ox: f32,
+    oy: f32,
+    scale: f32,
+    stroke_w: f32,
+    color: Hsla,
+    dash: f32,
+    gap: f32,
+    phase: f32,
+) {
+    let pts = flatten_edge_points(edge, ox, oy, scale);
+    if pts.len() < 2 {
+        return;
+    }
+    let cycle = (dash + gap).max(2.0);
+    let shift = phase.rem_euclid(cycle);
+    let mut dist = 0.0f32;
+    let mut pb = PathBuilder::stroke(px(stroke_w));
+    for pair in pts.windows(2) {
+        let (x0, y0) = pair[0];
+        let (x1, y1) = pair[1];
+        let len = (x1 - x0).hypot(y1 - y0);
+        if len < 0.01 {
+            continue;
+        }
+        let mut local = 0.0f32;
+        while local < len {
+            let phase_pos = (dist + local - shift).rem_euclid(cycle);
+            if phase_pos < dash {
+                let step = (dash - phase_pos).min(len - local);
+                let t0 = local / len;
+                let t1 = (local + step) / len;
+                pb.move_to(point(px(x0 + (x1 - x0) * t0), px(y0 + (y1 - y0) * t0)));
+                pb.line_to(point(px(x0 + (x1 - x0) * t1), px(y0 + (y1 - y0) * t1)));
+                local += step;
+            } else {
+                let skip = (cycle - phase_pos).min(len - local);
+                local += skip.max(0.01);
+            }
+        }
+        dist += len;
+    }
+    if let Ok(path) = pb.build() {
+        window.paint_path(path, color);
+    }
+}
+
+fn paint_doing_spin_ring(radius: f32, spin_t: f32) -> AnyElement {
+    canvas(
+        |_, _, _| {},
+        move |bounds, _, window, _| {
+            let x = f32::from(bounds.origin.x) + 0.5;
+            let y = f32::from(bounds.origin.y) + 0.5;
+            let w = (f32::from(bounds.size.width) - 1.0).max(2.0);
+            let h = (f32::from(bounds.size.height) - 1.0).max(2.0);
+            let r = radius.min(w * 0.45).min(h * 0.45);
+            const SAMPLES: usize = 64;
+            let corner = std::f32::consts::FRAC_PI_2 * r;
+            let straight_x = (w - 2.0 * r).max(0.0);
+            let straight_y = (h - 2.0 * r).max(0.0);
+            let perim = (2.0 * (straight_x + straight_y) + 4.0 * corner).max(1.0);
+            let point_at = |d: f32| -> (f32, f32) {
+                let mut d = d.rem_euclid(perim);
+                if d <= straight_x {
+                    return (x + r + d, y);
+                }
+                d -= straight_x;
+                if d <= corner {
+                    let a = -std::f32::consts::FRAC_PI_2 + (d / corner.max(0.01)) * std::f32::consts::FRAC_PI_2;
+                    return (x + w - r + r * a.cos(), y + r + r * a.sin());
+                }
+                d -= corner;
+                if d <= straight_y {
+                    return (x + w, y + r + d);
+                }
+                d -= straight_y;
+                if d <= corner {
+                    let a = (d / corner.max(0.01)) * std::f32::consts::FRAC_PI_2;
+                    return (x + w - r + r * a.cos(), y + h - r + r * a.sin());
+                }
+                d -= corner;
+                if d <= straight_x {
+                    return (x + w - r - d, y + h);
+                }
+                d -= straight_x;
+                if d <= corner {
+                    let a = std::f32::consts::FRAC_PI_2 + (d / corner.max(0.01)) * std::f32::consts::FRAC_PI_2;
+                    return (x + r + r * a.cos(), y + h - r + r * a.sin());
+                }
+                d -= corner;
+                if d <= straight_y {
+                    return (x, y + h - r - d);
+                }
+                d -= straight_y;
+                let a = std::f32::consts::PI + (d / corner.max(0.01)) * std::f32::consts::FRAC_PI_2;
+                (x + r + r * a.cos(), y + r + r * a.sin())
+            };
+            let arc_len = perim * 0.28;
+            let head = spin_t * perim;
+            let mut pb = PathBuilder::stroke(px(1.8));
+            for i in 0..=SAMPLES {
+                let (px_, py_) = point_at(head + arc_len * (i as f32 / SAMPLES as f32));
+                if i == 0 {
+                    pb.move_to(point(px(px_), px(py_)));
+                } else {
+                    pb.line_to(point(px(px_), px(py_)));
+                }
+            }
+            if let Ok(path) = pb.build() {
+                window.paint_path(path, rgba(0x4a9f7bd9));
+            }
+        },
+    )
+    .absolute()
+    .inset_0()
+    .into_any_element()
 }
 
 /// 等用户答问题、或负责人就是用户的等待，都算「等你」（project_brain_jobs.ts stepKind）。
@@ -829,7 +1146,26 @@ impl Hub {
         self.fit_scale_for(graph_w, graph_h).max(0.6)
     }
 
-    fn zoom_at(&mut self, next_scale: f32, cursor_x: f32, cursor_y: f32, cx: &mut Context<Self>) {
+    fn start_glide(
+        &mut self,
+        to_scale: f32,
+        to_pan_x: f32,
+        to_pan_y: f32,
+        cx: &mut Context<Self>,
+    ) {
+        self.brain_jobs.plan.glide = Some(ZoomGlide {
+            from_scale: self.brain_jobs.plan.scale,
+            to_scale,
+            from_pan_x: self.brain_jobs.plan.pan_x,
+            from_pan_y: self.brain_jobs.plan.pan_y,
+            to_pan_x,
+            to_pan_y,
+            start: Instant::now(),
+        });
+        cx.notify();
+    }
+
+    fn zoom_at(&mut self, next_scale: f32, cursor_x: f32, cursor_y: f32, animate: bool, cx: &mut Context<Self>) {
         let next = next_scale.clamp(ZOOM_MIN, ZOOM_MAX);
         let old = self.brain_jobs.plan.scale.max(0.01);
         let b = self.brain_jobs.plan.stage_bounds.get();
@@ -837,32 +1173,105 @@ impl Hub {
         let ly = cursor_y - f32::from(b.origin.y);
         let gx = (lx - self.brain_jobs.plan.pan_x) / old;
         let gy = (ly - self.brain_jobs.plan.pan_y) / old;
-        self.brain_jobs.plan.scale = next;
-        self.brain_jobs.plan.pan_x = lx - gx * next;
-        self.brain_jobs.plan.pan_y = ly - gy * next;
-        cx.notify();
+        let target_x = lx - gx * next;
+        let target_y = ly - gy * next;
+        if animate {
+            self.start_glide(next, target_x, target_y, cx);
+        } else {
+            self.brain_jobs.plan.glide = None;
+            self.brain_jobs.plan.scale = next;
+            self.brain_jobs.plan.pan_x = target_x;
+            self.brain_jobs.plan.pan_y = target_y;
+            self.brain_jobs.plan.pan_initialized = true;
+            cx.notify();
+        }
     }
 
     fn zoom_center(&mut self, next_scale: f32, mode: ViewMode, graph_w: f32, graph_h: f32, cx: &mut Context<Self>) {
         let next = next_scale.clamp(ZOOM_MIN, ZOOM_MAX);
         self.brain_jobs.plan.mode = mode;
+        self.brain_jobs.plan.pan_initialized = true;
         let b = self.brain_jobs.plan.stage_bounds.get();
         let vw = f32::from(b.size.width).max(320.0);
         let vh = f32::from(b.size.height).max(150.0);
         if mode == ViewMode::Fit {
-            self.brain_jobs.plan.scale = next;
-            self.brain_jobs.plan.pan_x = ((vw - graph_w * next) / 2.0).max(12.0);
-            self.brain_jobs.plan.pan_y = ((vh - graph_h * next) / 2.0).max(12.0);
-            cx.notify();
+            let tx = ((vw - graph_w * next) / 2.0).max(12.0);
+            let ty = ((vh - graph_h * next) / 2.0).max(12.0);
+            self.start_glide(next, tx, ty, cx);
         } else {
             let cx_pt = f32::from(b.origin.x) + vw / 2.0;
             let cy_pt = f32::from(b.origin.y) + vh / 2.0;
-            self.zoom_at(next, cx_pt, cy_pt, cx);
+            self.zoom_at(next, cx_pt, cy_pt, true, cx);
         }
     }
 
+    fn reveal_plan_node(&mut self, step_id: i64, layout: &PlanLayout) {
+        let Some(pos) = layout.at.get(&step_id.to_string()) else {
+            return;
+        };
+        let b = self.brain_jobs.plan.stage_bounds.get();
+        let stage_w = f32::from(b.size.width);
+        let stage_h = f32::from(b.size.height);
+        if stage_w <= 1.0 || stage_h <= 1.0 {
+            return;
+        }
+        let scale = self.brain_jobs.plan.scale;
+        let (nx, ny) = reveal_pan_for_node(
+            pos.x,
+            pos.y,
+            NODE_W,
+            NODE_H,
+            scale,
+            self.brain_jobs.plan.pan_x,
+            self.brain_jobs.plan.pan_y,
+            stage_w,
+            stage_h,
+        );
+        self.brain_jobs.plan.glide = None;
+        self.brain_jobs.plan.pan_x = nx;
+        self.brain_jobs.plan.pan_y = ny;
+        self.brain_jobs.plan.pan_initialized = true;
+    }
+
+    fn schedule_plan_trace(&mut self, target: Option<i64>, delay_ms: u64, cx: &mut Context<Self>) {
+        self.brain_jobs.plan.trace_seq = self.brain_jobs.plan.trace_seq.wrapping_add(1);
+        let seq = self.brain_jobs.plan.trace_seq;
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(Duration::from_millis(delay_ms)).await;
+            let _ = this.update(cx, |this, cx| {
+                if this.brain_jobs.plan.trace_seq == seq && this.brain_jobs.plan.hovered != target {
+                    this.brain_jobs.plan.hovered = target;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn schedule_plan_tip(&mut self, target: Option<i64>, cx: &mut Context<Self>) {
+        self.brain_jobs.plan.tip_seq = self.brain_jobs.plan.tip_seq.wrapping_add(1);
+        let seq = self.brain_jobs.plan.tip_seq;
+        if self.brain_jobs.plan.tip_node.is_some() {
+            self.brain_jobs.plan.tip_node = None;
+        }
+        let Some(id) = target else {
+            return;
+        };
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(Duration::from_millis(350)).await;
+            let _ = this.update(cx, |this, cx| {
+                if this.brain_jobs.plan.tip_seq == seq && this.brain_jobs.plan.raw_hovered == Some(id) {
+                    this.brain_jobs.plan.tip_node = Some(id);
+                    this.motion.open_fold("plan-tip");
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
     /// 渲染计划流程图区块（对应 planSection + planFlow）。
-    pub fn render_plan_section(&mut self, overview: &BrainOverview, group: &str, cx: &mut Context<Self>) -> AnyElement {
+    pub fn render_plan_section(&mut self, overview: &BrainOverview, group: &str, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let old = self
             .brain_jobs
             .plan
@@ -876,7 +1285,12 @@ impl Hub {
             self.brain_jobs.plan.mode = ViewMode::Auto;
             self.brain_jobs.plan.pan_x = 12.0;
             self.brain_jobs.plan.pan_y = 12.0;
+            self.brain_jobs.plan.pan_initialized = false;
+            self.brain_jobs.plan.glide = None;
             self.brain_jobs.plan.hovered = None;
+            self.brain_jobs.plan.raw_hovered = None;
+            self.brain_jobs.plan.tip_node = None;
+            self.brain_jobs.plan.hover_lift = None;
         }
 
         let has_history = !overview.history.is_empty();
@@ -930,6 +1344,10 @@ impl Hub {
             let current_count = overview.steps.len();
             let current_show = self.brain_jobs.plan.show_history;
 
+            let trig_cell = self.brain_jobs.plan.history_trig_bounds.clone();
+            let menu_cell = self.brain_jobs.plan.history_menu_bounds.clone();
+            let hub_hist = cx.weak_entity();
+
             div()
                 .flex()
                 .items_center()
@@ -938,6 +1356,7 @@ impl Hub {
                 .child(
                     div()
                         .id("plan-history-select")
+                        .relative()
                         .max_w(px(260.))
                         .h(px(28.))
                         .px(px(10.))
@@ -951,14 +1370,27 @@ impl Hub {
                         .text_size(px(12.))
                         .text_color(rgb(0x44506a))
                         .cursor_pointer()
+                        .tooltip(ui::hover_tip("选择要查看的计划"))
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.brain_jobs.plan.history_open = !this.brain_jobs.plan.history_open;
                             cx.notify();
                         }))
+                        .child(
+                            canvas(
+                                move |bounds, _, _| {
+                                    trig_cell.set(bounds);
+                                },
+                                |_, _, _, _| {},
+                            )
+                            .absolute()
+                            .inset_0(),
+                        )
                         .child(div().flex_1().min_w_0().truncate().child(label))
                         .child(div().text_color(rgba(ACCENT2)).text_size(px(10.)).child("▾")),
                 )
                 .when(dropdown_open, |d| {
+                    let trig_for_menu = self.brain_jobs.plan.history_trig_bounds.clone();
+                    let menu_for_cap = menu_cell.clone();
                     d.child(
                         deferred(
                             div()
@@ -986,6 +1418,34 @@ impl Hub {
                                 .flex()
                                 .flex_col()
                                 .gap(px(2.))
+                                .child(
+                                    canvas(
+                                        move |bounds, _, _| {
+                                            menu_cell.set(bounds);
+                                        },
+                                        move |_, _, window, _| {
+                                            let mb = menu_for_cap.clone();
+                                            let tb = trig_for_menu.clone();
+                                            let hub_c = hub_hist.clone();
+                                            window.on_mouse_event(move |ev: &MouseDownEvent, phase, window, cx| {
+                                                if phase == DispatchPhase::Capture {
+                                                    let pos = ev.position;
+                                                    if !mb.get().contains(&pos) && !tb.get().contains(&pos) {
+                                                        let _ = hub_c.update(cx, |this, cx| {
+                                                            if this.brain_jobs.plan.history_open {
+                                                                this.brain_jobs.plan.history_open = false;
+                                                                cx.notify();
+                                                            }
+                                                        });
+                                                        window.refresh();
+                                                    }
+                                                }
+                                            });
+                                        },
+                                    )
+                                    .absolute()
+                                    .inset_0(),
+                                )
                                 .child(
                                     div()
                                         .id("plan-hist-current")
@@ -1051,10 +1511,10 @@ impl Hub {
                 )
                 .into_any_element()
         } else {
-            self.render_plan_flow(all_steps, &overview.jobs, group, picker, cx)
+            self.render_plan_flow(all_steps, &overview.jobs, group, picker, window, cx)
         };
 
-        crate::brain_jobs::section_block("section|plan", "计划", glance, is_open, body, cx)
+        crate::brain_jobs::section_block(&self.motion, "section|plan", "计划", glance, is_open, body, cx)
     }
 
     fn render_plan_flow(
@@ -1063,6 +1523,7 @@ impl Hub {
         jobs: &[BrainJob],
         group: &str,
         picker: Option<Div>,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let filter = self.brain_jobs.plan.filter.clone();
@@ -1083,27 +1544,50 @@ impl Hub {
                     .map(move |id| (id.to_string(), s.id.to_string()))
             })
             .collect();
-        let layout = layout_plan(&layout_nodes, &layout_edges, GAP_Y, GAP_X);
+        let sig = steps_signature(&layout_nodes, &layout_edges);
+        let layout = match &self.brain_jobs.plan.cached_layout {
+            Some((cached_sig, cached)) if *cached_sig == sig => cached.clone(),
+            _ => {
+                let computed = layout_plan(&layout_nodes, &layout_edges, GAP_Y, GAP_X);
+                self.brain_jobs.plan.cached_layout = Some((sig, computed.clone()));
+                computed
+            }
+        };
         let graph_w = layout.width.max(1.0);
         let graph_h = layout.height.max(1.0);
 
         let auto_scale = self.auto_scale_for(graph_w, graph_h);
         let fit_scale = self.fit_scale_for(graph_w, graph_h);
-        let scale = match self.brain_jobs.plan.mode {
-            ViewMode::Auto => auto_scale,
-            ViewMode::Fit => fit_scale,
-            ViewMode::Manual => self.brain_jobs.plan.scale,
-        };
-        self.brain_jobs.plan.scale = scale;
-
         let stage_h = (graph_h * auto_scale + 24.0).clamp(150.0, 520.0);
         let b = self.brain_jobs.plan.stage_bounds.get();
         let stage_w = f32::from(b.size.width);
-        if stage_w > 1.0 && self.brain_jobs.plan.mode != ViewMode::Manual {
-            // 居中（graph 小于视口时居中，大于时留 12px 边距）
-            self.brain_jobs.plan.pan_x = ((stage_w - graph_w * scale) / 2.0).max(12.0);
-            self.brain_jobs.plan.pan_y = ((stage_h - graph_h * scale) / 2.0).max(12.0);
+
+        if let Some(g) = self.brain_jobs.plan.glide {
+            let raw_t = (g.start.elapsed().as_secs_f32() / 0.22).clamp(0.0, 1.0);
+            let ease = 1.0 - (1.0 - raw_t).powi(3);
+            self.brain_jobs.plan.scale = g.from_scale + (g.to_scale - g.from_scale) * ease;
+            self.brain_jobs.plan.pan_x = g.from_pan_x + (g.to_pan_x - g.from_pan_x) * ease;
+            self.brain_jobs.plan.pan_y = g.from_pan_y + (g.to_pan_y - g.from_pan_y) * ease;
+            if raw_t >= 1.0 {
+                self.brain_jobs.plan.glide = None;
+            } else {
+                window.request_animation_frame();
+            }
+        } else {
+            let target_scale = match self.brain_jobs.plan.mode {
+                ViewMode::Auto => auto_scale,
+                ViewMode::Fit => fit_scale,
+                ViewMode::Manual => self.brain_jobs.plan.scale,
+            };
+            self.brain_jobs.plan.scale = target_scale;
+            if stage_w > 1.0 && !self.brain_jobs.plan.pan_initialized {
+                // 首次在视口内居中（之后拖拽或点击定位保持用户偏移）
+                self.brain_jobs.plan.pan_x = ((stage_w - graph_w * target_scale) / 2.0).max(12.0);
+                self.brain_jobs.plan.pan_y = ((stage_h - graph_h * target_scale) / 2.0).max(12.0);
+                self.brain_jobs.plan.pan_initialized = true;
+            }
         }
+        let scale = self.brain_jobs.plan.scale;
         let pan_x = self.brain_jobs.plan.pan_x;
         let pan_y = self.brain_jobs.plan.pan_y;
 
@@ -1112,6 +1596,33 @@ impl Hub {
         let mut filter_pills: Vec<AnyElement> = Vec::new();
         {
             let on = filter == "all";
+            let all_dot = canvas(
+                |_, _, _| {},
+                |bounds, _, window, _| {
+                    let cx_p = f32::from(bounds.origin.x + bounds.size.width * 0.5);
+                    let cy_p = f32::from(bounds.origin.y + bounds.size.height * 0.5);
+                    let r = f32::from(bounds.size.width.min(bounds.size.height)) * 0.5;
+                    let quadrants = [
+                        (-std::f32::consts::FRAC_PI_2, 0.0f32, 0x4a9f7bffu32),
+                        (0.0, std::f32::consts::FRAC_PI_2, 0xb5873aff),
+                        (std::f32::consts::FRAC_PI_2, std::f32::consts::PI, 0x6c86b6ff),
+                        (std::f32::consts::PI, std::f32::consts::PI * 1.5, 0x7f74b4ff),
+                    ];
+                    for (a0, a1, col) in quadrants {
+                        let mut pb = PathBuilder::fill();
+                        pb.move_to(point(px(cx_p), px(cy_p)));
+                        for i in 0..=4 {
+                            let a = a0 + (a1 - a0) * (i as f32 / 4.0);
+                            pb.line_to(point(px(cx_p + r * a.cos()), px(cy_p + r * a.sin())));
+                        }
+                        pb.close();
+                        if let Ok(path) = pb.build() {
+                            window.paint_path(path, rgba(col));
+                        }
+                    }
+                },
+            )
+            .size(px(6.));
             filter_pills.push(
                 div()
                     .id("plan-filter-all")
@@ -1135,7 +1646,7 @@ impl Hub {
                         this.brain_jobs.plan.filter = if this.brain_jobs.plan.filter == "all" { String::new() } else { "all".into() };
                         cx.notify();
                     }))
-                    .child(div().size(px(6.)).rounded_full().bg(rgba(ACCENT2)))
+                    .child(all_dot)
                     .child(format!("全部 {}", all.len()))
                     .into_any_element(),
             );
@@ -1202,6 +1713,7 @@ impl Hub {
                     .justify_center()
                     .text_size(px(15.))
                     .text_color(rgb(0x666d8c))
+                    .tooltip(ui::hover_tip("缩小"))
                     .when(zoom_out_disabled, |d| d.opacity(0.35))
                     .when(!zoom_out_disabled, |d| {
                         d.cursor_pointer().hover(|d| d.bg(rgba(0xa598d829)).text_color(rgba(ACCENT2))).on_click(cx.listener(move |this, _, _, cx| {
@@ -1224,6 +1736,7 @@ impl Hub {
                     .text_size(px(12.))
                     .text_color(rgb(0x666d8c))
                     .cursor_pointer()
+                    .tooltip(ui::hover_tip("回到 100%"))
                     .hover(|d| d.bg(rgba(0xa598d829)).text_color(rgba(ACCENT2)))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.zoom_center(1.0, ViewMode::Manual, graph_w, graph_h, cx);
@@ -1242,6 +1755,7 @@ impl Hub {
                     .justify_center()
                     .text_size(px(15.))
                     .text_color(rgb(0x666d8c))
+                    .tooltip(ui::hover_tip("放大"))
                     .when(zoom_in_disabled, |d| d.opacity(0.35))
                     .when(!zoom_in_disabled, |d| {
                         d.cursor_pointer().hover(|d| d.bg(rgba(0xa598d829)).text_color(rgba(ACCENT2))).on_click(cx.listener(move |this, _, _, cx| {
@@ -1264,6 +1778,7 @@ impl Hub {
                     .text_size(px(12.))
                     .text_color(rgb(0x666d8c))
                     .cursor_pointer()
+                    .tooltip(ui::hover_tip("一屏看完"))
                     .hover(|d| d.bg(rgba(0xa598d829)).text_color(rgba(ACCENT2)))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.zoom_center(fit_scale, ViewMode::Fit, graph_w, graph_h, cx);
@@ -1305,6 +1820,7 @@ impl Hub {
         // 绘制背景点阵 + 正交边 + 箭头
         let stage_bounds_cell = self.brain_jobs.plan.stage_bounds.clone();
         let hub_weak = cx.weak_entity();
+        let hub_paint = cx.weak_entity();
         let auto_or_fit = self.brain_jobs.plan.mode != ViewMode::Manual;
         let edges_for_paint = layout.edges.clone();
         let edge_meta: HashMap<String, (bool, bool, bool)> = steps
@@ -1312,6 +1828,18 @@ impl Hub {
             .map(|s| (s.id.to_string(), (s.status == "done", step_kind(s) == "doing", is_dim(s))))
             .collect();
         let traced_edges = traced.as_ref().map(|(_, p)| p.clone());
+        let flow_offset = self.motion.dash_offset(FLOW_SPEED_PX_S, FLOW_CYCLE_PX);
+        let drag_active = self.brain_jobs.plan.drag.is_some();
+        let has_doing = steps.iter().any(|s| step_kind(s) == "doing");
+        let has_you = steps.iter().any(|s| step_kind(s) == "you");
+        let has_flow = has_doing || traced_edges.as_ref().is_some_and(|p| !p.is_empty());
+        let you_pulse = if has_you { self.motion.pulse_01(PULSE_CALL_MS) } else { 0.0 };
+        let spin_t = self.brain_jobs.plan.spin_start.elapsed().as_secs_f32().rem_euclid(3.6) / 3.6;
+        let hover_lift_state = self.brain_jobs.plan.hover_lift;
+        let lift_animating = hover_lift_state.is_some_and(|(_, st)| st.elapsed().as_secs_f32() < 0.14);
+        if has_doing || has_you || has_flow || lift_animating {
+            window.request_animation_frame();
+        }
 
         let bg_and_edges = canvas(
             move |bounds, window, _| {
@@ -1329,6 +1857,45 @@ impl Hub {
                 let oy = f32::from(bounds.origin.y) + pan_y;
                 let bw = f32::from(bounds.size.width);
                 let bh = f32::from(bounds.size.height);
+
+                // 拖出画布不中断：窗口级捕获移动和松手，且不改变缩放模式
+                if drag_active {
+                    let hub_m = hub_paint.clone();
+                    let hub_u = hub_paint.clone();
+                    window.on_mouse_event(move |ev: &MouseMoveEvent, phase, window, cx| {
+                        if phase == DispatchPhase::Capture {
+                            let _ = hub_m.update(cx, |this, cx| {
+                                let Some(mut drag) = this.brain_jobs.plan.drag else { return };
+                                let dx = f32::from(ev.position.x) - drag.start_x;
+                                let dy = f32::from(ev.position.y) - drag.start_y;
+                                if !drag.moved && dx.hypot(dy) < 4.0 {
+                                    return;
+                                }
+                                drag.moved = true;
+                                this.brain_jobs.plan.drag = Some(drag);
+                                this.brain_jobs.plan.glide = None;
+                                this.brain_jobs.plan.pan_initialized = true;
+                                this.brain_jobs.plan.pan_x = drag.start_pan_x + dx;
+                                this.brain_jobs.plan.pan_y = drag.start_pan_y + dy;
+                                cx.notify();
+                            });
+                            window.refresh();
+                        }
+                    });
+                    window.on_mouse_event(move |_: &MouseUpEvent, phase, window, cx| {
+                        if phase == DispatchPhase::Capture {
+                            let _ = hub_u.update(cx, |this, cx| {
+                                if let Some(drag) = this.brain_jobs.plan.drag.take() {
+                                    if drag.moved {
+                                        this.brain_jobs.plan.suppress_click = true;
+                                    }
+                                    cx.notify();
+                                }
+                            });
+                            window.refresh();
+                        }
+                    });
+                }
 
                 // 点阵底纹（18px * scale 间距）
                 let step_grid = (18.0 * scale).max(7.0);
@@ -1370,25 +1937,37 @@ impl Hub {
                     }
 
                     let stroke_w = if lit == Some(true) { 2.2 * scale } else { 1.6 * scale }.max(1.0);
-                    let mut pb = PathBuilder::stroke(px(stroke_w));
                     if to_doing || lit == Some(true) {
-                        pb = pb.dash_array(&[px((5.0 * scale).max(3.0)), px((7.0 * scale).max(3.0))]);
-                    }
-                    for seg in &edge.segments {
-                        match *seg {
-                            PathSeg::MoveTo(x, y) => pb.move_to(point(px(ox + x * scale), px(oy + y * scale))),
-                            PathSeg::LineTo(x, y) => pb.line_to(point(px(ox + x * scale), px(oy + y * scale))),
-                            PathSeg::QuadTo(cx, cy, x, y) => pb.curve_to(
-                                point(px(ox + x * scale), px(oy + y * scale)),
-                                point(px(ox + cx * scale), px(oy + cy * scale)),
-                            ),
+                        paint_flowing_edge(
+                            window,
+                            edge,
+                            ox,
+                            oy,
+                            scale,
+                            stroke_w,
+                            color,
+                            (5.0 * scale).max(3.0),
+                            (7.0 * scale).max(3.0),
+                            flow_offset * scale.max(0.5),
+                        );
+                    } else {
+                        let mut pb = PathBuilder::stroke(px(stroke_w));
+                        for seg in &edge.segments {
+                            match *seg {
+                                PathSeg::MoveTo(x, y) => pb.move_to(point(px(ox + x * scale), px(oy + y * scale))),
+                                PathSeg::LineTo(x, y) => pb.line_to(point(px(ox + x * scale), px(oy + y * scale))),
+                                PathSeg::QuadTo(cx, cy, x, y) => pb.curve_to(
+                                    point(px(ox + x * scale), px(oy + y * scale)),
+                                    point(px(ox + cx * scale), px(oy + cy * scale)),
+                                ),
+                            }
+                        }
+                        if let Ok(path) = pb.build() {
+                            window.paint_path(path, color);
                         }
                     }
-                    if let Ok(path) = pb.build() {
-                        window.paint_path(path, color);
-                    }
 
-                    // 箭头（沿水平入端向右）
+                    // 箭头继承边颜色（沿水平入端向右）
                     let ax = ox + edge.end_x * scale;
                     let ay = oy + edge.end_y * scale;
                     let aw = 5.2 * scale;
@@ -1398,13 +1977,7 @@ impl Hub {
                     arrow.line_to(point(px(ax), px(ay)));
                     arrow.line_to(point(px(ax - aw), px(ay + ah)));
                     if let Ok(path) = arrow.build() {
-                        let mut a_color: Hsla = if lit == Some(true) { rgba(ACCENT2).into() } else { rgb(0xb4b9c6).into() };
-                        if lit == Some(false) {
-                            a_color.a *= 0.14;
-                        } else if from_dim && to_dim {
-                            a_color.a *= 0.25;
-                        }
-                        window.paint_path(path, a_color);
+                        window.paint_path(path, color);
                     }
                 }
             },
@@ -1415,7 +1988,10 @@ impl Hub {
         let far = scale < 0.85;
         let tiny = scale < 0.6;
         let pick = self.brain_jobs.plan.pick;
+        let raw_hovered_id = self.brain_jobs.plan.raw_hovered;
         let leader = self.leader.clone();
+        let layout_for_click = layout.clone();
+        let mut tip_metrics: HashMap<i64, (String, String, usize, bool)> = HashMap::new();
         let node_elements: Vec<AnyElement> = steps
             .iter()
             .filter_map(|step| {
@@ -1428,6 +2004,7 @@ impl Hub {
 
                 let job = step.job.as_deref().and_then(|jid| jobs.iter().find(|j| j.id == jid));
                 let who = step.name.as_deref().or(step.owner.as_deref()).unwrap_or("");
+                let note_non_empty = step_note_non_empty(step);
                 let line = match kind {
                     "doing" => match job {
                         Some(j) => format!("{who} · {}", crate::brain_jobs::span(j.created_at, chrono::Local::now().timestamp_millis())),
@@ -1436,16 +2013,16 @@ impl Hub {
                     "review" => format!("{who} 已提交，{}审核中", crate::inquiries::ld(&leader, false, true)),
                     "you" => {
                         if step.wait_key.is_some() {
-                            match &step.note {
-                                Some(n) if !n.is_empty() => format!("待你在协作问答中回答：{n}"),
-                                _ => "待你在协作问答中回答".into(),
+                            match note_non_empty {
+                                Some(n) => format!("待你在协作问答中回答：{n}"),
+                                None => "待你在协作问答中回答".into(),
                             }
                         } else {
-                            format!("待你处理：{}", step.note.as_deref().unwrap_or("—"))
+                            format!("待你处理：{}", note_non_empty.unwrap_or("—"))
                         }
                     }
-                    "waiting" => format!("等待：{}", step.note.as_deref().unwrap_or("—")),
-                    _ => step.note.clone().unwrap_or_else(|| who.to_string()),
+                    "waiting" => format!("等待：{}", note_non_empty.unwrap_or("—")),
+                    _ => note_non_empty.unwrap_or(who).to_string(),
                 };
                 let held = if step.status == "done" { 0 } else { blocked_count(&steps, step.id) };
 
@@ -1454,47 +2031,72 @@ impl Hub {
                 } else {
                     tint_tone(tone, 0.11, 0.90)
                 };
-                let title_size = if far { (12.5f32 * 0.85).min(26.0 * scale) } else { 12.5 * scale };
+                let radius = (12.0 * scale).max(6.0);
+                let title_size = (if far { (12.5f32 * 0.85).min(26.0 * scale) } else { 12.5 * scale }).max(10.0);
                 let foot_size = (11.5 * scale).max(9.0);
                 let pad_x = (12.0 * scale).max(5.0);
                 let pad_y = (9.0 * scale).max(4.0);
-                let step_id = step.id;
+                let icon_reserve = if tiny { 0.0 } else { (17.0 * scale).max(11.0) + (6.0 * scale).max(3.0) };
+                let avail_w = (NODE_W * scale - pad_x * 2.0 - icon_reserve).max(20.0);
+                let line_units = avail_w / title_size;
+                let max_title_lines = if tiny { 2 } else if far { 3 } else { 2 };
+                let (clamped_title, title_truncated) = clamp_title_lines(&step.title, max_title_lines, line_units);
+                let foot_avail_units = (NODE_W * scale - pad_x * 2.0).max(20.0) / foot_size;
+                let show_tip = should_show_plan_tip(scale, title_truncated, &line, foot_avail_units, held);
+                tip_metrics.insert(step.id, (step.title.clone(), line.clone(), held, show_tip));
 
+                let step_id = step.id;
                 let mut opacity = 1.0f32;
                 if lit == Some(false) {
                     opacity = 0.32;
                 } else if dim {
                     opacity = 0.30;
                 }
+                let hover_lift_y = if raw_hovered_id == Some(step_id) {
+                    let t = hover_lift_state
+                        .filter(|(id, _)| *id == step_id)
+                        .map_or(1.0, |(_, st)| (st.elapsed().as_secs_f32() / 0.14).clamp(0.0, 1.0));
+                    let ease = 1.0 - (1.0 - t).powi(2);
+                    -2.0 * ease
+                } else {
+                    0.0
+                };
+                let is_lifted = raw_hovered_id == Some(step_id);
+                let click_layout = layout_for_click.clone();
 
                 Some(
                     div()
                         .id(SharedString::from(format!("plan-node-{step_id}")))
                         .absolute()
                         .left(px(pan_x + pos.x * scale))
-                        .top(px(pan_y + pos.y * scale))
+                        .top(px(pan_y + pos.y * scale + hover_lift_y))
                         .w(px(NODE_W * scale))
                         .h(px(NODE_H * scale))
                         .px(px(pad_x))
                         .py(px(pad_y))
-                        .rounded(px((12.0 * scale).max(6.0)))
+                        .rounded(px(radius))
                         .bg(node_bg)
                         .border_1()
                         .border_color(if picked {
                             rgb(0xa598d8)
                         } else if kind == "doing" {
-                            rgba(0x4a9f7b8c)
+                            rgba(0x4a9f7b59)
                         } else if kind == "you" {
-                            rgba(0xb5873a8c)
+                            rgba(0xb5873a99)
                         } else {
                             rgba(0xfffffff2)
                         })
                         .when(picked, |d| d.shadow(vec![crate::ui::ring(rgb(0xa598d8).into(), 2.0)]))
-                        .when(!picked && kind != "done", |d| {
+                        .when(!picked && kind == "you", |d| {
+                            let halo_alpha = (34.0 + 44.0 * you_pulse).round() as u32;
+                            let halo_spread = 1.5 + 3.5 * you_pulse;
+                            d.shadow(vec![crate::ui::ring(rgba((0xb5873a << 8) | halo_alpha).into(), halo_spread)])
+                        })
+                        .when(!picked && kind != "done" && kind != "you", |d| {
                             d.shadow(vec![BoxShadow {
-                                color: rgba(0x6064a017).into(),
-                                offset: point(px(0.), px(4.)),
-                                blur_radius: px(14.),
+                                color: if is_lifted { rgba(0x5a60962b).into() } else { rgba(0x6064a017).into() },
+                                offset: point(px(0.), px(if is_lifted { 6. } else { 4. })),
+                                blur_radius: px(if is_lifted { 18. } else { 14. }),
                                 spread_radius: px(0.),
                                 inset: false,
                             }])
@@ -1507,9 +2109,20 @@ impl Hub {
                         .when(!far, |d| d.justify_between())
                         .cursor_pointer()
                         .on_hover(cx.listener(move |this, hovering: &bool, _, cx| {
-                            let next = if *hovering { Some(step_id) } else if this.brain_jobs.plan.hovered == Some(step_id) { None } else { this.brain_jobs.plan.hovered };
-                            if this.brain_jobs.plan.hovered != next {
-                                this.brain_jobs.plan.hovered = next;
+                            if *hovering {
+                                if this.brain_jobs.plan.raw_hovered != Some(step_id) {
+                                    this.brain_jobs.plan.raw_hovered = Some(step_id);
+                                    this.brain_jobs.plan.hover_lift = Some((step_id, Instant::now()));
+                                    this.schedule_plan_trace(Some(step_id), trace_delay_ms(true, true), cx);
+                                    this.schedule_plan_tip(Some(step_id), cx);
+                                    cx.notify();
+                                }
+                            } else if this.brain_jobs.plan.raw_hovered == Some(step_id) {
+                                this.brain_jobs.plan.raw_hovered = None;
+                                this.brain_jobs.plan.hover_lift = None;
+                                this.schedule_plan_tip(None, cx);
+                                let delay = trace_delay_ms(false, this.brain_jobs.plan.stage_hovered);
+                                this.schedule_plan_trace(None, delay, cx);
                                 cx.notify();
                             }
                         }))
@@ -1517,9 +2130,15 @@ impl Hub {
                             if this.brain_jobs.plan.suppress_click {
                                 return;
                             }
-                            this.brain_jobs.plan.pick = if this.brain_jobs.plan.pick == Some(step_id) { None } else { Some(step_id) };
+                            let next = if this.brain_jobs.plan.pick == Some(step_id) { None } else { Some(step_id) };
+                            this.brain_jobs.plan.pick = next;
+                            if next.is_some() {
+                                this.motion.open_fold("plan-detail");
+                                this.reveal_plan_node(step_id, &click_layout);
+                            }
                             cx.notify();
                         }))
+                        .when(kind == "doing", |d| d.child(paint_doing_spin_ring(radius, spin_t)))
                         .child(
                             div()
                                 .flex()
@@ -1545,11 +2164,11 @@ impl Hub {
                                     div()
                                         .flex_1()
                                         .min_w_0()
-                                        .text_size(px(title_size.max(10.0)))
+                                        .text_size(px(title_size))
                                         .line_height(px((title_size * 1.4).max(13.0)))
                                         .font_weight(FontWeight::MEDIUM)
                                         .text_color(if kind == "done" { rgb(0x666d8c) } else { rgba(INK) })
-                                        .child(step.title.clone()),
+                                        .child(clamped_title),
                                 ),
                         )
                         .when(!far, |d| {
@@ -1587,17 +2206,26 @@ impl Hub {
             })
             .collect();
 
-        // 悬停气泡（缩小时或信息被截断时显示完整标题与状态说明）
-        let hover_tip = hovered_id.and_then(|hid| steps.iter().find(|s| s.id == hid)).map(|step| {
-            let kind = step_kind(step);
-            let (_, word, _) = step_look(kind);
-            let who = step.name.as_deref().or(step.owner.as_deref()).unwrap_or("");
-            let foot = [word, who, step.note.as_deref().unwrap_or("")].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" · ");
-            div()
-                .absolute()
-                .left(px(12.))
-                .bottom(px(10.))
-                .max_w(px(320.))
+        // 悬停气泡（延时 350ms、仅在缩远 <0.85 或文字截断时显示，定位在目标节点上方或下方）
+        let hover_tip = self.brain_jobs.plan.tip_node.and_then(|hid| {
+            let pos = layout.at.get(&hid.to_string())?;
+            let (title, line, held, show) = tip_metrics.get(&hid)?;
+            if !*show {
+                return None;
+            }
+            let sx = pan_x + pos.x * scale;
+            let sy = pan_y + pos.y * scale;
+            let sw = NODE_W * scale;
+            let sh = NODE_H * scale;
+            let tip_w = 280.0f32.min((stage_w - 24.0).max(180.0));
+            let tip_left = (sx + sw * 0.5 - tip_w * 0.5).clamp(12.0, (stage_w - tip_w - 12.0).max(12.0));
+            let foot = if *held > 0 {
+                format!("{line} · 阻塞 {held} 项")
+            } else {
+                line.clone()
+            };
+            let bubble = div()
+                .max_w(px(280.))
                 .px(px(11.))
                 .py(px(8.))
                 .rounded(px(11.))
@@ -1614,9 +2242,22 @@ impl Hub {
                 .flex()
                 .flex_col()
                 .gap(px(2.))
-                .child(div().text_size(px(12.5)).font_weight(FontWeight::SEMIBOLD).text_color(rgba(INK)).child(format!("#{} {}", step.id, step.title)))
-                .when(!foot.is_empty(), |d| d.child(div().text_size(px(11.5)).text_color(rgb(0x666d8c)).child(foot)))
+                .child(div().text_size(px(12.5)).font_weight(FontWeight::SEMIBOLD).text_color(rgba(INK)).child(format!("#{hid} {title}")))
+                .when(!foot.is_empty(), |d| d.child(div().text_size(px(11.5)).text_color(rgb(0x666d8c)).child(foot)));
+            let tip_el = self.motion.apply_fold_in("plan-tip", bubble);
+            let mut holder = div().absolute().left(px(tip_left)).w(px(tip_w)).child(tip_el);
+            if sy >= 86.0 {
+                holder = holder.bottom(px((stage_h - sy + 8.0).max(8.0)));
+            } else {
+                holder = holder.top(px((sy + sh + 8.0).min((stage_h - 48.0).max(8.0))));
+            }
+            Some(holder)
         });
+
+        let fade_l = pan_x < -2.0;
+        let fade_r = stage_w > 1.0 && pan_x + graph_w * scale > stage_w + 2.0;
+        let fade_t = pan_y < -2.0;
+        let fade_b = pan_y + graph_h * scale > stage_h + 2.0;
 
         let panning = self.brain_jobs.plan.drag.as_ref().is_some_and(|d| d.moved);
         let stage = div()
@@ -1631,9 +2272,21 @@ impl Hub {
             .bg(rgba(0xf7f6fd8c))
             .when(panning, |d| d.cursor_grabbing())
             .when(!panning, |d| d.cursor_grab())
+            .on_hover(cx.listener(|this, hovering: &bool, _, cx| {
+                this.brain_jobs.plan.stage_hovered = *hovering;
+                if !*hovering {
+                    this.brain_jobs.plan.raw_hovered = None;
+                    this.brain_jobs.plan.hover_lift = None;
+                    this.schedule_plan_tip(None, cx);
+                    if this.brain_jobs.plan.hovered.is_some() {
+                        this.schedule_plan_trace(None, trace_delay_ms(false, false), cx);
+                    }
+                    cx.notify();
+                }
+            }))
             .on_mouse_down(MouseButton::Left, cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
                 this.brain_jobs.plan.suppress_click = false;
-                if ev.click_count == 2 && this.brain_jobs.plan.hovered.is_none() {
+                if ev.click_count == 2 && this.brain_jobs.plan.raw_hovered.is_none() {
                     this.zoom_center(fit_scale, ViewMode::Fit, graph_w, graph_h, cx);
                     return;
                 }
@@ -1654,7 +2307,8 @@ impl Hub {
                 }
                 drag.moved = true;
                 this.brain_jobs.plan.drag = Some(drag);
-                this.brain_jobs.plan.mode = ViewMode::Manual;
+                this.brain_jobs.plan.glide = None;
+                this.brain_jobs.plan.pan_initialized = true;
                 this.brain_jobs.plan.pan_x = drag.start_pan_x + dx;
                 this.brain_jobs.plan.pan_y = drag.start_pan_y + dy;
                 cx.notify();
@@ -1664,11 +2318,6 @@ impl Hub {
                     if drag.moved {
                         this.brain_jobs.plan.suppress_click = true;
                     }
-                    cx.notify();
-                }
-            }))
-            .on_mouse_up_out(MouseButton::Left, cx.listener(|this, _, _, cx| {
-                if this.brain_jobs.plan.drag.take().is_some() {
                     cx.notify();
                 }
             }))
@@ -1684,15 +2333,30 @@ impl Hub {
                 this.brain_jobs.plan.mode = ViewMode::Manual;
                 let factor = (dy * 0.002).exp();
                 let next = this.brain_jobs.plan.scale * factor;
-                this.zoom_at(next, f32::from(ev.position.x), f32::from(ev.position.y), cx);
+                this.zoom_at(next, f32::from(ev.position.x), f32::from(ev.position.y), false, cx);
             }))
             .child(bg_and_edges)
             .children(node_elements)
+            .when(fade_l, |d| {
+                d.child(div().absolute().top_0().bottom_0().left_0().w(px(28.)).bg(linear_gradient(90., linear_color_stop(rgba(0xf7f6fde0), 0.), linear_color_stop(rgba(0xf7f6fd00), 1.))))
+            })
+            .when(fade_r, |d| {
+                d.child(div().absolute().top_0().bottom_0().right_0().w(px(28.)).bg(linear_gradient(270., linear_color_stop(rgba(0xf7f6fde0), 0.), linear_color_stop(rgba(0xf7f6fd00), 1.))))
+            })
+            .when(fade_t, |d| {
+                d.child(div().absolute().top_0().left_0().right_0().h(px(24.)).bg(linear_gradient(180., linear_color_stop(rgba(0xf7f6fde0), 0.), linear_color_stop(rgba(0xf7f6fd00), 1.))))
+            })
+            .when(fade_b, |d| {
+                d.child(div().absolute().bottom_0().left_0().right_0().h(px(24.)).bg(linear_gradient(0., linear_color_stop(rgba(0xf7f6fde0), 0.), linear_color_stop(rgba(0xf7f6fd00), 1.))))
+            })
             .children(hover_tip);
 
         let picked_detail = pick
             .and_then(|pid| all.iter().find(|s| s.id == pid))
-            .map(|step| self.render_step_detail(step, all, jobs, group, cx));
+            .map(|step| {
+                let detail = self.render_step_detail(step, all, jobs, group, &layout, cx);
+                self.motion.apply_fold_in("plan-detail", div().child(detail))
+            });
 
         div()
             .pt(px(10.))
@@ -1711,6 +2375,7 @@ impl Hub {
         all: &[PlanStep],
         jobs: &[BrainJob],
         group: &str,
+        layout: &PlanLayout,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let kind = step_kind(step);
@@ -1754,6 +2419,7 @@ impl Hub {
                     .flex_wrap()
                     .gap(px(6.))
                     .children(dep_items.into_iter().map(|(did, dtitle)| {
+                        let dep_layout = layout.clone();
                         div()
                             .id(SharedString::from(format!("plan-ref-{did}")))
                             .px(px(9.))
@@ -1766,6 +2432,8 @@ impl Hub {
                             .hover(|d| d.bg(rgba(0xa598d842)))
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.brain_jobs.plan.pick = Some(did);
+                                this.motion.open_fold("plan-detail");
+                                this.reveal_plan_node(did, &dep_layout);
                                 cx.notify();
                             }))
                             .child(format!("#{did} {dtitle}"))
@@ -1876,7 +2544,11 @@ impl Hub {
 
 #[cfg(test)]
 mod tests {
-    use super::{layout_plan, visible_steps, LayoutNode, GAP_X, GAP_Y, NODE_H, NODE_W, PORT_GAP};
+    use super::{
+        clamp_title_lines, layout_plan, reveal_pan_for_node, should_show_plan_tip,
+        step_note_non_empty, steps_signature, trace_delay_ms, visible_steps, LayoutNode, GAP_X,
+        GAP_Y, NODE_H, NODE_W, PORT_GAP,
+    };
     use crate::types::PlanStep;
 
     fn node(id: &str) -> LayoutNode {
@@ -1977,5 +2649,49 @@ mod tests {
         let (vis_all, folded_all) = visible_steps(&all, "all");
         assert_eq!(folded_all, 0);
         assert_eq!(vis_all.len(), 3);
+    }
+
+    #[test]
+    fn trace_delay_matches_enter_gap_and_leave() {
+        assert_eq!(trace_delay_ms(true, true), 160);
+        assert_eq!(trace_delay_ms(false, true), 240);
+        assert_eq!(trace_delay_ms(false, false), 120);
+    }
+
+    #[test]
+    fn reveal_pan_moves_out_of_view_node_with_28px_padding() {
+        // 已在视口内的节点保持原偏移
+        assert_eq!(reveal_pan_for_node(100.0, 50.0, 170.0, 84.0, 1.0, 0.0, 0.0, 600.0, 400.0), (0.0, 0.0));
+        // 左侧出界 -> 挪到 left=28
+        assert_eq!(reveal_pan_for_node(100.0, 50.0, 170.0, 84.0, 1.0, -150.0, 0.0, 600.0, 400.0), (-72.0, 0.0));
+        // 右侧/下方出界 -> 挪到 right=572, bottom=372
+        assert_eq!(reveal_pan_for_node(500.0, 340.0, 170.0, 84.0, 1.0, 0.0, 0.0, 600.0, 400.0), (-98.0, -52.0));
+    }
+
+    #[test]
+    fn title_clamping_and_tip_visibility() {
+        let (short, trunc_short) = clamp_title_lines("短标题", 2, 10.0);
+        assert_eq!(short, "短标题");
+        assert!(!trunc_short);
+
+        let (long, trunc_long) = clamp_title_lines("这是一个非常长的步骤标题用来测试多行折行与截断省略号逻辑", 2, 8.0);
+        assert!(trunc_long);
+        assert!(long.ends_with('…'));
+
+        assert!(!should_show_plan_tip(1.0, false, "张三", 12.0, 0));
+        assert!(should_show_plan_tip(0.75, false, "张三", 12.0, 0));
+        assert!(should_show_plan_tip(1.0, true, "张三", 12.0, 0));
+    }
+
+    #[test]
+    fn empty_step_note_is_treated_as_none_and_signature_tracks_structure() {
+        let empty = PlanStep { id: 1, title: "a".into(), status: "todo".into(), note: Some("".into()), ..Default::default() };
+        assert_eq!(step_note_non_empty(&empty), None);
+        let filled = PlanStep { note: Some("等待依赖".into()), ..empty };
+        assert_eq!(step_note_non_empty(&filled), Some("等待依赖"));
+
+        let s1 = steps_signature(&[node("1"), node("2")], &[("1".into(), "2".into())]);
+        let s2 = steps_signature(&[node("1"), node("2")], &[]);
+        assert_ne!(s1, s2);
     }
 }
