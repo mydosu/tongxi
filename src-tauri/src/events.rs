@@ -103,7 +103,7 @@ impl EventSubscription {
     }
 
     #[cfg(test)]
-    fn recv_timeout(&self, timeout: Duration) -> Result<BusEvent, std::sync::mpsc::RecvTimeoutError> {
+    pub(crate) fn recv_timeout(&self, timeout: Duration) -> Result<BusEvent, std::sync::mpsc::RecvTimeoutError> {
         self.rx.recv_timeout(timeout)
     }
 

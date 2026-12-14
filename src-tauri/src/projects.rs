@@ -13,7 +13,7 @@ fn locked<'a>(state: &'a State<'_, AppState>) -> Result<std::sync::MutexGuard<'a
 
 #[tauri::command]
 pub fn list_projects(state: State<'_, AppState>) -> Result<Vec<Project>> {
-    locked(&state)?.projects()
+    crate::commands::projects::list_projects(&state.core)
 }
 #[tauri::command]
 pub fn register_project(state: State<'_, AppState>, name: String, root: String) -> Result<Project> {

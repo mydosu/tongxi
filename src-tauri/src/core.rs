@@ -101,7 +101,6 @@ impl Core {
         }))
     }
 
-    #[cfg_attr(not(test), allow(dead_code))]
     pub fn with_store<T>(
         &self,
         action: impl FnOnce(&mut Store) -> Result<T, String>,
