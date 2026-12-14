@@ -17,7 +17,7 @@ impl Runtime {
 
 #[tauri::command]
 pub fn antigravity_status(runtime: State<'_, Runtime>) -> RuntimeSnapshot {
-    runtime.0.snapshot()
+    crate::commands::services::antigravity_status_of(&runtime.0)
 }
 #[tauri::command]
 pub async fn connect_antigravity(
@@ -26,12 +26,14 @@ pub async fn connect_antigravity(
     lock: State<'_, crate::services::MaintenanceLock>,
 ) -> Result<RuntimeSnapshot, String> {
     let _ = &lock;
-    let core = app.state::<Arc<crate::core::Core>>();
-    let _guard = crate::services::acquire(&core, AGENT_ID, "connect")?;
-    let runtime = runtime.0.clone();
-    tauri::async_runtime::spawn_blocking(move || runtime.connect())
-        .await
-        .map_err(|_| "Antigravity 连接任务异常".to_string())?
+    let core = app.state::<Arc<crate::core::Core>>().inner().clone();
+    let inner = runtime.0.clone();
+    // 维护租约由 commands::services 在阻塞线程里取，覆盖整个连接过程。
+    tauri::async_runtime::spawn_blocking(move || {
+        crate::commands::services::connect_antigravity_of(&core, &inner)
+    })
+    .await
+    .map_err(|_| "Antigravity 连接任务异常".to_string())?
 }
 #[tauri::command]
 pub async fn disconnect_antigravity(
@@ -40,15 +42,14 @@ pub async fn disconnect_antigravity(
     lock: State<'_, crate::services::MaintenanceLock>,
 ) -> Result<RuntimeSnapshot, String> {
     let _ = &lock;
-    let core = app.state::<Arc<crate::core::Core>>();
-    let _guard = crate::services::acquire_shutdown(&core, AGENT_ID)?;
-    let runtime = runtime.0.clone();
+    let core = app.state::<Arc<crate::core::Core>>().inner().clone();
+    let inner = runtime.0.clone();
+    // shutdown 标记与 stop 都在 commands::services 里，租约覆盖整个停止过程。
     tauri::async_runtime::spawn_blocking(move || {
-        runtime.stop();
-        runtime.snapshot()
+        crate::commands::services::disconnect_antigravity_of(&core, &inner)
     })
     .await
-    .map_err(|_| "Antigravity 停止任务异常".into())
+    .map_err(|_| "Antigravity 停止任务异常".to_string())?
 }
 #[tauri::command]
 pub fn send_antigravity_message(
@@ -57,9 +58,14 @@ pub fn send_antigravity_message(
     message_id: String,
     content: String,
 ) -> Result<RunRecord, String> {
-    runtime.0.send(&conversation_id, &message_id, &content)
+    crate::commands::services::send_antigravity_message_of(
+        &runtime.0,
+        &conversation_id,
+        &message_id,
+        &content,
+    )
 }
 #[tauri::command]
 pub fn cancel_antigravity_run(runtime: State<'_, Runtime>, conversation_id: String) -> Result<RuntimeSnapshot, String> {
-    runtime.0.cancel(&conversation_id)
+    crate::commands::services::cancel_antigravity_run_of(&runtime.0, &conversation_id)
 }
