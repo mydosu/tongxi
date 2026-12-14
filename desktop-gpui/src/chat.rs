@@ -176,7 +176,7 @@ impl Hub {
     /// 回答私聊 / 成员会话里的提问：弹出作答窗（chat_questions.ts 的 answerDialog）。
     pub fn open_answer(&mut self, q: ChatQuestion, window: &mut Window, cx: &mut Context<Self>) {
         let input = cx.new(|cx| TextareaState::new(window, cx));
-        input.update(cx, |s, cx| s.set_placeholder("选择一个选项，或输入你的回答；可粘贴或拖入文件…", window, cx));
+        input.update(cx, |s, cx| { s.set_placeholder("选择一个选项，或输入你的回答；可粘贴或拖入文件…", window, cx); s.focus(window, cx); });
         ANSWER.with(|a| *a.borrow_mut() = Some(AnswerState { q, input, busy: false, error: String::new() }));
         let focus = overlay_focus(cx);
         window.focus(&focus, cx);
@@ -324,7 +324,7 @@ pub fn overlays(window: &Window, cx: &mut Context<Hub>) -> Vec<AnyElement> {
             row
         });
         let (group, drop_input) = (q.conversation_id.clone(), input.clone());
-        let body = div().flex().flex_col().gap(px(12.)).on_key_down(cx.listener(move |this, ev: &KeyDownEvent, _, cx| if esc(ev) { this.close_answer(cx); cx.stop_propagation(); }))
+        let body = div().flex().flex_col().gap(px(12.))
             .when_some(options, |d, o| d.child(o))
             .child(div().flex().flex_col().gap(px(6.)).child(div().text_size(px(11.)).text_color(rgb(FAINT)).child("回答"))
                 .child(div().id("answer-box").h(px(84.)).px(px(12.)).py(px(8.)).rounded(px(10.)).bg(rgba(0xffffff8c)).border_1().border_color(rgba(0xffffffd9))
@@ -337,20 +337,24 @@ pub fn overlays(window: &Window, cx: &mut Context<Hub>) -> Vec<AnyElement> {
         let name = cx.entity().read(cx).member_name(&q.agent_id);
         let modal = ui::modal_shell("answer-modal", 520., format!("{name} 等待你的回答"), q.prompt.clone(), 1., ui::ModalBackdropGuard::default(), body.into_any_element(),
             cx.listener(|this, _, _, cx| this.close_answer(cx)));
-        out.push(window_overlay(window, div().id("answer-focus").absolute().inset_0().track_focus(&focus).child(modal).into_any_element()));
+        out.push(window_overlay(window, div().id("answer-focus").absolute().inset_0().track_focus(&focus)
+            .on_key_down(cx.listener(move |this, ev: &KeyDownEvent, _, cx| if esc(ev) { this.close_answer(cx); cx.stop_propagation(); }))
+            .child(modal).into_any_element()));
     }
     if let Some((agent, conv)) = RECLAIM.with(|r| r.borrow().clone()) {
         let focus = overlay_focus(cx);
         let name = cx.entity().read(cx).member_name(&agent);
         let _ = conv;
-        let body = div().flex().flex_col().gap(px(14.)).on_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| if ev.keystroke.key.eq_ignore_ascii_case("escape") { RECLAIM.with(|r| *r.borrow_mut() = None); cx.stop_propagation(); cx.notify(); let _ = this; }))
+        let body = div().flex().flex_col().gap(px(14.))
             .child(div().text_size(px(13.)).line_height(px(21.)).text_color(rgb(0x4b5373)).child(format!("收回到同席会结束 {name} 的 CLI 窗口（CLI 里已说的内容都保存在会话里）。继续？")))
             .child(div().flex().justify_end().gap(px(10.))
                 .child(small_button("reclaim-no", "取消").on_click(cx.listener(|_, _, _, cx| { RECLAIM.with(|r| *r.borrow_mut() = None); cx.notify(); })))
                 .child(primary_button("reclaim-yes", Hsla::from(rgb(0x8c84c2)), "继续", false).on_click(cx.listener(|this, _, _, cx| this.reclaim_cli(cx)))));
         let modal = ui::modal_shell("reclaim-modal", 420., "收回到同席", "", 1., ui::ModalBackdropGuard::default(), body.into_any_element(),
             cx.listener(|_, _, _, cx| { RECLAIM.with(|r| *r.borrow_mut() = None); cx.notify(); }));
-        out.push(window_overlay(window, div().id("reclaim-focus").absolute().inset_0().track_focus(&focus).child(modal).into_any_element()));
+        out.push(window_overlay(window, div().id("reclaim-focus").absolute().inset_0().track_focus(&focus)
+            .on_key_down(cx.listener(move |_, ev: &KeyDownEvent, _, cx| if esc(ev) { RECLAIM.with(|r| *r.borrow_mut() = None); cx.stop_propagation(); cx.notify(); }))
+            .child(modal).into_any_element()));
     }
     out
 }
@@ -537,6 +541,8 @@ pub fn signature(detail: &ConversationDetail, runtimes: &HashMap<String, Runtime
         sig.push_str(&format!("|{}={:?}/{:?}", session.agent_id, session.model, session.reasoning_effort));
     }
     for job in detail.discussions.iter().take(1) { sig.push_str(&format!("|{}:{}:{}", job.id, job.status, job.turns.len())); }
+    // 问答卡回答 / 取消后状态变了，要重排。
+    for q in detail.chat_questions.iter() { sig.push_str(&format!("|q{}:{}:{}", q.id, q.status, q.answer.is_some())); }
     sig
 }
 
@@ -613,7 +619,8 @@ pub fn member_stack(hub: &mut Hub, conv_id: String, roster: &[String], id: &'sta
     for agent in roster.iter().take(5) {
         let face = hub.agent_face(agent);
         let online = hub.runtimes.get(base_agent(agent)).is_some_and(|s| s.connection == "connected");
-        items.push(div().relative().ml(px(-7.)).child(ui::face(&face, 26., 13., 2.)).child(
+        let seat = hub.seat_number(agent);
+        items.push(div().relative().ml(px(-7.)).child(ui::face_with_badge(&face, 26., 13., 2., seat.as_deref(), hub.btn)).child(
             div().absolute().right(px(-1.)).bottom(px(-1.)).size(px(7.)).rounded_full()
                 .bg(if online { rgb(0x7fc4a0) } else { rgb(0xc4c8d2) }).shadow(vec![ui::ring(white().into(), 2.)])));
     }
@@ -674,6 +681,7 @@ impl Hub {
         // 换了会话就整列重排（旧的测量值对不上）；同一个会话里只追加 / 截断。
         if fresh { self.scroller.update(cx, |s, cx| s.reset(n, cx)); }
         else if n != have { self.scroller.update(cx, |s, cx| if n > have { s.append(n - have, cx); } else { s.reset(n, cx); }); }
+        else if n > 0 { self.scroller.update(cx, |s, cx| s.remeasure_items(n - 1..n, cx)); }
     }
 
     pub fn toggle_tools(&mut self, cx: &mut Context<Self>) {
@@ -1045,6 +1053,8 @@ pub fn page(hub: &mut Hub, narrow: bool, window: &mut Window, cx: &mut Context<H
     } else {
         let face = match hub.conversation_face(&conversation.id) {
             Some(f) => ui::face(&f, 35., 11., 1.5),
+            // 没自定义头像的群：头两位成员的头像叠放（.group-face）。
+            None if roster.len() >= 2 => { let (a, b) = (hub.agent_face(&roster[0]), hub.agent_face(&roster[1])); ui::paired_group_face(&a, &b, 35.) }
             None => { let f = ui::face_of(None, &conversation.title); ui::face(&f, 35., 11., 1.5) }
         };
         let target = format!("conversation:{}", conversation.id);
@@ -1241,7 +1251,7 @@ pub fn page(hub: &mut Hub, narrow: bool, window: &mut Window, cx: &mut Context<H
     let hub_paste = cx.weak_entity();
     let conv_id_paste = conversation.id.clone();
     let th = composer_h(hub, window, cx, ui::COMPOSER_MIN_H, 24.5);
-    let textarea = Textarea::new(&hub.input).appearance(false).h(px(th)).on_paste(move |clipboard, _window, cx| {
+    let textarea = Textarea::new(&hub.input).appearance(false).disabled(conversation.archived).h(px(th)).on_paste(move |clipboard, _window, cx| {
         let Some(hub) = hub_paste.upgrade() else { return false };
         let mut handled = false;
         let _ = hub.update(cx, |this, cx| {
@@ -1535,7 +1545,7 @@ fn row(e: &Entry, ix: usize, c: &RowCx, cx: &mut App) -> AnyElement {
 #[cfg(test)]
 mod tests {
     // 不能 use super::*：gpui 的 test 宏会盖掉标准 #[test]。
-    use super::{effort_label, entries, signature, status_label};
+    use super::{date_label, effort_label, entries, forget_message_id, loose_tools, message_id_for, shows_cli_button, shows_client_button, signature, status_label, too_long, MAX_CHARS};
     use crate::types::{Conversation, ConversationDetail, Message, RunRecord, RunSnapshot, RuntimeSnapshot};
     use std::collections::HashMap;
 
@@ -1605,6 +1615,56 @@ mod tests {
         assert_eq!(event.discussion.participants.len(), 2);
         assert_eq!(event.discussion.turns.len(), 1);
         assert_eq!(event.discussion.turns[0].round, Some(1));
+    }
+
+    #[test]
+    fn starting_run_is_shown_as_streaming_so_no_empty_reply_hint() {
+        let mut chat = detail("direct", &["claude-win"]);
+        chat.messages = vec![Message { id: "u1".into(), sender_id: "user".into(), content: "问".into(), status: "completed".into(), created_at: 10, ..Default::default() }];
+        for status in ["starting", "running", "cancelling"] {
+            let run = RunSnapshot { record: RunRecord { conversation_id: "c".into(), user_message_id: "u1".into(), assistant_message_id: "a1".into(), status: status.into(), ..Default::default() }, ..Default::default() };
+            let mut runtimes = HashMap::new();
+            runtimes.insert("claude-win".to_string(), RuntimeSnapshot { runs: vec![run], ..Default::default() });
+            assert_eq!(entries(&chat, &runtimes)[1].status, "streaming", "{status}");
+        }
+    }
+
+    #[test]
+    fn question_only_reply_has_empty_body() {
+        let mut chat = detail("direct", &["claude-win"]);
+        chat.messages = vec![Message { id: "a".into(), sender_id: "claude-win".into(), content: "```tongxi-question\n{\"question\":\"选哪个？\"}\n```".into(), status: "completed".into(), created_at: 1, ..Default::default() }];
+        assert_eq!(entries(&chat, &HashMap::new())[0].body, "");
+    }
+
+    #[test]
+    fn loose_tools_skip_the_ones_placed_in_the_flow() {
+        use crate::{data::{self, Entry}, types::RunToolEvent};
+        let tool = |id: &str| RunToolEvent { event_id: id.into(), ..Default::default() };
+        let e = Entry { id: "m".into(), at: 0, agent: true, author: "a".into(), body: "好".into(), thought: "\x1b1:t1\x1f".into(), tools: vec![tool("t1"), tool("t2")], status: "completed".into(), error: None, message_id: None, attachments: vec![] };
+        let flow = data::flow_of(&e).unwrap();
+        assert_eq!(loose_tools(&e, Some(&flow)).iter().map(|t| t.event_id.as_str()).collect::<Vec<_>>(), vec!["t2"]);
+        assert_eq!(loose_tools(&e, None).len(), 2);
+    }
+
+    #[test]
+    fn cli_and_client_buttons_follow_the_whitelist() {
+        assert!(shows_cli_button("claude-win") && !shows_cli_button("albion-wsl"));
+        assert!(shows_client_button("codex-win") && shows_client_button("dsh-win") && !shows_client_button("albion-wsl") && !shows_client_button("opencode-win"));
+    }
+
+    #[test]
+    fn retry_reuses_message_id_until_sent() {
+        let first = message_id_for("room-x", "内容");
+        assert_eq!(first, message_id_for("room-x", "内容"));
+        assert_ne!(first, message_id_for("room-x", "别的内容"));
+        forget_message_id("room-x", "内容");
+        assert_ne!(first, message_id_for("room-x", "内容"));
+        assert!(!too_long(&"字".repeat(MAX_CHARS)) && too_long(&"字".repeat(MAX_CHARS + 1)));
+    }
+
+    #[test]
+    fn date_divider_uses_month_day() {
+        assert!(date_label(1_700_000_000_000).ends_with('日'));
     }
 
     #[test]

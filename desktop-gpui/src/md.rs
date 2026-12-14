@@ -321,11 +321,6 @@ pub fn render(blocks: &[Block], id: u64, size: f32, line: f32, color: Hsla) -> D
     render_styled(blocks, id, size, line, color, Style::MEMBER, None)
 }
 
-/// 聊天气泡 / 团队时间线的数值，段落下边距可调。
-pub fn render_with(blocks: &[Block], id: u64, size: f32, line: f32, color: Hsla, paragraph_bottom: f32) -> Div {
-    render_styled(blocks, id, size, line, color, Style::BUBBLE.with_p(paragraph_bottom), None)
-}
-
 /// 几行拼成一段；有本机链接就把链接拆出来竖着排（shortcut: 链接前后的文字各占一行，不和链接并排）。
 fn inline_lines(lines: &[String], size: f32, line: f32, color: Hsla, style: &Style, id: u64, links: Option<&mut Links>) -> AnyElement {
     let rich_of = |ls: &[String]| rich(ls, size, line, color).code_bg(style.code_bg);
@@ -441,11 +436,19 @@ mod tests {
 
     #[test]
     fn table_keeps_alignment_and_sizes_columns_by_content() {
-        let b = parse("| 名字 | 数量 | 说明 |\n|:--|--:|:-:|\n| 甲 | 12 | 一段比较长的说明文字 |");
+        let b = parse("| 名字 | 数量 | 说明 |\n|:--|--:|:--:|\n| 甲 | 12 | 一段比较长的说明文字 |");
         let Block::Table(rows, align) = &b[0] else { panic!() };
         assert_eq!(align, &vec![Align::Left, Align::Right, Align::Center]);
         let w = table_col_widths(rows, 13.);
         assert!(w[2] > w[0] && w[0] >= 4. * 13. + 24.);
+    }
+
+    #[test]
+    fn links_inside_backticks_are_plain_text() {
+        let segs = super::line_segs("看 `![x](C:\\a.png)` 再看 [f](C:\\b.txt)");
+        let links: Vec<_> = segs.iter().filter_map(|s| match s { super::Seg::Link(l) => Some(l.path.clone()), _ => None }).collect();
+        assert_eq!(links, vec!["C:\\b.txt".to_string()]);
+        assert!(matches!(&segs[0], super::Seg::Text(t) if t.contains("`![x](C:\\a.png)`")));
     }
 
     #[test]
