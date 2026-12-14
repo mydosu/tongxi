@@ -138,6 +138,16 @@ impl Target {
             Self::Albion { .. } => "albion",
         }
     }
+    pub fn state_event(&self) -> &'static str {
+        match self {
+            Self::Windows(_) => "hermes-state",
+            Self::OpenCode => "opencode-state",
+            Self::Antigravity => "antigravity-state",
+            Self::Dsh => "dsh-state",
+            Self::Claude => "claude-state",
+            Self::Albion { .. } => "albion-state",
+        }
+    }
     pub fn name(&self) -> &'static str {
         match self {
             Self::Windows(_) => "Hermes",

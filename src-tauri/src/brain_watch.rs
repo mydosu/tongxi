@@ -11,7 +11,6 @@ use serde_json::{json, Value};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use tauri::Emitter;
 use uuid::Uuid;
 
 type Result<T> = std::result::Result<T, String>;
@@ -455,10 +454,10 @@ fn post(connection: &Connection, room: &str, content: &str) {
 
 // ---------- 主程序这一侧：到点的待机 ----------
 
-pub fn start(app: tauri::AppHandle, store: Arc<Mutex<Store>>) {
+pub fn start(events: Arc<crate::events::EventBus>, store: Arc<Mutex<Store>>) {
     std::thread::spawn(move || loop {
         for room in tick(&store) {
-            let _ = app.emit("brain-state", room);
+            events.emit("brain-state", &room);
         }
         std::thread::sleep(Duration::from_secs(15));
     });

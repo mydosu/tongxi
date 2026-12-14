@@ -2,7 +2,7 @@
 
 mod folder_picker;
 mod quota;
-mod state_events;
+mod events;
 mod project_inquiries;
 mod project_brain;
 mod brain_watch;
@@ -171,7 +171,6 @@ fn default_hud_bounds(app: &tauri::AppHandle) -> HudBounds {
 
 /// 开 HUD：已存在就前置；否则按记忆/默认坐标开，并收起主窗口。
 async fn open_hud(app: &tauri::AppHandle, directory: &std::path::Path) -> Result<bool, String> {
-    use tauri::Emitter;
     if let Some(hud) = app.get_webview_window("hud") {
         let _ = hud.set_focus();
         return Ok(true);
@@ -234,18 +233,17 @@ async fn open_hud(app: &tauri::AppHandle, directory: &std::path::Path) -> Result
     if let Some(main) = app.get_webview_window("main") {
         let _ = main.hide();
     }
-    let _ = app.emit("hud:active", true);
+    app.state::<Arc<events::EventBus>>().emit("hud:active", &true);
     Ok(true)
 }
 
 /// 关 HUD：唯一的收尾路径（托盘、快捷键、HUD 自己的退出按钮都走这里）。
 async fn close_hud(app: &tauri::AppHandle) -> Result<bool, String> {
-    use tauri::Emitter;
     if let Some(hud) = app.get_webview_window("hud") {
         hud.destroy().map_err(|_| "无法关闭 HUD 窗口".to_string())?;
     }
     focus_main_window(app);
-    let _ = app.emit("hud:active", false);
+    app.state::<Arc<events::EventBus>>().emit("hud:active", &false);
     Ok(false)
 }
 
@@ -411,7 +409,6 @@ fn brain_wrap_up(courier: State<'_, Arc<project_brain::Courier>>, conversation_i
 /// 关同席：有主脑正在回复就先让它写交接，写完（最多两分钟）再退出；等的时候再关一次直接退出。
 fn quit(app: &tauri::AppHandle) {
     use std::sync::atomic::{AtomicBool, Ordering};
-    use tauri::Emitter;
     static WAITING: AtomicBool = AtomicBool::new(false);
     if WAITING.swap(true, Ordering::SeqCst) {
         app.exit(0);
@@ -422,7 +419,7 @@ fn quit(app: &tauri::AppHandle) {
     std::thread::spawn(move || {
         let chats = courier.wrap_up_all();
         if !chats.is_empty() {
-            let _ = app.emit("brain-wrap-up", chats.len());
+            app.state::<Arc<events::EventBus>>().emit("brain-wrap-up", &chats.len());
             for _ in 0..120 {
                 std::thread::sleep(std::time::Duration::from_secs(1));
                 if !courier.wrapping(&chats) {
@@ -648,7 +645,7 @@ fn native_snapshot(app: &tauri::AppHandle, agent: &str) -> Result<codex::Runtime
 }
 
 fn emit_cli_handoffs(app: &tauri::AppHandle) {
-    let _ = tauri::Emitter::emit(app, "cli-handoffs", list_cli_handoffs(app));
+    app.state::<Arc<events::EventBus>>().emit("cli-handoffs", &list_cli_handoffs(app));
 }
 
 fn list_cli_handoffs(app: &tauri::AppHandle) -> Vec<serde_json::Value> {
@@ -719,10 +716,9 @@ fn watch_cli(app: tauri::AppHandle, window: cli_open::Window, conversation_id: S
     std::thread::spawn(move || {
         window.wait();
         let imported = cli_open::finish(&app.state::<AppState>().store, &conversation_id, &agent_id);
-        let _ = tauri::Emitter::emit(
-            &app,
+        app.state::<Arc<events::EventBus>>().emit(
             "cli-returned",
-            serde_json::json!({"conversation_id":conversation_id,"agent_id":agent_id,"imported":imported}),
+            &serde_json::json!({"conversation_id":conversation_id,"agent_id":agent_id,"imported":imported}),
         );
         emit_cli_handoffs(&app);
     });
@@ -1092,28 +1088,28 @@ async fn brain_overview(state: State<'_, AppState>, conversation_id: String) -> 
 #[tauri::command]
 fn stop_brain_job(app: tauri::AppHandle, state: State<'_, AppState>, conversation_id: String, job_id: String) -> Result<(), String> {
     with_store(&state, |store| store.stop_brain_job(&conversation_id, &job_id))?;
-    let _ = tauri::Emitter::emit(&app, "brain-state", conversation_id);
+    app.state::<Arc<events::EventBus>>().emit("brain-state", &conversation_id);
     Ok(())
 }
 /// 用户在派活页停掉一件项目之间的需求（发起方、做事方都能停）。
 #[tauri::command]
 fn cancel_project_request(app: tauri::AppHandle, state: State<'_, AppState>, conversation_id: String, request_id: String) -> Result<(), String> {
     with_store(&state, |store| project_requests::cancel_by_user(&store.connection, &conversation_id, &request_id))?;
-    let _ = tauri::Emitter::emit(&app, "brain-state", conversation_id);
+    app.state::<Arc<events::EventBus>>().emit("brain-state", &conversation_id);
     Ok(())
 }
 /// 用户在派活页删东西（kind 见 Store::remove_brain_items），不叫醒主脑。
 #[tauri::command]
 fn remove_brain_items(app: tauri::AppHandle, state: State<'_, AppState>, conversation_id: String, kind: String, ids: Vec<String>) -> Result<(), String> {
     with_store(&state, |store| store.remove_brain_items(&conversation_id, &kind, &ids))?;
-    let _ = tauri::Emitter::emit(&app, "brain-state", conversation_id);
+    app.state::<Arc<events::EventBus>>().emit("brain-state", &conversation_id);
     Ok(())
 }
 /// 用户在派活页对主脑挂的待机：pause / resume / run（现在跑一次）/ remove。
 #[tauri::command]
 fn brain_watch_action(app: tauri::AppHandle, state: State<'_, AppState>, conversation_id: String, watch_id: String, action: String) -> Result<(), String> {
     with_store(&state, |store| brain_watch::user_action(&store.connection, &conversation_id, &watch_id, &action))?;
-    let _ = tauri::Emitter::emit(&app, "brain-state", conversation_id);
+    app.state::<Arc<events::EventBus>>().emit("brain-state", &conversation_id);
     Ok(())
 }
 #[tauri::command]
@@ -1482,42 +1478,45 @@ fn main() {
             ));
             service_updates::set_hermes_profile(store.lock().unwrap().hermes_profile());
             project_brain::backgrounds_lost(&store.lock().unwrap());
+            let events = events::EventBus::new();
+            app.manage(events.clone());
+            let event_subscription = events.subscribe();
             let codex_runtime =
-                codex::Runtime::new(app.handle().clone(), store.clone(), directory.clone());
+                codex::Runtime::new(events.clone(), store.clone(), directory.clone());
             codex_runtime.watch_quota_resume();
             app.manage(codex_runtime);
             app.manage(hermes::Runtime::new(
-                app.handle().clone(),
+                events.clone(),
                 store.clone(),
                 directory.clone(),
             ));
             app.manage(dsh::Runtime::new(
-                app.handle().clone(),
+                events.clone(),
                 store.clone(),
                 directory.clone(),
             ));
             app.manage(claude::Runtime::new(
-                app.handle().clone(),
+                events.clone(),
                 store.clone(),
                 directory.clone(),
             ));
             app.manage(albion::Runtime::new(
-                app.handle().clone(),
+                events.clone(),
                 store.clone(),
                 directory.clone(),
             ));
             app.manage(opencode::Runtime::new(
-                app.handle().clone(),
+                events.clone(),
                 store.clone(),
                 directory.clone(),
             ));
             app.manage(antigravity::Runtime::new(
-                app.handle().clone(),
+                events.clone(),
                 store.clone(),
                 directory.clone(),
             ));
             app.manage(discussion::Runtime::new(
-                app.handle().clone(),
+                events.clone(),
                 store.clone(),
                 app.state::<Arc<codex::Runtime>>().inner().clone(),
                 app.state::<Arc<hermes::Runtime>>().inner().clone(),
@@ -1525,15 +1524,17 @@ fn main() {
                 app.state::<Arc<claude::Runtime>>().inner().clone(),
                 app.state::<albion::Runtime>().0.clone(),
                 app.state::<opencode::Runtime>().0.clone(),
+                app.state::<antigravity::Runtime>().0.clone(),
             ));
             app.manage(project_brain::Courier::start(
-                app.handle().clone(),
+                events,
                 store.clone(),
                 app.state::<Arc<codex::Runtime>>().inner().clone(),
                 app.state::<Arc<hermes::Runtime>>().inner().clone(),
                 app.state::<Arc<dsh::Runtime>>().inner().clone(),
                 app.state::<Arc<claude::Runtime>>().inner().clone(),
                 app.state::<opencode::Runtime>().0.clone(),
+                app.state::<antigravity::Runtime>().0.clone(),
             ));
             app.manage(services::MaintenanceLock::default());
             app.manage(AppState {
@@ -1548,6 +1549,15 @@ fn main() {
                 }
             }
             remote_gateway::init(app.handle())?;
+            {
+                let app = app.handle().clone();
+                std::thread::spawn(move || {
+                    use tauri::Emitter;
+                    while let Ok(event) = event_subscription.recv() {
+                        let _ = app.emit_str(event.name, event.payload.to_string());
+                    }
+                });
+            }
             restore_cli_handoffs(app.handle());
             // 最小化收进托盘（销毁窗口还内存）；关闭按钮直接退出程序（走 app.exit，RunEvent::Exit 的清理照常执行）。
             build_main_window(app.handle(), &directory)?;

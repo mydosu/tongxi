@@ -13,7 +13,6 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use tauri::Emitter;
 use uuid::Uuid;
 
 type Result<T> = std::result::Result<T, String>;
@@ -1899,13 +1898,14 @@ fn key_points(reply: &str) -> String {
 const WRAP_UP: &str = "【同席】用户要中断这轮协作（点了停止，或正在关闭同席）。不要再派活，也不要接着做手上的事：现在就把 .tongxi/交接.md 整份覆盖写好。这轮没做完也写：在做哪件事、做到哪、还在外面没交回的任务（编号、交给谁、做什么）、下一步，并注明是被用户中断的，恢复后先看用户在群里说了什么再接着做。写完就结束这一回合，不用发进度报告。";
 
 pub struct Courier {
-    app: tauri::AppHandle,
+    events: Arc<crate::events::EventBus>,
     store: Arc<Mutex<Store>>,
     codex: Arc<crate::codex::Runtime>,
     hermes: Arc<crate::hermes::Runtime>,
     dsh: Arc<crate::dsh::Runtime>,
     claude: Arc<crate::claude::Runtime>,
     opencode: Arc<crate::hermes::Runtime>,
+    antigravity: Arc<crate::hermes::Runtime>,
 }
 
 struct Pending {
@@ -1923,17 +1923,19 @@ struct Pending {
 }
 
 impl Courier {
+    #[allow(clippy::too_many_arguments)]
     pub fn start(
-        app: tauri::AppHandle,
+        events: Arc<crate::events::EventBus>,
         store: Arc<Mutex<Store>>,
         codex: Arc<crate::codex::Runtime>,
         hermes: Arc<crate::hermes::Runtime>,
         dsh: Arc<crate::dsh::Runtime>,
         claude: Arc<crate::claude::Runtime>,
         opencode: Arc<crate::hermes::Runtime>,
+        antigravity: Arc<crate::hermes::Runtime>,
     ) -> Arc<Self> {
-        crate::brain_watch::start(app.clone(), store.clone());
-        let courier = Arc::new(Self { app, store, codex, hermes, dsh, claude, opencode });
+        crate::brain_watch::start(events.clone(), store.clone());
+        let courier = Arc::new(Self { events, store, codex, hermes, dsh, claude, opencode, antigravity });
         let watcher = courier.clone();
         let handle = courier.clone();
         std::thread::spawn(move || {
@@ -1953,7 +1955,7 @@ impl Courier {
                 }
                 asked = now_asked;
                 for room in rooms {
-                    let _ = watcher.app.emit("brain-state", room);
+                    watcher.events.emit("brain-state", &room);
                 }
                 tick += 1;
                 std::thread::sleep(Duration::from_secs(1));
@@ -1978,7 +1980,7 @@ impl Courier {
             "hermes-win" => self.hermes.snapshot(),
             "dsh-win" => self.dsh.snapshot(),
             "opencode-win" => self.opencode.snapshot(),
-            "antigravity-win" => tauri::Manager::state::<crate::antigravity::Runtime>(&self.app).0.snapshot(),
+            "antigravity-win" => self.antigravity.snapshot(),
             _ => return None,
         })
     }
@@ -1995,7 +1997,7 @@ impl Courier {
                     "claude-win" => self.claude.connect(),
                     "hermes-win" => self.hermes.connect(),
                     "opencode-win" => self.opencode.connect(),
-                    "antigravity-win" => tauri::Manager::state::<crate::antigravity::Runtime>(&self.app).0.connect(),
+                    "antigravity-win" => self.antigravity.connect(),
                     _ => self.dsh.connect(),
                 }?;
                 Ok(true)
@@ -2022,7 +2024,7 @@ impl Courier {
             "hermes-win" => self.hermes.send(chat, &message, content),
             "dsh-win" => self.dsh.send(chat, &message, content),
             "opencode-win" => self.opencode.send(chat, &message, content),
-            "antigravity-win" => tauri::Manager::state::<crate::antigravity::Runtime>(&self.app).0.send(chat, &message, content),
+            "antigravity-win" => self.antigravity.send(chat, &message, content),
             _ => Err("未知成员".into()),
         };
         if sent.is_err() {
@@ -2049,7 +2051,7 @@ impl Courier {
             "hermes-win" => self.hermes.cancel(chat),
             "dsh-win" => self.dsh.cancel(chat),
             "opencode-win" => self.opencode.cancel(chat),
-            "antigravity-win" => tauri::Manager::state::<crate::antigravity::Runtime>(&self.app).0.cancel(chat),
+            "antigravity-win" => self.antigravity.cancel(chat),
             _ => return Err("未知成员".into()),
         }
         .map(|_| ())

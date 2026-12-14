@@ -10,12 +10,12 @@ use std::sync::{
     Arc, Mutex,
 };
 use std::time::{Duration, Instant};
-use tauri::{Emitter, State};
+use tauri::State;
 
 type Result<T> = std::result::Result<T, String>;
 
 pub struct Runtime {
-    app: tauri::AppHandle,
+    events: Arc<crate::events::EventBus>,
     store: Arc<Mutex<Store>>,
     codex: Arc<codex::Runtime>,
     hermes: Arc<hermes::Runtime>,
@@ -23,6 +23,7 @@ pub struct Runtime {
     claude: Arc<claude::Runtime>,
     albion: Arc<crate::albion::Brain>,
     opencode: Arc<hermes::Runtime>,
+    antigravity: Arc<hermes::Runtime>,
     shutting_down: AtomicBool,
     revision: AtomicU64,
 }
@@ -34,8 +35,9 @@ pub struct Event {
 }
 
 impl Runtime {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
-        app: tauri::AppHandle,
+        events: Arc<crate::events::EventBus>,
         store: Arc<Mutex<Store>>,
         codex: Arc<codex::Runtime>,
         hermes: Arc<hermes::Runtime>,
@@ -43,9 +45,10 @@ impl Runtime {
         claude: Arc<claude::Runtime>,
         albion: Arc<crate::albion::Brain>,
         opencode: Arc<hermes::Runtime>,
+        antigravity: Arc<hermes::Runtime>,
     ) -> Arc<Self> {
         Arc::new(Self {
-            app,
+            events,
             store,
             codex,
             hermes,
@@ -53,6 +56,7 @@ impl Runtime {
             claude,
             albion,
             opencode,
+            antigravity,
             shutting_down: AtomicBool::new(false),
             revision: AtomicU64::new(0),
         })
@@ -65,7 +69,7 @@ impl Runtime {
                 discussion,
             };
             drop(store);
-            let _ = self.app.emit("discussion-state", event);
+            self.events.emit("discussion-state", &event);
         }
     }
     fn snapshot(&self, agent: &str) -> codex::RuntimeSnapshot {
@@ -75,7 +79,7 @@ impl Runtime {
             "dsh-win" => self.dsh.snapshot(),
             "claude-win" => self.claude.snapshot(),
             "opencode-win" => self.opencode.snapshot(),
-            "antigravity-win" => tauri::Manager::state::<crate::antigravity::Runtime>(&self.app).0.snapshot(),
+            "antigravity-win" => self.antigravity.snapshot(),
             _ => self.albion.snapshot(),
         }
     }
@@ -87,7 +91,7 @@ impl Runtime {
             "claude-win" => self.claude.send_discussion(id, round),
             "albion-wsl" => self.albion.send_discussion(id, round),
             "opencode-win" => self.opencode.send_discussion(id, round),
-            "antigravity-win" => tauri::Manager::state::<crate::antigravity::Runtime>(&self.app).0.send_discussion(id, round),
+            "antigravity-win" => self.antigravity.send_discussion(id, round),
             _ => Err("成员不存在".into()),
         }
     }
@@ -98,7 +102,7 @@ impl Runtime {
             "dsh-win" => self.dsh.cancel_expected(room, Some(run)).map(|_| ()),
             "claude-win" => self.claude.cancel_expected(room, Some(run)).map(|_| ()),
             "opencode-win" => self.opencode.cancel_expected(room, Some(run)).map(|_| ()),
-            "antigravity-win" => tauri::Manager::state::<crate::antigravity::Runtime>(&self.app).0.cancel_expected(room, Some(run)).map(|_| ()),
+            "antigravity-win" => self.antigravity.cancel_expected(room, Some(run)).map(|_| ()),
             _ => self.albion.cancel_expected(room, Some(run)).map(|_| ()),
         }
     }
@@ -109,7 +113,7 @@ impl Runtime {
             "dsh-win" => self.dsh.stop_expected(Some(run)),
             "claude-win" => self.claude.stop_expected(Some(run)),
             "opencode-win" => self.opencode.stop_expected(Some(run)),
-            "antigravity-win" => tauri::Manager::state::<crate::antigravity::Runtime>(&self.app).0.stop_expected(Some(run)),
+            "antigravity-win" => self.antigravity.stop_expected(Some(run)),
             _ => self.albion.stop_expected(Some(run)),
         }
     }

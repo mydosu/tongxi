@@ -14,7 +14,7 @@ use std::sync::{Arc, Mutex};
 use tauri::State;
 
 const ID: &str = "albion-wsl";
-const KEY: &str = "albion";
+const STATE_EVENT: &str = "albion-state";
 const NAME: &str = "Albion";
 
 struct Inner {
@@ -27,7 +27,7 @@ struct Inner {
 
 /// 这具脑的运行时：连接态 + 取数端点 + 当前回合。
 pub struct Brain {
-    app: tauri::AppHandle,
+    events: Arc<crate::events::EventBus>,
     store: Arc<Mutex<Store>>,
     inner: Mutex<Inner>,
 }
@@ -38,9 +38,9 @@ fn busy(run: &RunSnapshot) -> bool {
 }
 
 impl Brain {
-    pub fn new(app: tauri::AppHandle, store: Arc<Mutex<Store>>, _directory: PathBuf) -> Self {
+    pub fn new(events: Arc<crate::events::EventBus>, store: Arc<Mutex<Store>>, _directory: PathBuf) -> Self {
         Self {
-            app,
+            events,
             store,
             inner: Mutex::new(Inner {
                 revision: 0,
@@ -53,7 +53,7 @@ impl Brain {
     }
 
     fn emit(&self) {
-        crate::state_events::notify(&self.app, &format!("{KEY}-state"));
+        self.events.notify_state(STATE_EVENT);
     }
 
     fn name(&self) -> String {
@@ -329,8 +329,8 @@ impl Brain {
 /// 状态身份保持 `.0`：`services.rs` 等处按这个字段取运行时。
 pub struct Runtime(pub Arc<Brain>);
 impl Runtime {
-    pub fn new(app: tauri::AppHandle, store: Arc<Mutex<Store>>, directory: PathBuf) -> Self {
-        Self(Arc::new(Brain::new(app, store, directory)))
+    pub fn new(events: Arc<crate::events::EventBus>, store: Arc<Mutex<Store>>, directory: PathBuf) -> Self {
+        Self(Arc::new(Brain::new(events, store, directory)))
     }
 }
 
