@@ -1740,8 +1740,9 @@ impl Hub {
     }
 
     /// 启动后后台扫描并静默接入本机成员 + 首次无成员引导（G-002）。
-    // F-5 实现：在 services_page.rs 实现后由此处直接转发调用。
-    pub fn auto_connect_on_boot(&mut self, _window: &mut Window, _cx: &mut Context<Self>) {}
+    pub fn auto_connect_on_boot(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.auto_connect_on_boot_impl(window, cx);
+    }
 
     /// 打开指定目标（`"user"` / `"agent:<id>"` / `"conversation:<id>"`）的换头像面板（G-023）。
     // F-5 实现：供 chat.rs / team.rs（F-2）与 services_page.rs（F-5）复用。

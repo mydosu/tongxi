@@ -1412,7 +1412,7 @@ fn provider_label(id: &str) -> String {
     let mut out = String::new();
     let (mut prev_word, mut prev_sep) = (false, false);
     for c in id.chars() {
-        if c == '_' || c == '-' { prev_sep = true; continue; }
+        if c == '_' || c == '-' { prev_sep = true; prev_word = false; continue; }
         if prev_sep { out.push(' '); prev_sep = false; }
         if !prev_word && c.is_alphanumeric() { out.extend(c.to_uppercase()); } else { out.push(c); }
         prev_word = c.is_alphanumeric();
