@@ -2302,10 +2302,9 @@ impl Hub {
                 .items_center()
                 .gap(px(8.))
                 .child(
+                    // 页头次级按钮（theme.css:1074-1075）：.chat-header .header-actions .secondary 常态透明无边框，
+                    // 悬停才浮出白 55% 底——:904 的白 40% 底被这条更靠后的规则覆盖掉了。
                     header_button("update-all-btn", if self.services.updating_all { "更新中…" } else { "全部更新" })
-                        // theme.css:904-905：.header-actions .secondary 白 40% 底、无边框、悬停 78% 白、字 --ink-2。
-                        .bg(rgba(0xffffff66))
-                        .hover(|d| d.bg(rgba(0xffffffc7)).text_color(rgb(0x4b5373)))
                         .tooltip(ui::hover_tip("检查并更新所有已安装成员"))
                         .when(!self.services.updating_all, |d| {
                             d.on_click(cx.listener(|this, _, _, cx| this.update_all_installed(cx)))
@@ -2314,8 +2313,6 @@ impl Hub {
                 .when(is_desktop, |d| {
                     d.child(
                         header_button("export-diag-btn", if self.services.exporting_diag { "导出中…" } else { "导出诊断" })
-                            .bg(rgba(0xffffff66))
-                            .hover(|d| d.bg(rgba(0xffffffc7)).text_color(rgb(0x4b5373)))
                             .tooltip(ui::hover_tip("导出本机运行与连接诊断包"))
                             .when(!self.services.exporting_diag, |d| {
                                 d.on_click(cx.listener(|this, _, _, cx| this.export_diagnostics_cmd(cx)))
@@ -2324,21 +2321,21 @@ impl Hub {
                 })
                 .child(
                     // main.ts:2793：<button id="back-to-chat" class="secondary">${icon('chat')}返回会话</button>
-                    // → .header-actions .secondary（theme.css:904）+ .secondary（theme.css:118/228）：白 40% 圆底、8px 圆角、
-                    // 7px 12px 内边距、图标与字间距 8px、11px 字（styles.css:184）。Tauri 用的是 chat 图标，不是左箭头。
+                    // → .chat-header .header-actions .secondary（theme.css:1074-1075）：常态透明无边框，悬停白 55%；
+                    // padding 7px 12px、8px 圆角、图标与字间距 8px、11px 字（theme.css:118、styles.css:184/185）。
+                    // Tauri 用的是 chat 图标，不是左箭头。
                     div()
                         .id("back-to-chat-btn")
                         .h(px(32.))
                         .px(px(12.))
                         .rounded(px(8.))
-                        .bg(rgba(0xffffff66))
                         .flex()
                         .items_center()
                         .gap(px(8.))
                         .text_size(px(11.))
                         .text_color(rgb(0x5d6788))
                         .cursor_pointer()
-                        .hover(|d| d.bg(rgba(0xffffffc7)).text_color(rgb(0x4b5373)))
+                        .hover(|d| d.bg(rgba(0xffffff8c)))
                         .tooltip(ui::hover_tip("返回对话页面"))
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.screen = Screen::Chat;

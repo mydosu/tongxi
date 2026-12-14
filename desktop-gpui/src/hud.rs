@@ -816,6 +816,7 @@ pub struct HudView {
     expanded_thoughts: HashSet<usize>,
     last_conv_key: String,
     last_msg_count: usize,
+    last_placeholder: String,
     resize_drag: Option<ResizeDragState>,
     bar_drag: Option<BarDragState>,
     _subscriptions: Vec<Subscription>,
@@ -832,7 +833,7 @@ impl HudView {
     ) -> Self {
         let input = cx.new(|cx| {
             TextareaState::new(window, cx)
-                .placeholder("输入消息，Enter 发送…")
+                .placeholder("写下你的需求、问题，或今天的想法…")
                 .submit_on_enter(true)
         });
 
@@ -884,6 +885,7 @@ impl HudView {
             focused: false,
             expanded_thoughts: HashSet::new(),
             last_conv_key: String::new(),
+            last_placeholder: String::new(),
             last_msg_count: 0,
             resize_drag: None,
             bar_drag: None,
@@ -1275,6 +1277,15 @@ impl Render for HudView {
             self.last_conv_key = conv_key;
             self.last_msg_count = rich_messages.len();
             self.scroll.scroll_to_bottom();
+        }
+        // 占位文案跟主窗口 composer 一致（归档 / 项目群 / 常态 / 成员会话），换会话或换项目时补上。
+        if snapshot.placeholder != self.last_placeholder {
+            self.last_placeholder = snapshot.placeholder.clone();
+            let ph = snapshot.placeholder.clone();
+            let input = self.input.clone();
+            cx.defer_in(window, move |_, window, cx| {
+                input.update(cx, |s, cx| s.set_placeholder(ph, window, cx));
+            });
         }
 
         let target_conv = snapshot.attachment_room.clone();
@@ -1960,6 +1971,8 @@ pub struct HudSnapshot {
     pub attachment_room: Option<String>,
     pub pending_attachments: Vec<crate::attachments::StagedAttachment>,
     pub messages: Vec<HudMessage>,
+    /// 输入框占位文案：HUD 用的是主窗口同一颗 composer（src/main.ts:2070），跟着会话状态走。
+    pub placeholder: String,
 }
 
 impl Default for HudSnapshot {
@@ -1971,6 +1984,7 @@ impl Default for HudSnapshot {
             attachment_room: None,
             pending_attachments: Vec::new(),
             messages: Vec::new(),
+            placeholder: "写下你的需求、问题，或今天的想法…".into(),
         }
     }
 }
