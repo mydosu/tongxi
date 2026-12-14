@@ -1,0 +1,4 @@
+[toolchain]
+# gpui-pre 0.3.16 用到 1.95 后才稳定的 cold_path / drop_guard；只给这个 crate 用，不动全局 stable。
+channel = "1.100.1"
+profile = "minimal"
