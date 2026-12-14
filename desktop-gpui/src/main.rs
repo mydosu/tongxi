@@ -1,0 +1,624 @@
+//! 同席新桌面前端（GPUI）。照 src/ 的 TS 源码一比一移植：状态和流程照 main.ts，页面照各自的 ts 文件，样式照三份 CSS。
+//! 数据只走 transport（invoke / listen），后端现在是同席网关或只读副本，以后换成同进程的后端 core。
+//!
+//! 用法：tongxi-gpui.exe [--gateway http://地址:端口 --token-db 那份库的 hub.db | --token 令牌] [--db 副本路径]
+//!                       [--veil 0-100] [--open 会话id] [--scroll-to 条号] [--autoscroll] [--switch-test]
+#![windows_subsystem = "windows"]
+
+mod backdrop;
+mod data;
+mod md;
+mod pages;
+mod prefs;
+mod room;
+mod sidebar;
+mod snapshot;
+mod text;
+mod transport;
+mod types;
+mod ui;
+
+use std::{collections::HashMap, rc::Rc, sync::Arc, time::{Duration, Instant, SystemTime}};
+
+use backdrop::{Mode, Veil};
+use gpui_kit::component::{input::{InputEvent, InputState, TextareaState}, message_scroller::MessageScrollerState, Theme};
+use gpui_kit::{prelude::FluentBuilder as _, *};
+use image::RgbaImage;
+use serde_json::json;
+use transport::invoke;
+use types::*;
+use ui::{Face, INK, SANS};
+
+const DEFAULT_DB: &str = r"D:\AI\tongxi\_tmp\gpui\hub-copy.db";
+const LOG: &str = r"D:\AI\tongxi\_tmp\gpui\sample.log";
+const BUILTIN_THEMES: &str = r"D:\AI\tongxi\src\assets\themes";
+const BRAND: &str = include_str!("../../src/assets/brand.svg");
+/// 七个成员运行时（main.ts 的 harnesses）和它们的 key（harnessKey）。
+pub const HARNESSES: [(&str, &str); 7] = [
+    ("codex-win", "codex"), ("hermes-win", "hermes"), ("dsh-win", "dsh"), ("claude-win", "claude"),
+    ("opencode-win", "opencode"), ("antigravity-win", "antigravity"), ("albion-wsl", "albion"),
+];
+pub fn harness_key(agent: &str) -> &'static str {
+    let base = snapshot::base_agent(agent);
+    HARNESSES.iter().find(|h| h.0 == base).map(|h| h.1).unwrap_or("codex")
+}
+
+pub fn log(line: String) {
+    use std::io::Write;
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(LOG) { let _ = writeln!(f, "{line}"); }
+}
+fn epoch_ms() -> u128 { SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap().as_millis() }
+
+struct Args { gateway: Option<String>, token: Option<String>, token_db: Option<String>, db: String, veil: Option<f32>, open: Option<String>, scroll_to: Option<usize>, autoscroll: bool, switch_test: bool }
+fn args() -> Args {
+    let mut a = Args { gateway: None, token: None, token_db: None, db: DEFAULT_DB.into(), veil: None, open: None, scroll_to: None, autoscroll: false, switch_test: false };
+    let mut it = std::env::args().skip(1);
+    while let Some(k) = it.next() {
+        match k.as_str() {
+            "--gateway" => a.gateway = it.next(),
+            "--token" => a.token = it.next(),
+            "--token-db" => a.token_db = it.next(),
+            "--db" => a.db = it.next().expect("--db 路径"),
+            "--veil" => a.veil = it.next().and_then(|v| v.parse().ok()),
+            "--open" => a.open = it.next(),
+            "--scroll-to" => a.scroll_to = it.next().and_then(|v| v.parse().ok()),
+            "--autoscroll" => a.autoscroll = true,
+            "--switch-test" => a.switch_test = true,
+            _ => {}
+        }
+    }
+    a
+}
+
+/// 选后端：给了网关就用网关（令牌直接给，或从那个实例的库里只读取出来），连得上为准；否则只读副本顶着。
+fn backend(args: &Args) -> Arc<dyn transport::Backend> {
+    if let Some(url) = &args.gateway {
+        let token = args.token.clone().or_else(|| {
+            let db = rusqlite::Connection::open_with_flags(args.token_db.as_ref()?, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).ok()?;
+            db.query_row("SELECT value FROM metadata WHERE key='remote_gateway_token'", [], |r| r.get(0)).ok()
+        });
+        if let Some(token) = token {
+            let gateway = transport::Gateway::new(url, token);
+            match transport::Backend::call(&gateway, "app_info", &json!({})) {
+                Ok(_) => return Arc::new(gateway),
+                Err(e) => log(format!("网关 {url} 连不上（{e}），改用只读副本")),
+            }
+        }
+    }
+    Arc::new(snapshot::Snapshot::open(&args.db).expect("打不开库副本"))
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub enum Filter { All, Direct, Group }
+#[derive(Clone, Copy, PartialEq)]
+pub enum Screen { Chat, Services }
+
+/// 打开着的项目成员会话（main.ts 的 projectAgentChatDetails + projectTranscript）。
+pub struct Room { pub group: String, pub agent: String, pub chat: String, pub detail: ConversationDetail, pub entries: Rc<Vec<data::Entry>>, pub sending: bool }
+
+struct Auto { up: bool, ix: usize, last: Option<Instant>, frames: Vec<f32> }
+
+/// 附件缩略图：后台线程解码、缩到 68×68（显示 34px 的两倍）再缓存。直接 img(路径) 会把原图按原尺寸解码并一直留着，
+/// 3906 条那个会话有 157 张截图，滚一遍多占约 300 MB；缩好后一共约 3 MB。None = 正在解码。
+pub struct Thumbs(HashMap<std::path::PathBuf, Option<Arc<RenderImage>>>);
+
+pub fn thumb(thumbs: &Entity<Thumbs>, path: &std::path::Path, cx: &mut App) -> Option<Arc<RenderImage>> {
+    if let Some(done) = thumbs.read(cx).0.get(path) { return done.clone(); }
+    thumbs.update(cx, |t, _| { t.0.insert(path.to_path_buf(), None); });
+    let (thumbs, path) = (thumbs.clone(), path.to_path_buf());
+    cx.spawn(async move |cx| {
+        let file = path.clone();
+        let image = cx.background_executor().spawn(async move { image::open(&file).ok().map(|i| ui::render_image(i.thumbnail(68, 68).to_rgba8())) }).await;
+        // 解码失败（文件没了）就一直留空，不反复重试。
+        if let Some(image) = image { let _ = thumbs.update(cx, |t, cx| { t.0.insert(path, Some(image)); cx.notify(); }); }
+    }).detach();
+    None
+}
+
+/// 根视图：字段照 main.ts 顶部的那些全局变量（agents、conversations、detail、selectedId、activeProjectModule…）。
+pub struct Hub {
+    // ---- 后端来的数据 ----
+    pub agents: Vec<Agent>,
+    pub info: AppInfo,
+    pub leader: String,
+    pub conversations: Vec<Conversation>,
+    pub own: OwnAvatars,
+    pub rooms_by_group: HashMap<String, Vec<ProjectAgentChat>>,
+    pub projects: HashMap<String, String>,
+    pub open_inquiries: HashMap<String, usize>,
+    pub runtimes: HashMap<String, RuntimeSnapshot>,
+    pub detail: Option<ConversationDetail>,
+    pub room: Option<Room>,
+    // ---- 导航 ----
+    pub screen: Screen,
+    pub selected: Option<String>,
+    pub module: Option<String>,
+    pub expanded: Option<String>,
+    pub filter: Filter,
+    pub booted: bool,
+    pub boot_error: Option<String>,
+    pub toast: Option<(SharedString, bool, u64)>,
+    pub shared: std::collections::HashSet<String>,
+    /// 点过一次停止、正在写交接的主脑会话。
+    pub wrapping: std::collections::HashSet<String>,
+    // ---- 界面 ----
+    pub thumbs: Entity<Thumbs>,
+    pub scroller: Entity<MessageScrollerState>,
+    pub input: Entity<TextareaState>,
+    pub search: Entity<InputState>,
+    pub sidebar_scroll: ScrollHandle,
+    pub sidebar_scrolled: bool,
+    pub faces: HashMap<String, Rc<Face>>,
+    pub btn: Hsla,
+    pub btn_soft: Hsla,
+    pub brand: ImageSource,
+    picture: Option<RgbaImage>,
+    mode: Mode,
+    veil: Veil,
+    backdrop: Option<((Size<Pixels>, f32), Arc<RenderImage>)>,
+    // ---- 测量 ----
+    started: Instant,
+    first_frame: bool,
+    pub switching: Option<Instant>,
+    open_arg: Option<String>,
+    scroll_to: Option<usize>,
+    autoscroll: bool,
+    switch_test: bool,
+    auto: Option<Auto>,
+    _subscriptions: Vec<Subscription>,
+}
+
+impl Hub {
+    fn new(args: &Args, started: Instant, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let scroller = cx.new(|cx| MessageScrollerState::new(0, cx));
+        let input = cx.new(|cx| TextareaState::new(window, cx).submit_on_enter(true));
+        let search = cx.new(|cx| InputState::new(window, cx).placeholder("搜索会话或消息"));
+        let thumbs = cx.new(|_| Thumbs(Default::default()));
+        let subscriptions = vec![
+            cx.observe(&thumbs, |_, _, cx| cx.notify()),
+            cx.subscribe_in(&input, window, |this, _, event: &InputEvent, window, cx| match event {
+                // Enter 发送、Shift+Enter 换行（project-agent-chat-composer 的 keydown）。
+                InputEvent::PressEnter { shift: false, .. } => this.send_room(window, cx),
+                InputEvent::Change => this.save_draft(cx),
+                _ => {}
+            }),
+            cx.subscribe_in(&search, window, |_, _, event: &InputEvent, _, cx| if matches!(event, InputEvent::Change) { cx.notify(); }),
+        ];
+        let mut hub = Self {
+            agents: Vec::new(), info: AppInfo::default(), leader: "Leader".into(), conversations: Vec::new(), own: OwnAvatars::default(),
+            rooms_by_group: HashMap::new(), projects: HashMap::new(), open_inquiries: HashMap::new(), runtimes: HashMap::new(), detail: None, room: None,
+            screen: Screen::Chat, selected: prefs::get("hub.selected"), module: None, expanded: None, filter: Filter::All, booted: false, boot_error: None,
+            toast: None, shared: Default::default(), wrapping: Default::default(),
+            thumbs, scroller, input, search, sidebar_scroll: ScrollHandle::new(), sidebar_scrolled: false, faces: HashMap::new(),
+            btn: hsla(248. / 360., 0.34, 0.64, 1.), btn_soft: hsla(0., 0., 1., 0.64), brand: ui::svg_image(BRAND).expect("brand.svg"),
+            picture: None, mode: Mode::Cover, veil: backdrop::veil_at(50.), backdrop: None,
+            started, first_frame: false, switching: None, open_arg: args.open.clone(), scroll_to: args.scroll_to, autoscroll: args.autoscroll, switch_test: args.switch_test,
+            auto: None, _subscriptions: subscriptions,
+        };
+        hub.listen_events(cx);
+        hub.load_theme(args.veil, cx);
+        hub.boot(window, cx);
+        hub
+    }
+
+    pub fn toast(&mut self, text: impl Into<SharedString>, error: bool, cx: &mut Context<Self>) {
+        let seq = self.toast.as_ref().map_or(1, |t| t.2 + 1);
+        self.toast = Some((text.into(), error, seq));
+        cx.notify();
+        // 4.2 秒后收起（main.ts 的 toast）。
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(Duration::from_millis(4200)).await;
+            let _ = this.update(cx, |this, cx| if this.toast.as_ref().is_some_and(|t| t.2 == seq) { this.toast = None; cx.notify(); });
+        }).detach();
+    }
+
+    // ---------- 成员名（main.ts 的 member / globalMember） ----------
+
+    /// 成员本身：额外席位叫「Claude 2号」，主脑席位叫 Leader。
+    pub fn global_name(&self, id: &str) -> String {
+        let base = snapshot::base_agent(id);
+        let owner = self.agents.iter().find(|a| a.id == base).map(|a| a.name.clone()).unwrap_or_else(|| id.to_string());
+        if id.ends_with("-brain") { self.leader.clone() } else if base != id { format!("{owner} {}号", id.rsplit('-').next().unwrap_or("")) } else { owner }
+    }
+    /// 在项目里优先用这个项目给它起的名字（后端算好的 name）。
+    pub fn member_name(&self, id: &str) -> String {
+        match id {
+            "user" => "你".into(),
+            "hub" => "同席".into(),
+            _ => self.detail.as_ref().and_then(|d| d.project_agent_chats.iter().find(|c| c.agent_id == id)).map(|c| c.name.clone()).filter(|n| !n.is_empty())
+                .unwrap_or_else(|| self.global_name(id)),
+        }
+    }
+
+    /// 成员头像（缓存解码结果；main.ts 的 avatar）。
+    pub fn agent_face(&mut self, id: &str) -> Rc<Face> {
+        let base = snapshot::base_agent(id).to_string();
+        if let Some(f) = self.faces.get(&base) { return f.clone(); }
+        let agent = self.agents.iter().find(|a| a.id == base);
+        let f = Rc::new(ui::face_of(agent.and_then(|a| a.avatar.as_deref()), &self.global_name(&base)));
+        self.faces.insert(base, f.clone());
+        f
+    }
+    pub fn conversation_face(&mut self, id: &str) -> Option<Rc<Face>> {
+        let key = format!("conversation:{id}");
+        if let Some(f) = self.faces.get(&key) { return Some(f.clone()); }
+        let f = Rc::new(ui::face_of(Some(self.own.conversations.get(id)?), ""));
+        self.faces.insert(key, f.clone());
+        Some(f)
+    }
+
+    // ---------- 启动（main.ts 的 boot） ----------
+
+    fn boot(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let statuses: Vec<_> = HARNESSES.iter().map(|(_, key)| invoke::<RuntimeSnapshot>(cx, format!("{key}_status"), json!({}))).collect();
+        let (agents, info, own, leader) = (
+            invoke::<Vec<Agent>>(cx, "list_agents", json!({})), invoke::<AppInfo>(cx, "app_info", json!({})),
+            invoke::<OwnAvatars>(cx, "own_avatars", json!({})), invoke::<String>(cx, "leader_name", json!({})),
+        );
+        cx.spawn_in(window, async move |this, cx| {
+            let t = Instant::now();
+            let result: transport::Result<()> = async {
+                let mut snaps = Vec::new();
+                for s in statuses { snaps.push(s.await?); }
+                let (agents, info, own, leader) = (agents.await?, info.await?, own.await?, leader.await?);
+                this.update(cx, |this, cx| {
+                    for ((agent, _), snap) in HARNESSES.iter().zip(snaps) { this.runtimes.insert(agent.to_string(), snap); }
+                    (this.agents, this.info, this.own, this.leader) = (agents, info, own, leader);
+                    cx.notify();
+                }).ok();
+                Ok(())
+            }.await;
+            log(format!("boot 基础数据 {:.1}ms", t.elapsed().as_secs_f32() * 1000.0));
+            match result {
+                Err(e) => { let _ = this.update(cx, |this, cx| { this.boot_error = Some(e); cx.notify(); }); }
+                Ok(()) => { let _ = this.update_in(cx, |this, window, cx| this.refresh_list(true, window, cx)); }
+            }
+        }).detach();
+    }
+
+    /// 重新取会话列表；项目群顺带取它的成员会话和协作问答数（侧栏要画子栏、「N 问」角标）。
+    pub fn refresh_list(&mut self, initial: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let list = invoke::<Vec<Conversation>>(cx, "list_conversations", json!({ "search": "", "archived": false }));
+        cx.spawn_in(window, async move |this, cx| {
+            let conversations = match list.await { Ok(c) => c, Err(e) => { let _ = this.update(cx, |this, cx| this.toast(e, true, cx)); return; } };
+            let groups: Vec<String> = conversations.iter().filter(|c| c.kind == "group").map(|c| c.id.clone()).collect();
+            let Ok(tasks) = this.update(cx, |_, cx| groups.iter().map(|id| (id.clone(),
+                invoke::<ConversationDetail>(cx, "get_conversation", json!({ "id": id })),
+                invoke::<Vec<Inquiry>>(cx, "project_inquiries", json!({ "conversationId": id })))).collect::<Vec<_>>()) else { return };
+            let mut rooms = HashMap::new();
+            let mut projects = HashMap::new();
+            let mut inquiries = HashMap::new();
+            for (id, detail, asks) in tasks {
+                if let Ok(d) = detail.await { if let Some(p) = &d.project { projects.insert(id.clone(), p.name.clone()); } rooms.insert(id.clone(), d.project_agent_chats); }
+                if let Ok(a) = asks.await { inquiries.insert(id, a.iter().filter(|q| q.status == "open").count()); }
+            }
+            let _ = this.update_in(cx, |this, window, cx| {
+                (this.conversations, this.rooms_by_group, this.projects, this.open_inquiries) = (conversations, rooms, projects, inquiries);
+                if initial {
+                    this.booted = true;
+                    // 测量：--open 指定的成员会话；否则上次选的会话，再否则第一个群（boot 的 initial）。
+                    let wanted = this.open_arg.clone().and_then(|chat| this.rooms_by_group.iter().find_map(|(g, rs)| rs.iter().find(|r| r.conversation_id == chat).map(|r| (g.clone(), r.agent_id.clone()))));
+                    match wanted {
+                        Some((group, agent)) => { prefs::set(&format!("hub.project-module.{group}"), &agent); this.select_conversation(group, window, cx); }
+                        None => {
+                            let initial = this.selected.clone().filter(|id| this.conversations.iter().any(|c| &c.id == id))
+                                .or_else(|| this.conversations.iter().find(|c| c.kind == "group").or(this.conversations.first()).map(|c| c.id.clone()));
+                            if let Some(id) = initial { this.select_conversation(id, window, cx); }
+                        }
+                    }
+                }
+                cx.notify();
+            });
+        }).detach();
+    }
+
+    /// main.ts 的 selectConversation：取详情；项目群按记住的模块（默认团队对话）打开。
+    pub fn select_conversation(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
+        self.switching = Some(Instant::now());
+        self.screen = Screen::Chat;
+        self.selected = Some(id.clone());
+        prefs::set("hub.selected", &id);
+        let task = invoke::<ConversationDetail>(cx, "get_conversation", json!({ "id": id }));
+        cx.spawn_in(window, async move |this, cx| {
+            let detail = task.await;
+            let _ = this.update_in(cx, |this, window, cx| match detail {
+                Err(e) => this.toast(e, true, cx),
+                Ok(detail) if this.selected.as_deref() == Some(&detail.conversation.id) => {
+                    let group = detail.conversation.id.clone();
+                    let project = detail.project.is_some();
+                    if project {
+                        this.rooms_by_group.insert(group.clone(), detail.project_agent_chats.clone());
+                        let saved = prefs::get(&format!("hub.project-module.{group}")).unwrap_or_else(|| "team".into());
+                        let valid = matches!(saved.as_str(), "team" | "inquiries" | "brain-jobs") || detail.project_agent_chats.iter().any(|c| c.agent_id == saved);
+                        this.module = Some(if valid { saved } else { "team".into() });
+                        this.expanded = Some(group.clone());
+                    } else { this.module = None; }
+                    this.detail = Some(detail);
+                    match this.module.clone() {
+                        Some(m) if project && !matches!(m.as_str(), "team" | "inquiries" | "brain-jobs") => this.open_room(group, m, window, cx),
+                        _ => { this.room = None; this.page_ready(); }
+                    }
+                    cx.notify();
+                }
+                Ok(_) => {}
+            });
+        }).detach();
+    }
+
+    /// main.ts 的 selectProjectModule：团队对话 / 协作问答 / Leader 任务 / 某个成员会话。
+    pub fn select_module(&mut self, group: String, module: String, window: &mut Window, cx: &mut Context<Self>) {
+        prefs::set(&format!("hub.project-module.{group}"), &module);
+        if self.selected.as_deref() != Some(&group) || self.screen != Screen::Chat { return self.select_conversation(group, window, cx); }
+        self.switching = Some(Instant::now());
+        self.module = Some(module.clone());
+        self.expanded = Some(group.clone());
+        if matches!(module.as_str(), "team" | "inquiries" | "brain-jobs") { self.room = None; self.page_ready(); } else { self.open_room(group, module, window, cx); }
+        cx.notify();
+    }
+
+    fn page_ready(&mut self) {
+        if let Some(t) = self.switching.take() { log(format!("切换（{}）读取完成 {:.1}ms", self.module.as_deref().unwrap_or("会话"), t.elapsed().as_secs_f32() * 1000.0)); self.switching = Some(t); }
+    }
+
+    // ---------- 事件（main.ts boot 里的 listen） ----------
+
+    fn listen_events(&mut self, cx: &mut Context<Self>) {
+        let hub = cx.weak_entity();
+        for (agent, key) in HARNESSES {
+            let hub = hub.clone();
+            transport::listen(cx, &format!("{key}-state"), move |payload, cx| {
+                let Ok(snapshot) = serde_json::from_value::<RuntimeSnapshot>(payload.clone()) else { return };
+                let _ = hub.update(cx, |this, cx| this.adopt_runtime(agent, snapshot, cx));
+            });
+        }
+        let h = hub.clone();
+        transport::listen(cx, "brain-state", move |payload, cx| {
+            let Some(group) = payload.as_str().map(str::to_string) else { return };
+            let _ = h.update(cx, |this, cx| this.brain_state(group, cx));
+        });
+        let h = hub.clone();
+        transport::listen(cx, "brain-wrap-up", move |_, cx| { let _ = h.update(cx, |this, cx| { let l = this.leader.clone(); this.toast(format!("{l}正在写交接，写完自动退出（最多两分钟）；要立即退出再关一次"), false, cx) }); });
+        // 断线重连：把各成员运行状态重新取一遍（onRemoteReconnect）。
+        transport::listen(cx, transport::RECONNECTED, move |_, cx| {
+            let _ = hub.update(cx, |_, cx| for (agent, key) in HARNESSES {
+                let task = invoke::<RuntimeSnapshot>(cx, format!("{key}_status"), json!({}));
+                cx.spawn(async move |this, cx| if let Ok(s) = task.await { let _ = this.update(cx, |this, cx| this.adopt_runtime(agent, s, cx)); }).detach();
+            });
+        });
+    }
+
+    /// 某成员的运行状态变了：打开着的成员会话跟着流式更新；它的运行结束时重新载入会话和列表（main.ts 的 onState）。
+    pub fn adopt_runtime(&mut self, agent: &str, snapshot: RuntimeSnapshot, cx: &mut Context<Self>) {
+        let old = self.runtimes.insert(agent.to_string(), snapshot);
+        if let Some(room) = &self.room {
+            if snapshot::base_agent(&room.agent) == agent {
+                let chat = room.chat.clone();
+                let runtime = self.runtimes.get(agent);
+                let was = data::busy_in(old.as_ref(), &chat);
+                let now = data::busy_in(runtime, &chat);
+                let entries = Rc::new(data::timeline(&room.agent, &room.detail, runtime));
+                self.set_entries(entries, cx);
+                if was && !now { self.reload_room(cx); }
+            }
+        }
+        cx.notify();
+    }
+
+    fn brain_state(&mut self, group: String, cx: &mut Context<Self>) {
+        let asks = invoke::<Vec<Inquiry>>(cx, "project_inquiries", json!({ "conversationId": group }));
+        let refresh_team = self.selected.as_deref() == Some(&group) && self.module.as_deref() == Some("team");
+        let detail = refresh_team.then(|| invoke::<ConversationDetail>(cx, "get_conversation", json!({ "id": group })));
+        cx.spawn(async move |this, cx| {
+            if let Ok(a) = asks.await { let _ = this.update(cx, |this, cx| { this.open_inquiries.insert(group.clone(), a.iter().filter(|q| q.status == "open").count()); cx.notify(); }); }
+            if let Some(Ok(d)) = match detail { Some(t) => Some(t.await), None => None } {
+                let _ = this.update(cx, |this, cx| if this.selected.as_deref() == Some(&d.conversation.id) { this.detail = Some(d); cx.notify(); });
+            }
+        }).detach();
+    }
+
+    // ---------- 主题背景（theme_picker.ts） ----------
+
+    fn load_theme(&mut self, veil: Option<f32>, cx: &mut Context<Self>) {
+        let choice: serde_json::Value = prefs::get("hub.theme").and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
+        let id = choice["id"].as_str().unwrap_or("chenwu").to_string();
+        self.veil = backdrop::veil_at(veil.unwrap_or(choice["veil"].as_f64().unwrap_or(50.) as f32));
+        let custom = id.strip_prefix("custom:").map(str::to_string);
+        let (image, list) = match &custom {
+            Some(c) => (Some(invoke::<String>(cx, "background_image", json!({ "id": c }))), Some(invoke::<Vec<types::Background>>(cx, "list_backgrounds", json!({})))),
+            None => (None, None),
+        };
+        cx.spawn(async move |this, cx| {
+            let mut picture = None;
+            let mut mode = Mode::Cover;
+            if let (Some(image), Some(list)) = (image, list) {
+                if let (Ok(url), Ok(list)) = (image.await, list.await) {
+                    use base64::Engine;
+                    picture = url.split_once(',').and_then(|(_, b)| base64::engine::general_purpose::STANDARD.decode(b).ok()).and_then(|b| image::load_from_memory(&b).ok()).map(|i| i.to_rgba8());
+                    // shortcut: 彩底立绘（四边不白）同席是普通叠放不正片叠底、暗图会加厚面板，这里都没做；换到这类图再补。
+                    if list.iter().any(|b| Some(&b.id) == custom.as_ref() && b.mode == "figure") { mode = Mode::Figure; }
+                }
+            }
+            if picture.is_none() {
+                let builtin = if custom.is_some() { "chenwu".to_string() } else { id };
+                picture = image::open(format!(r"{BUILTIN_THEMES}\{builtin}.webp")).ok().map(|i| i.to_rgba8());
+            }
+            let _ = this.update(cx, |this, cx| {
+                // 按钮色 hsl(h 34% 64%)，取自背景图（accent.ts）；你的消息底 = color-mix(按钮色 20%, 白 .55)。
+                let h = picture.as_ref().map(backdrop::hue).unwrap_or(248.0) / 360.0;
+                this.btn = hsla(h, 0.34, 0.64, 1.0);
+                let b = Rgba::from(this.btn);
+                let mix = |c: f32| (c * 0.2 + 0.55 * 0.8) / 0.64;
+                this.btn_soft = Rgba { r: mix(b.r), g: mix(b.g), b: mix(b.b), a: 0.64 }.into();
+                (this.picture, this.mode, this.backdrop) = (picture, mode, None);
+                cx.notify();
+            });
+        }).detach();
+    }
+
+    /// 侧栏和主区贴满窗口，背景连同两块的磨砂一起合成一张图；窗口尺寸或缩放变了才重算。
+    // shortcut: 拖动改窗口大小时每次都同步重合成（约百毫秒），拖起来会顿；真做时改成停手后再合成、期间拉伸旧图。
+    fn ensure_backdrop(&mut self, window: &mut Window) -> Arc<RenderImage> {
+        let key = (window.viewport_size(), window.scale_factor());
+        if let Some((k, img)) = &self.backdrop { if *k == key { return img.clone(); } }
+        let t = Instant::now();
+        let (vp, scale) = key;
+        let (w, h) = (f32::from(vp.width), f32::from(vp.height));
+        let full = backdrop::compose(self.picture.as_ref(), &self.mode, &self.veil, (w * scale) as u32, (h * scale) as u32, scale);
+        let flat = backdrop::flat(&full, sidebar::width(w), scale, &self.veil, matches!(self.mode, Mode::Figure));
+        if let Some((_, old)) = self.backdrop.take() { let _ = window.drop_image(old); }
+        let img = ui::render_image(flat);
+        self.backdrop = Some((key, img.clone()));
+        log(format!("backdrop {}x{} scale {scale} 合成 {:.1}ms", (w * scale) as u32, (h * scale) as u32, t.elapsed().as_secs_f32() * 1000.0));
+        img
+    }
+
+    // ---------- 测量 ----------
+
+    fn tick_autoscroll(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(auto) = self.auto.as_mut() else { return };
+        let now = Instant::now();
+        if let Some(last) = auto.last { auto.frames.push((now - last).as_secs_f32() * 1000.0); }
+        auto.last = Some(now);
+        let n = self.room.as_ref().map_or(0, |r| r.entries.len());
+        // 每帧挪一条：长消息平均几百 px，相当于很快的甩动；先到顶再回底，把每条都画一遍。
+        if auto.up {
+            if auto.ix == 0 { auto.up = false; log(format!("autoscroll 到顶 epoch {}", epoch_ms())); } else { auto.ix -= 1; }
+        } else if auto.ix + 1 >= n {
+            let mut f = std::mem::take(&mut auto.frames);
+            f.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            let p = |q: f32| f[((f.len() as f32 * q) as usize).min(f.len() - 1)];
+            let over = |ms: f32| f.iter().filter(|&&x| x > ms).count();
+            log(format!("autoscroll 完 {} 帧 p50 {:.1} p95 {:.1} p99 {:.1} max {:.1}ms, >20ms {} 帧, >34ms {} 帧 epoch {}",
+                f.len(), p(0.5), p(0.95), p(0.99), f[f.len() - 1], over(20.0), over(34.0), epoch_ms()));
+            self.auto = None;
+            self.scroller.update(cx, |s, cx| s.scroll_to_end(cx));
+            return;
+        } else { auto.ix += 1; }
+        let ix = auto.ix;
+        self.scroller.update(cx, |s, cx| { s.scroll_to_offset(ListOffset { item_ix: ix, offset_in_item: px(0.) }, cx); });
+        window.request_animation_frame();
+    }
+
+    fn start_tests(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let (target, auto, switch_test) = (self.scroll_to, self.autoscroll, self.switch_test);
+        cx.spawn_in(window, async move |this, cx| {
+            // 等第一页载完再开始。
+            for _ in 0..200 {
+                cx.background_executor().timer(Duration::from_millis(100)).await;
+                if this.update(cx, |this, _| this.room.is_some() || (this.booted && this.detail.is_some())).unwrap_or(false) { break; }
+            }
+            cx.background_executor().timer(Duration::from_millis(1500)).await;
+            let _ = this.update(cx, |this, cx| {
+                if let Some(ix) = target { this.scroller.update(cx, |s, cx| { s.scroll_to_item(ix, cx); }); }
+                let n = this.room.as_ref().map_or(0, |r| r.entries.len());
+                if auto && n > 0 { this.auto = Some(Auto { up: true, ix: n - 1, last: None, frames: Vec::new() }); log(format!("autoscroll 开始 {n} 条 epoch {}", epoch_ms())); }
+                cx.notify();
+            });
+            // 切换测试：在各项目群的成员会话之间来回切，每次隔 1.5 秒（和点侧栏走同一个 select_module）。
+            if switch_test {
+                let order = this.update(cx, |this, _| {
+                    let start = this.room.as_ref().map(|r| (r.group.clone(), r.agent.clone()));
+                    let mut others: Vec<(String, String)> = this.rooms_by_group.iter().flat_map(|(g, rs)| rs.iter().map(move |r| (g.clone(), r.agent_id.clone()))).filter(|x| Some(x) != start.as_ref()).collect();
+                    others.sort();
+                    let mut order = Vec::new();
+                    for o in others.into_iter().take(3) { order.push(o); if let Some(s) = &start { order.push(s.clone()); } }
+                    order
+                }).unwrap_or_default();
+                for (g, m) in order {
+                    cx.background_executor().timer(Duration::from_millis(1500)).await;
+                    let _ = this.update_in(cx, |this, window, cx| this.select_module(g, m, window, cx));
+                }
+            }
+        }).detach();
+    }
+}
+
+impl Render for Hub {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let bg = self.ensure_backdrop(window);
+        if !self.first_frame {
+            self.first_frame = true;
+            let started = self.started;
+            log(format!("首次 render 开始 {:.1}ms（{}）", started.elapsed().as_secs_f32() * 1000.0, transport::describe(cx)));
+            window.on_next_frame(move |_, _| log(format!("首帧画完（下一帧开始）{:.1}ms epoch {}", started.elapsed().as_secs_f32() * 1000.0, epoch_ms())));
+            self.start_tests(window, cx);
+        }
+        if let Some(t) = self.switching.take().filter(|_| self.room.is_some() || self.module.as_deref().is_some_and(|m| matches!(m, "team" | "inquiries" | "brain-jobs")) || self.detail.is_some()) {
+            let n = self.room.as_ref().map_or(0, |r| r.entries.len());
+            window.on_next_frame(move |_, _| log(format!("切换 {n} 条：到下一帧 {:.1}ms", t.elapsed().as_secs_f32() * 1000.0)));
+        }
+        self.tick_autoscroll(window, cx);
+
+        let vp = window.viewport_size();
+        let side_w = sidebar::width(f32::from(vp.width));
+        let window_button = |id: &'static str, glyph: &'static str| div().id(id).size(px(32.)).rounded(px(8.)).flex().items_center().justify_center()
+            // □ × 用 Noto Sans SC 会是全角大方块；Chromium 实际落到了 Segoe UI 上，这里也指定它。
+            .font_family("Segoe UI").text_size(px(15.)).text_color(rgb(0x666d8c)).hover(|d| d.bg(rgba(0xffffff8c))).child(glyph);
+        let main = self.main_area(window, cx);
+        let toast = self.toast.clone();
+        div().size_full().relative().font_family(SANS).text_size(px(14.)).text_color(rgba(INK))
+            .child(img(bg).absolute().top_0().left_0().w(vp.width).h(vp.height))
+            .child(div().absolute().top_0().left_0().size_full().flex().child(self.sidebar(side_w, window, cx)).child(main))
+            // 窗口按钮：和会话头同一行、贴主区右上角（HUD、最小化、最大化、退出）。
+            .child(div().absolute().top(px(18.)).right(px(12.)).flex().gap(px(2.))
+                .child(window_button("hud", "▣").on_click(cx.listener(|this, _, _, cx| this.toast("HUD 模式新桌面版还没做", true, cx))))
+                .child(window_button("min", "−").on_click(|_, window, _| window.minimize_window()))
+                .child(window_button("max", "□").on_click(|_, window, _| window.zoom_window()))
+                .child(window_button("close", "×").on_click(|_, _, cx| cx.quit())))
+            // 提示条（#toast）：底部居中的玻璃小条，错误是淡红字。
+            .when_some(toast, |d, (text, error, _)| d.child(div().absolute().bottom(px(28.)).left_0().right_0().flex().justify_center()
+                .child(div().max_w(px(560.)).px(px(16.)).py(px(9.)).rounded(px(12.)).bg(rgba(0xfbfbffeb)).border_1().border_color(rgba(0xffffffeb))
+                    .shadow(vec![BoxShadow { color: rgba(0x464a8233).into(), offset: point(px(0.), px(10.)), blur_radius: px(30.), spread_radius: px(0.), inset: false }])
+                    .text_size(px(13.)).text_color(if error { rgb(0xb0634f) } else { rgba(INK) }).child(text))))
+    }
+}
+
+impl Hub {
+    /// 主区按路由出页（main.ts 的 renderChat / renderServices）。
+    fn main_area(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let narrow = f32::from(window.viewport_size().width) <= 980.0;
+        if let Some(e) = &self.boot_error {
+            return pages::message_page("本地工作空间未能打开。", e.clone()).into_any_element();
+        }
+        if !self.booted { return pages::message_page("", "正在打开你的工作空间…".into()).into_any_element(); }
+        if self.screen == Screen::Services { return pages::services(self, narrow, cx).into_any_element(); }
+        let Some(detail) = &self.detail else { return pages::message_page("", "正在打开…".into()).into_any_element() };
+        if detail.project.is_some() {
+            match self.module.as_deref() {
+                Some("team") => return pages::team(self, narrow, window, cx).into_any_element(),
+                Some("inquiries") => return pages::inquiries(self, narrow, cx).into_any_element(),
+                Some("brain-jobs") => return pages::brain_jobs(self, narrow, cx).into_any_element(),
+                Some(_) if self.room.is_some() => return self.room_page(narrow, window, cx).into_any_element(),
+                _ => return pages::message_page("", "正在载入会话…".into()).into_any_element(),
+            }
+        }
+        pages::chat(self, narrow, window, cx).into_any_element()
+    }
+}
+
+fn main() {
+    let started = Instant::now();
+    log(format!("---- 启动 epoch {}", epoch_ms()));
+    std::panic::set_hook(Box::new(|info| log(format!("panic: {info}\n{}", std::backtrace::Backtrace::force_capture()))));
+    let args = args();
+    let backend = backend(&args);
+    gpui_kit::application().with_assets(ui::Assets).run(move |cx| {
+        gpui_kit::init(cx);
+        transport::install(backend, cx);
+        let theme = Theme::global_mut(cx);
+        theme.font_family = SANS.into();
+        theme.font_size = px(14.);
+        // 输入框占位字的颜色（gpui-kit 全局只有这一个）：取输入区的 #a2acba，侧栏搜索框网页里是 #989ca2。
+        theme.colors.muted_foreground = rgb(0xa2acba).into();
+        // 用户截图是约 965×818（@125%）的窗口裁出来的；这台屏幕逻辑宽只有 960，取 960×818。
+        let bounds = Bounds::centered(None, size(px(960.), px(818.)), cx);
+        let options = WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(bounds)),
+            // 不要系统标题栏：同席自己画窗口按钮，顶部（logo 一块、会话头）拖动窗口。
+            titlebar: Some(TitlebarOptions { title: Some("同席".into()), appears_transparent: true, ..Default::default() }),
+            ..Default::default()
+        };
+        gpui_kit::open_window(options, cx, move |window, cx| cx.new(|cx| Hub::new(&args, started, window, cx))).detach();
+        cx.on_window_closed(|cx, _| { if cx.windows().is_empty() { cx.quit(); } }).detach();
+    });
+}
