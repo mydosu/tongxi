@@ -14,9 +14,11 @@ mod pages;
 mod plan_graph;
 mod prefs;
 mod room;
+mod services_page;
 mod sidebar;
 mod snapshot;
 mod text;
+mod theme_picker;
 mod transport;
 mod types;
 mod ui;
@@ -132,6 +134,8 @@ pub struct Hub {
     pub live_brain_jobs: HashMap<String, usize>,
     pub inquiries: inquiries::InquiriesState,
     pub brain_jobs: brain_jobs::BrainJobsState,
+    pub services: services_page::ServicesState,
+    pub theme_picker: theme_picker::ThemePickerState,
     pub runtimes: HashMap<String, RuntimeSnapshot>,
     pub detail: Option<ConversationDetail>,
     pub room: Option<Room>,
@@ -158,6 +162,8 @@ pub struct Hub {
     pub btn: Hsla,
     pub btn_soft: Hsla,
     pub brand: ImageSource,
+    pub theme_id: String,
+    pub theme_veil: f32,
     picture: Option<RgbaImage>,
     mode: Mode,
     veil: Veil,
@@ -193,12 +199,12 @@ impl Hub {
         let mut hub = Self {
             agents: Vec::new(), info: AppInfo::default(), leader: "Leader".into(), conversations: Vec::new(), own: OwnAvatars::default(),
             rooms_by_group: HashMap::new(), projects: HashMap::new(), open_inquiries: HashMap::new(), live_brain_jobs: HashMap::new(),
-            inquiries: Default::default(), brain_jobs: Default::default(), runtimes: HashMap::new(), detail: None, room: None,
+            inquiries: Default::default(), brain_jobs: Default::default(), services: Default::default(), theme_picker: Default::default(), runtimes: HashMap::new(), detail: None, room: None,
             screen: Screen::Chat, selected: prefs::get("hub.selected"), module: None, expanded: None, filter: Filter::All, booted: false, boot_error: None,
             toast: None, shared: Default::default(), wrapping: Default::default(),
             thumbs, scroller, input, search, sidebar_scroll: ScrollHandle::new(), sidebar_scrolled: false, faces: HashMap::new(),
             btn: hsla(248. / 360., 0.34, 0.64, 1.), btn_soft: hsla(0., 0., 1., 0.64), brand: ui::svg_image(BRAND).expect("brand.svg"),
-            picture: None, mode: Mode::Cover, veil: backdrop::veil_at(50.), backdrop: None,
+            theme_id: "chenwu".into(), theme_veil: 50., picture: None, mode: Mode::Cover, veil: backdrop::veil_at(50.), backdrop: None,
             started, first_frame: false, switching: None, open_arg: args.open.clone(), scroll_to: args.scroll_to, autoscroll: args.autoscroll, switch_test: args.switch_test,
             auto: None, _subscriptions: subscriptions,
         };
@@ -437,10 +443,13 @@ impl Hub {
     // ---------- 主题背景（theme_picker.ts） ----------
 
     fn load_theme(&mut self, veil: Option<f32>, cx: &mut Context<Self>) {
-        let choice: serde_json::Value = prefs::get("hub.theme").and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
-        let id = choice["id"].as_str().unwrap_or("chenwu").to_string();
-        self.veil = backdrop::veil_at(veil.unwrap_or(choice["veil"].as_f64().unwrap_or(50.) as f32));
-        let custom = id.strip_prefix("custom:").map(str::to_string);
+        let mut saved = theme_picker::load_saved_choice();
+        if let Some(v) = veil { saved.veil = v.clamp(0.0, 100.0); }
+        self.theme_id = saved.id.clone();
+        self.theme_veil = saved.veil;
+        self.veil = backdrop::veil_at(saved.veil);
+        if saved.id == "plain" { return; }
+        let custom = saved.id.strip_prefix("custom:").map(str::to_string);
         let (image, list) = match &custom {
             Some(c) => (Some(invoke::<String>(cx, "background_image", json!({ "id": c }))), Some(invoke::<Vec<types::Background>>(cx, "list_backgrounds", json!({})))),
             None => (None, None),
@@ -457,8 +466,9 @@ impl Hub {
                 }
             }
             if picture.is_none() {
-                let builtin = if custom.is_some() { "chenwu".to_string() } else { id };
-                picture = image::open(format!(r"{BUILTIN_THEMES}\{builtin}.webp")).ok().map(|i| i.to_rgba8());
+                let builtin = if custom.is_some() { "chenwu".to_string() } else { saved.id };
+                picture = image::open(format!(r"{BUILTIN_THEMES}\{builtin}.webp")).ok().map(|i| i.to_rgba8())
+                    .or_else(|| theme_picker::builtin_picture(&builtin));
             }
             let _ = this.update(cx, |this, cx| {
                 // 按钮色 hsl(h 34% 64%)，取自背景图（accent.ts）；你的消息底 = color-mix(按钮色 20%, 白 .55)。
@@ -573,6 +583,7 @@ impl Render for Hub {
             // □ × 用 Noto Sans SC 会是全角大方块；Chromium 实际落到了 Segoe UI 上，这里也指定它。
             .font_family("Segoe UI").text_size(px(15.)).text_color(rgb(0x666d8c)).hover(|d| d.bg(rgba(0xffffff8c))).child(glyph);
         let main = self.main_area(window, cx);
+        let modal = self.render_services_modals(cx);
         let toast = self.toast.clone();
         div().size_full().relative().font_family(SANS).text_size(px(14.)).text_color(rgba(INK))
             .child(img(bg).absolute().top_0().left_0().w(vp.width).h(vp.height))
@@ -583,6 +594,7 @@ impl Render for Hub {
                 .child(window_button("min", "−").on_click(|_, window, _| window.minimize_window()))
                 .child(window_button("max", "□").on_click(|_, window, _| window.zoom_window()))
                 .child(window_button("close", "×").on_click(|_, _, cx| cx.quit())))
+            .children(modal)
             // 提示条（#toast）：底部居中的玻璃小条，错误是淡红字。
             .when_some(toast, |d, (text, error, _)| d.child(div().absolute().bottom(px(28.)).left_0().right_0().flex().justify_center()
                 .child(div().max_w(px(560.)).px(px(16.)).py(px(9.)).rounded(px(12.)).bg(rgba(0xfbfbffeb)).border_1().border_color(rgba(0xffffffeb))
@@ -599,7 +611,7 @@ impl Hub {
             return pages::message_page("本地工作空间未能打开。", e.clone()).into_any_element();
         }
         if !self.booted { return pages::message_page("", "正在打开你的工作空间…".into()).into_any_element(); }
-        if self.screen == Screen::Services { return pages::services(self, narrow, cx).into_any_element(); }
+        if self.screen == Screen::Services { return pages::services(self, narrow, window, cx).into_any_element(); }
         let Some(detail) = &self.detail else { return pages::message_page("", "正在打开…".into()).into_any_element() };
         if detail.project.is_some() {
             match self.module.as_deref() {
