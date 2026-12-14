@@ -47,7 +47,7 @@ struct Inner {
     last_checkpoint: Instant,
 }
 pub struct Runtime {
-    app: tauri::AppHandle,
+    events: Arc<crate::events::EventBus>,
     store: Arc<Mutex<Store>>,
     directory: PathBuf,
     target: Target,
@@ -226,17 +226,17 @@ impl Runtime {
         Ok(sessions)
     }
 
-    pub fn new(app: tauri::AppHandle, store: Arc<Mutex<Store>>, directory: PathBuf) -> Arc<Self> {
-        Self::with_target(app, store, directory, Target::windows())
+    pub fn new(events: Arc<crate::events::EventBus>, store: Arc<Mutex<Store>>, directory: PathBuf) -> Arc<Self> {
+        Self::with_target(events, store, directory, Target::windows())
     }
     pub fn with_target(
-        app: tauri::AppHandle,
+        events: Arc<crate::events::EventBus>,
         store: Arc<Mutex<Store>>,
         directory: PathBuf,
         target: Target,
     ) -> Arc<Self> {
         Arc::new(Self {
-            app,
+            events,
             store,
             directory,
             target,
@@ -277,7 +277,7 @@ impl Runtime {
         }
     }
     fn emit(&self) {
-        crate::state_events::notify(&self.app, &format!("{}-state", self.target.key()));
+        self.events.notify_state(self.target.state_event());
     }
     /// 版本：DSH 以安装目录的 package.json 为准，其余用 initialize 报的。
     fn version(&self, initialized: &Value) -> Option<String> {

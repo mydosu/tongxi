@@ -10,8 +10,8 @@ pub const AGENT_ID: &str = "opencode-win";
 /// 状态身份保持 `.0`：和 Hermes 共用同一个运行时类型，按这层包装区分。
 pub struct Runtime(pub Arc<crate::hermes::Runtime>);
 impl Runtime {
-    pub fn new(app: tauri::AppHandle, store: Arc<Mutex<Store>>, directory: PathBuf) -> Self {
-        Self(crate::hermes::Runtime::with_target(app, store, directory, crate::acp_transport::Target::OpenCode))
+    pub fn new(events: Arc<crate::events::EventBus>, store: Arc<Mutex<Store>>, directory: PathBuf) -> Self {
+        Self(crate::hermes::Runtime::with_target(events, store, directory, crate::acp_transport::Target::OpenCode))
     }
 }
 

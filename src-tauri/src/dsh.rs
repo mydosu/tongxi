@@ -10,8 +10,8 @@ type Result<T> = std::result::Result<T, String>;
 /// 状态身份：和别的 ACP 成员共用运行时类型，按这层包装区分；方法经 Deref 直接用。
 pub struct Runtime(Arc<crate::hermes::Runtime>);
 impl Runtime {
-    pub fn new(app: tauri::AppHandle, store: Arc<Mutex<crate::store::Store>>, directory: PathBuf) -> Arc<Self> {
-        Arc::new(Self(crate::hermes::Runtime::with_target(app, store, directory, crate::acp_transport::Target::Dsh)))
+    pub fn new(events: Arc<crate::events::EventBus>, store: Arc<Mutex<crate::store::Store>>, directory: PathBuf) -> Arc<Self> {
+        Arc::new(Self(crate::hermes::Runtime::with_target(events, store, directory, crate::acp_transport::Target::Dsh)))
     }
 }
 impl std::ops::Deref for Runtime {

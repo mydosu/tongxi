@@ -491,7 +491,7 @@ pub struct Runtime {
     revision: AtomicU64,
     inner: Mutex<Inner>,
     store: Arc<Mutex<Store>>,
-    app: tauri::AppHandle,
+    events: Arc<crate::events::EventBus>,
     executable: Mutex<Option<PathBuf>>,
     directory: PathBuf,
 }
@@ -652,7 +652,7 @@ impl Runtime {
             .collect())
     }
 
-    pub fn new(app: tauri::AppHandle, store: Arc<Mutex<Store>>, directory: PathBuf) -> Arc<Self> {
+    pub fn new(events: Arc<crate::events::EventBus>, store: Arc<Mutex<Store>>, directory: PathBuf) -> Arc<Self> {
         // 受管槽位优先：同席自己装的那份 Codex 在 `<data>/managed-services/codex-win` 里。
         // 槽位存在但坏了**不静默回退**——把原因留在连接错误里，让人看得见。
         let slot_error = if directory.is_dir() {
@@ -674,7 +674,7 @@ impl Runtime {
                 default_effort: None,
             }),
             store,
-            app,
+            events,
             executable: Mutex::new(discover_executable()),
             directory,
         })
@@ -713,7 +713,7 @@ impl Runtime {
     }
 
     fn emit(&self) {
-        crate::state_events::notify(&self.app, "codex-state");
+        self.events.notify_state("codex-state");
     }
 
     /// 不断开、不动正在跑的会话，只把模型目录重读一遍。
