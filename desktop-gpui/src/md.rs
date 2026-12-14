@@ -440,13 +440,76 @@ pub fn spacing(blocks: &[Block], style: &Style) -> Vec<(f32, f32)> {
 /// 一个字的显示宽度（中日文 1em、其他约 .55em），表格按内容定列宽用。
 fn text_em(s: &str) -> f32 { s.chars().map(|c| if c as u32 > 0x2e80 { 1. } else { 0.55 }).sum() }
 
-pub fn table_col_widths(rows: &[Vec<String>], font: f32) -> Vec<f32> {
+/// `td` 内最长不可断词片段的显示宽度（em）：空白、中日文及 `-`/`/`/`\` 分隔。
+fn longest_unbreakable_em(s: &str) -> f32 {
+    let mut best = 0f32;
+    let mut cur = 0f32;
+    for c in s.chars() {
+        if c.is_whitespace() {
+            best = best.max(cur);
+            cur = 0.;
+        } else if c as u32 > 0x2e80 {
+            best = best.max(cur).max(1.);
+            cur = 0.;
+        } else {
+            cur += 0.55;
+            if matches!(c, '-' | '/' | '\\') {
+                best = best.max(cur);
+                cur = 0.;
+            }
+        }
+    }
+    best.max(cur)
+}
+
+/// 表格每列的 `(最小宽, 内容宽)`（px），对齐 `styles.css:672-676`：
+/// `th` 不换行（按整段宽），`td` 可换行（按最长不可断词且 ≥ 4em），均含左右各 12px 内边距。
+pub fn table_col_bounds(rows: &[Vec<String>], font: f32) -> Vec<(f32, f32)> {
+    const PAD_X: f32 = 24.;
     let cols = rows.iter().map(|r| r.len()).max().unwrap_or(0);
-    (0..cols).map(|c| {
-        let w = rows.iter().enumerate().filter_map(|(r, row)| row.get(c).map(|t| (r, t)))
-            .map(|(r, t)| text_em(t) * font * if r == 0 { 1.08 } else { 1. }).fold(0f32, f32::max);
-        (w + 24.).max(4. * font + 24.)
-    }).collect()
+    let floor_w = 4. * font + PAD_X;
+    (0..cols)
+        .map(|c| {
+            let mut min_w = floor_w;
+            let mut content_w = floor_w;
+            for (r, row) in rows.iter().enumerate() {
+                let Some(t) = row.get(c) else { continue };
+                if r == 0 {
+                    let th_w = text_em(t) * font * 1.12 + PAD_X;
+                    min_w = min_w.max(th_w);
+                    content_w = content_w.max(th_w);
+                } else {
+                    let td_w = text_em(t) * font + PAD_X;
+                    let td_min = longest_unbreakable_em(t) * font + PAD_X;
+                    min_w = min_w.max(td_min);
+                    content_w = content_w.max(td_w);
+                }
+            }
+            (min_w, content_w.max(min_w))
+        })
+        .collect()
+}
+
+#[cfg(test)]
+pub fn table_col_widths(rows: &[Vec<String>], font: f32) -> Vec<f32> {
+    table_col_bounds(rows, font).into_iter().map(|(_, content_w)| content_w).collect()
+}
+
+/// 与 GPUI Flexbox 一致的列宽分配：窄容器下按 `(content - min)` 比例收敛到不小于 `min_w`；放得下时按 `content_w` 比例撑满容器。
+#[cfg(test)]
+pub fn fit_table_widths(bounds: &[(f32, f32)], container_w: f32) -> Vec<f32> {
+    let sum_content: f32 = bounds.iter().map(|(_, c)| *c).sum();
+    let sum_min: f32 = bounds.iter().map(|(m, _)| *m).sum();
+    if sum_content <= container_w && sum_content > 0. {
+        let extra = container_w - sum_content;
+        return bounds.iter().map(|(_, c)| c + extra * (c / sum_content)).collect();
+    }
+    if sum_min >= container_w {
+        return bounds.iter().map(|(m, _)| *m).collect();
+    }
+    let slack = (sum_content - sum_min).max(1.);
+    let t = (container_w - sum_min) / slack;
+    bounds.iter().map(|(m, c)| m + (c - m) * t).collect()
 }
 
 /// 本机链接要用到的上下文（点图片 / 文件钮、预览加载完通知页面）。
@@ -505,6 +568,48 @@ fn render_math_inline_el(formula: math::RenderedFormula, body_size: f32, line_he
     } else {
         div().flex_none().relative().top(px(-shift)).child(pic).into_any_element()
     }
+}
+
+fn render_th_cell(text: &str, size: f32, line: f32, color: Hsla, style: &Style, id: u64, mut links: Option<&mut Links>) -> AnyElement {
+    let has_links = links.is_some() && text.contains("](") && !local_links(text).is_empty();
+    let has_math = has_math_delimiter(text);
+    if !has_links && !has_math {
+        let cell_spans: Vec<TextSpan> = spans(text)
+            .into_iter()
+            .map(|(piece, kind)| TextSpan {
+                text: piece,
+                kind: match kind { Span::Plain => Kind::Plain, Span::Bold => Kind::Bold, Span::Code => Kind::Code },
+            })
+            .collect();
+        return Paragraph::inline(cell_spans, size, line, color)
+            .code_bg(style.code_bg)
+            .weight(FontWeight::SEMIBOLD)
+            .into_any_element();
+    }
+    let mut row = div().flex().items_end();
+    for (si, seg) in line_segs(text).into_iter().enumerate() {
+        let ix = si;
+        match seg {
+            Seg::Text(t) => {
+                for (piece, kind) in spans(&t) {
+                    let kind = match kind { Span::Plain => Kind::Plain, Span::Bold => Kind::Bold, Span::Code => Kind::Code };
+                    row = row.child(Paragraph::inline(vec![TextSpan { text: piece, kind }], size, line, color).code_bg(style.code_bg).weight(FontWeight::SEMIBOLD));
+                }
+            }
+            Seg::Math { raw, tex, display } => match math::render_math(&tex, display, size, color) {
+                Some(formula) => row = row.child(render_math_inline_el(formula, size, line)),
+                None => row = row.child(Paragraph::inline(vec![TextSpan { text: raw, kind: Kind::Plain }], size, line, color).weight(FontWeight::SEMIBOLD)),
+            },
+            Seg::Link(k) => {
+                if let Some(ref mut lks) = links {
+                    row = row.child(link_element(&k, id, ix, &lks.hub, lks.cx));
+                } else {
+                    row = row.child(Paragraph::inline(vec![TextSpan { text: k.label, kind: Kind::Plain }], size, line, color).weight(FontWeight::SEMIBOLD));
+                }
+            }
+        }
+    }
+    row.into_any_element()
 }
 
 /// 几行拼成一段；含本机链接或 LaTeX 公式的行按网页那样同行排：文字切成小块、公式按基线对齐；块级公式居中独立成行并支持横向滚动。
@@ -627,20 +732,28 @@ pub fn render_styled(blocks: &[Block], id: u64, size: f32, line: f32, color: Hsl
             Block::Table(rows, align) => {
                 let font = if style.bubble { size * 0.92 } else { 13. };
                 let lh = if style.bubble { font * 1.6 } else { 22. };
-                let widths = table_col_widths(rows, font);
+                let bounds = table_col_bounds(rows, font);
                 let last = rows.len() - 1;
                 let mut body = div().min_w_full().flex().flex_col().text_size(px(font)).line_height(px(lh));
                 for (r, cells) in rows.iter().enumerate() {
                     let mut tr = div().flex().when(r == 0, |d| d.font_weight(FontWeight::SEMIBOLD).bg(rgba(0xf0eefacc)).text_color(rgb(0x4d567c)))
                         .when(r > 0 && r % 2 == 0, |d| d.bg(rgba(0xf6f5fc80))).when(r != last, |d| d.border_b_1().border_color(rgba(0xcdcde480)));
-                    for (c, w) in widths.iter().enumerate() {
-                        let mut cell = div().flex_basis(px(*w)).flex_shrink_0().px(px(12.)).py(px(6.))
+                    for (c, &(min_w, content_w)) in bounds.iter().enumerate() {
+                        let shrink = if content_w > min_w { (content_w - min_w) / content_w.max(1.) } else { 0. };
+                        let mut cell = div().flex_basis(px(content_w)).min_w(px(min_w)).px(px(12.)).py(px(6.))
                             .when(align.get(c) == Some(&Align::Center), |d| d.flex().justify_center())
                             .when(align.get(c) == Some(&Align::Right), |d| d.flex().justify_end());
-                        cell.style().flex_grow = Some(*w);
+                        cell.style().flex_grow = Some(content_w);
+                        cell.style().flex_shrink = Some(shrink);
                         let text = cells.get(c).cloned().unwrap_or_default();
-                        // 单元格里的本机链接也认（和正文一样）。
-                        tr = tr.child(cell.child(inline_lines(&[text], font, lh, color, FontWeight::NORMAL, &style, id.wrapping_add((r * 16 + c) as u64 + 1000), links.as_deref_mut())));
+                        let cell_id = id.wrapping_add((r * 16 + c) as u64 + 1000);
+                        // 表头 th 不换行（white-space: nowrap），表体 td 按列宽自然折行（white-space: normal）。
+                        let content = if r == 0 {
+                            render_th_cell(&text, font, lh, color, &style, cell_id, links.as_deref_mut())
+                        } else {
+                            inline_lines(&[text], font, lh, color, FontWeight::NORMAL, &style, cell_id, links.as_deref_mut())
+                        };
+                        tr = tr.child(cell.child(content));
                     }
                     body = body.child(tr);
                 }
@@ -657,7 +770,10 @@ pub fn render_styled(blocks: &[Block], id: u64, size: f32, line: f32, color: Hsl
 
 #[cfg(test)]
 mod tests {
-    use super::{local_links, parse, spacing, spans, table_col_widths, Align, Block, Span, Style}; // 不能 use super::*：gpui 的 test 宏会盖掉标准 #[test]
+    use super::{
+        fit_table_widths, local_links, parse, spacing, spans, table_col_bounds, table_col_widths,
+        Align, Block, Span, Style,
+    }; // 不能 use super::*：gpui 的 test 宏会盖掉标准 #[test]
     #[test]
     fn parses_like_agent_markdown() {
         let b = parse("第一行\n第二行\n\n1. 甲\n2. 乙\n- 丙\n```rs\nfn x() {}\n```\n## 标题\n> 引用");
@@ -706,6 +822,38 @@ mod tests {
         assert_eq!(align, &vec![Align::Left, Align::Right, Align::Center]);
         let w = table_col_widths(rows, 13.);
         assert!(w[2] > w[0] && w[0] >= 4. * 13. + 24.);
+    }
+
+    #[test]
+    fn wide_table_shrinks_columns_above_min_width_so_td_wraps_without_overflow() {
+        let md = "\
+| 内容 | 路径 | 状态 |
+|---|---|---|
+| OAuth 凭据 | C:\\Users\\24346\\.claude\\.credentials.json | 554 字节，claudeAiOauth : accessToken / refreshToken / scopes / subscriptionType=pro |
+| 账号信息 | C:\\Users\\24346\\.claude.json | myduso1970@gmail.com ，org 正常 |";
+        let Block::Table(rows, _) = &parse(md)[0] else { panic!() };
+        let font = 13.;
+        let bounds = table_col_bounds(rows, font);
+        let sum_min: f32 = bounds.iter().map(|(m, _)| *m).sum();
+        let sum_content: f32 = bounds.iter().map(|(_, c)| *c).sum();
+
+        // 04 同款宽表在 ~620px 消息容器下：内容总宽超出容器，但最小总宽放得下 -> 按比例收窄，不横向溢出且保留 td 换行空间
+        let container_w = 620.;
+        assert!(sum_content > container_w && sum_min < container_w, "sum_min={sum_min}, sum_content={sum_content}");
+        let fitted = fit_table_widths(&bounds, container_w);
+        let sum_fitted: f32 = fitted.iter().sum();
+        assert!((sum_fitted - container_w).abs() < 0.5, "sum_fitted={sum_fitted}");
+        // 第 2 列路径与第 3 列状态都收到小于整段内容宽（触发 td 换行），且不小于各列最小宽（th 整段 + >=4em）
+        for (i, &(min_w, content_w)) in bounds.iter().enumerate() {
+            assert!(fitted[i] >= min_w - 0.01 && fitted[i] <= content_w + 0.01, "col {i}: {} not in [{min_w}, {content_w}]", fitted[i]);
+        }
+        assert!(fitted[1] < bounds[1].1 && fitted[2] < bounds[2].1);
+
+        // 极窄容器（比 sum_min 还窄）：每列都卡在 min_w 不继续压扁，交由外层横向滚动
+        let very_narrow = fit_table_widths(&bounds, 200.);
+        for (i, &(min_w, _)) in bounds.iter().enumerate() {
+            assert!((very_narrow[i] - min_w).abs() < 0.01);
+        }
     }
 
     #[test]

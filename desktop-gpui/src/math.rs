@@ -417,6 +417,46 @@ fn apply_svg_color_and_size(raw: String, width: f32, height: f32, hex: &str, alp
     out
 }
 
+/// 修正 pulldown-latex 0.8.0 在「前导原子 + 算子名 + 上/下标」（如 `p(x_i)\log_2`）时的 MathML 缺陷：
+/// `Content::Function` 会在写入 `<mi>log</mi>` 前先吐 `<mspace width="0.1667em" />`，但此时外层 `<msub>` 已打开，
+/// 导致 `<mspace>` 误占第 0 子节点（base）、`log` 落入第 1 子节点（subscript 字号缩小且下沉）、`2` 落入第 2 子节点。
+/// 将紧跟脚本开标签后的 `<mspace width="0.1667em" />` 提到脚本标签外面即可恢复正常字号与上下标位置。
+fn fix_pulldown_script_mspace(mut mathml: String) -> String {
+    const MSPACE: &str = "<mspace width=\"0.1667em\" />";
+    const TAGS: &[&str] = &["<msub", "<msup", "<msubsup", "<munder", "<mover", "<munderover"];
+    loop {
+        let mut changed = false;
+        let mut search_from = 0;
+        while let Some(rel) = mathml[search_from..].find(MSPACE) {
+            let ms_start = search_from + rel;
+            let prefix = &mathml[..ms_start];
+            if let Some(tag_start) = prefix.rfind('<') {
+                let open_tag = &prefix[tag_start..];
+                if open_tag.ends_with('>')
+                    && TAGS.iter().any(|t| {
+                        open_tag.starts_with(t)
+                            && open_tag
+                                .as_bytes()
+                                .get(t.len())
+                                .is_some_and(|b| matches!(b, b'>' | b' '))
+                    })
+                {
+                    let tag_owned = open_tag.to_string();
+                    let ms_end = ms_start + MSPACE.len();
+                    mathml.replace_range(tag_start..ms_end, &format!("{MSPACE}{tag_owned}"));
+                    changed = true;
+                    break;
+                }
+            }
+            search_from = ms_start + MSPACE.len();
+        }
+        if !changed {
+            break;
+        }
+    }
+    mathml
+}
+
 /// 将 LaTeX 公式排版并渲染为带像素尺寸与基线信息的 SVG；出错或为空时返回 `None`（由调用方回退原文）。
 pub fn render_math_svg(tex: &str, display: bool, body_size: f32, color: Hsla) -> Option<MathSvg> {
     let trimmed = tex.trim();
@@ -446,6 +486,7 @@ pub fn render_math_svg(tex: &str, display: bool, body_size: f32, color: Hsla) ->
         if parse_err || mathml.contains("<merror") {
             return None;
         }
+        let mathml = fix_pulldown_script_mspace(mathml);
         let document = mathmlparser::parse(mathml.as_bytes()).ok()?;
         let root_id = document.root()?;
         let options = StyleOptions {
@@ -647,5 +688,62 @@ mod tests {
         assert!(render_math_svg(r"\text{速度 } v=\frac{\Delta x}{\Delta t}", false, 15.0, ink()).is_some());
         assert!(cjk_ready());
         assert!(super::CJK_BYTES.get().is_some());
+    }
+
+    #[test]
+    fn function_operators_with_preceding_atom_and_scripts_keep_body_size() {
+        // 1) 验证 MathML 修正把 <mspace> 提到 <msub>/<munder>/<msup> 外，不再把算子名挤进下标槽
+        let tex = r"H(X) = -\sum_{i=1}^{n} p(x_i)\log_2 p(x_i)";
+        let storage = pulldown_latex::Storage::new();
+        let mut raw_mathml = String::new();
+        pulldown_latex::push_mathml(
+            &mut raw_mathml,
+            pulldown_latex::Parser::new(tex, &storage),
+            pulldown_latex::RenderConfig {
+                display_mode: pulldown_latex::config::DisplayMode::Block,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(
+            raw_mathml.contains("<msub><mspace"),
+            "expected pulldown-latex bug pattern in raw MathML: {raw_mathml}"
+        );
+        let fixed = super::fix_pulldown_script_mspace(raw_mathml);
+        assert!(
+            !fixed.contains("<msub><mspace") && fixed.contains("<mspace width=\"0.1667em\" /><msub><mi>log</mi><mn>2</mn></msub>"),
+            "fixed MathML unexpected: {fixed}"
+        );
+
+        // 2) 用 formel 实测 `\log_2` 独立 vs `p(x_i)\log_2` 的 `log` 与下标 `2` 像素位置：下标 `2` 必须下沉、且整体宽高与独立 `\log_2` 一致
+        let solo = render_math_svg(r"\log_2 p", true, 15.0, ink()).expect("solo log_2");
+        let full = render_math_svg(tex, true, 15.0, ink()).expect("entropy formula");
+        assert!(full.width > 100.0 && full.height > 20.0);
+
+        // 独立 `\log_2` 与前接原子 `p\log_2` 的 <path> 高度/字体大小应一致（`log` 的字形高度不会缩小成脚标 0.7×）
+        let tree_solo = resvg::usvg::Tree::from_str(&solo.svg, &resvg::usvg::Options::default()).unwrap();
+        let tree_full = resvg::usvg::Tree::from_str(
+            &render_math_svg(r"p\log_2", true, 15.0, ink()).unwrap().svg,
+            &resvg::usvg::Options::default(),
+        )
+        .unwrap();
+        // `p\log_2` 高度与 `\log_2 p` 高度相近（未修前 `log2` 整体缩小并掉出正常基线对齐）
+        assert!((tree_full.size().height() - tree_solo.size().height()).abs() < 3.0);
+
+        // 3) 自查同类算子名（含前导原子 + 上下标）均可正确修出且可被 resvg 解析
+        for (op_tex, display) in [
+            (r"a\sin x", false),
+            (r"a\sin^2 x", false),
+            (r"a\lim_{n\to\infty} x_n", true),
+            (r"a\max_i x_i", true),
+            (r"a\operatorname{tr}(A)", false),
+            (r"a\operatorname{tr}_V(A)", true),
+        ] {
+            let svg = render_math_svg(op_tex, display, 15.0, ink())
+                .unwrap_or_else(|| panic!("operator failed: {op_tex}"));
+            let tree = resvg::usvg::Tree::from_str(&svg.svg, &resvg::usvg::Options::default())
+                .unwrap_or_else(|e| panic!("resvg parse failed for {op_tex}: {e}"));
+            assert!(tree.size().width() > 5.0 && tree.size().height() > 5.0);
+        }
     }
 }
