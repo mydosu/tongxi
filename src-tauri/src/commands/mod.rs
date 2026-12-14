@@ -123,14 +123,28 @@ mod tests {
     }
 
     #[test]
-    fn pilot_table_has_no_duplicates_and_meta_matches() {
+    fn full_table_has_133_unique_entries_and_exact_permissions_and_limits() {
         let mut seen = HashSet::new();
         let mut count = 0usize;
+        let (mut read_count, mut write_count, mut desktop_only_count) = (0usize, 0usize, 0usize);
         for entry in entries() {
             assert!(seen.insert(entry.name), "duplicate command {}", entry.name);
             count += 1;
+            match entry.access {
+                Access::Read => read_count += 1,
+                Access::Write => write_count += 1,
+                Access::DesktopOnly => desktop_only_count += 1,
+            }
+            if matches!(entry.name, "stage_attachment" | "add_background") {
+                assert_eq!(entry.max_body, MAX_LARGE_BODY, "{} should allow 48 MiB", entry.name);
+            } else {
+                assert_eq!(entry.max_body, MAX_BODY, "{} should use 1 MiB", entry.name);
+            }
         }
-        assert!(count >= 10);
+        assert_eq!(count, 133);
+        assert_eq!(read_count, 33);
+        assert_eq!(write_count, 86);
+        assert_eq!(desktop_only_count, 14);
 
         let list_conv = meta("list_conversations").unwrap();
         assert_eq!(list_conv.access, Access::Read);

@@ -68,7 +68,6 @@ use tauri::{Manager, State};
 pub(crate) struct AppState {
     pub(crate) store: Arc<Mutex<Store>>,
     pub(crate) core: Arc<core::Core>,
-    directory: std::path::PathBuf,
 }
 
 /// 按逻辑像素设置 HUD 窗口的位置与尺寸（前端算好绝对 bounds 交过来）。
@@ -353,13 +352,6 @@ async fn steer_agent_message(
     .map_err(|_| "插话异常".to_string())?
 }
 
-pub(crate) fn native_snapshot(
-    app: &tauri::AppHandle,
-    agent: &str,
-) -> Result<codex::RuntimeSnapshot, String> {
-    app.state::<Arc<core::Core>>().native_snapshot(agent)
-}
-
 /// 把这条原生会话移交给该成员自己的 CLI：同席暂停使用、卸下已载入的会话，新终端里的 CLI 续上同一条会话。
 /// CLI 窗口关闭后自动收回。回复进行中不移交，免得两边同时写同一条会话。
 #[tauri::command]
@@ -472,54 +464,10 @@ fn cli_handoffs(app: tauri::AppHandle) -> Vec<serde_json::Value> {
     commands::runtimes::cli_handoffs(&app.state::<Arc<core::Core>>())
 }
 
-fn with_store<T>(
-    state: &State<'_, AppState>,
-    action: impl FnOnce(&mut Store) -> Result<T, String>,
-) -> Result<T, String> {
-    let mut store = state
-        .store
-        .lock()
-        .map_err(|_| "本地数据暂不可用，请重启软件".to_string())?;
-    action(&mut store)
-}
-
 /// 成员名单；陪伴的名字、介绍和头像按用户自己的配置来。
 #[tauri::command]
 fn list_agents(state: State<'_, AppState>) -> Vec<Agent> {
-    let (companion, names, faces) = match state.store.lock() {
-        Ok(store) => (
-            Some(store.companion()),
-            store::agents().into_iter().map(|agent| (agent.id.clone(), store.member_name(&agent.id))).collect::<Vec<_>>(),
-            store::agents().into_iter().map(|agent| (agent.id.clone(), store.custom_avatar(&agent.id))).collect::<Vec<_>>(),
-        ),
-        Err(_) => (None, Vec::new(), Vec::new()),
-    };
-    store::agents()
-        .into_iter()
-        .map(|mut agent| {
-            if let Some(name) = names.iter().find(|(id, _)| *id == agent.id).map(|(_, name)| name.clone()) {
-                agent.name = name;
-            }
-            // 头像：用户换过的 > 成员的原生图标 > 无（界面画字母头像）。
-            agent.avatar = faces
-                .iter()
-                .find(|(id, _)| *id == agent.id)
-                .and_then(|(_, face)| face.clone())
-                .or_else(|| avatars::native(&agent.id, Some(&state.directory)));
-            if let (true, Some(config)) = (agent.id == "albion-wsl", &companion) {
-                agent.name = config.name.clone();
-                agent.subtitle = config.subtitle.clone();
-                agent.avatar = config.avatar.clone();
-                agent.location = "陪伴".into();
-                agent.role = if config.configured {
-                    "通过它自己的服务对话，人格、记忆与工具都在那边".into()
-                } else {
-                    "还没有接入：在「成员与服务」里配置你的陪伴".into()
-                };
-            }
-            agent
-        })
-        .collect()
+    commands::chat::list_agents(&state.core)
 }
 
 #[tauri::command]
@@ -532,14 +480,11 @@ fn list_conversations(
 }
 #[tauri::command]
 fn set_conversation_order(state: State<'_, AppState>, ids: Vec<String>) -> Result<(), String> {
-    with_store(&state, |store| store.set_conversation_order(&ids))
+    commands::chat::set_conversation_order(&state.core, &ids)
 }
 #[tauri::command]
 fn get_conversation(state: State<'_, AppState>, id: String) -> Result<ConversationDetail, String> {
-    with_store(&state, |store| {
-        store.ensure_project_agent_chats(&id)?;
-        store.detail(&id)
-    })
+    commands::chat::get_conversation(&state.core, &id)
 }
 
 #[tauri::command]
@@ -549,9 +494,7 @@ fn share_project_agent_message(
     agent_chat_id: String,
     message_id: String,
 ) -> Result<project_store::TeamMessage, String> {
-    with_store(&state, |store| {
-        store.share_project_agent_message(&group_id, &agent_chat_id, &message_id)
-    })
+    commands::chat::share_project_agent_message(&state.core, &group_id, &agent_chat_id, &message_id)
 }
 #[tauri::command]
 fn remove_conversation_item(
@@ -560,16 +503,14 @@ fn remove_conversation_item(
     kind: String,
     id: String,
 ) -> Result<conversation_cleanup::RemovedItem, String> {
-    with_store(&state, |store| {
-        store.remove_conversation_item(&conversation_id, &kind, &id)
-    })
+    commands::chat::remove_conversation_item(&state.core, &conversation_id, &kind, &id)
 }
 
 #[tauri::command]
 fn pending_chat_questions(
     state: State<'_, AppState>,
 ) -> Result<Vec<chat_questions::Pending>, String> {
-    with_store(&state, |store| store.pending_chat_questions())
+    commands::chat::pending_chat_questions(&state.core)
 }
 
 #[tauri::command]
@@ -578,9 +519,7 @@ fn cancel_chat_question(
     conversation_id: String,
     question_id: String,
 ) -> Result<(), String> {
-    with_store(&state, |store| {
-        store.cancel_chat_question(&conversation_id, &question_id)
-    })
+    commands::chat::cancel_chat_question(&state.core, &conversation_id, &question_id)
 }
 
 #[tauri::command]
@@ -591,9 +530,7 @@ fn stage_attachment(
     mime: String,
     data: String,
 ) -> Result<attachments::Attachment, String> {
-    with_store(&state, |store| {
-        store.stage_attachment(&conversation_id, &name, &mime, &data)
-    })
+    commands::chat::stage_attachment(&state.core, &conversation_id, &name, &mime, &data)
 }
 #[tauri::command]
 fn attachment_data(
@@ -601,26 +538,22 @@ fn attachment_data(
     conversation_id: String,
     attachment_id: String,
 ) -> Result<String, String> {
-    with_store(&state, |store| {
-        store.attachment_data(&conversation_id, &attachment_id)
-    })
+    commands::chat::attachment_data(&state.core, &conversation_id, &attachment_id)
 }
 #[tauri::command]
 fn local_image(path: String) -> Result<String, String> {
-    attachments::local_image(&path)
+    commands::chat::local_image(&path)
 }
 #[tauri::command]
 fn reveal_file(path: String) -> Result<(), String> {
-    attachments::reveal_file(&path)
+    commands::chat::reveal_file(&path)
 }
 #[tauri::command]
 fn paste_clipboard_files(
     state: State<'_, AppState>,
     conversation_id: String,
 ) -> Result<Vec<attachments::Attachment>, String> {
-    with_store(&state, |store| {
-        store.paste_clipboard_files(&conversation_id)
-    })
+    commands::chat::paste_clipboard_files(&state.core, &conversation_id)
 }
 
 #[tauri::command]
@@ -631,84 +564,18 @@ fn answer_chat_question(
     question_id: String,
     content: String,
 ) -> Result<chat_questions::Question, String> {
-    let question = with_store(&state, |store| {
-        store.answer_chat_question(&conversation_id, &question_id, &content)
-    })?;
-    if question.mode == "deferred" {
-        let store = state.store.clone();
-        let codex = app.state::<Arc<codex::Runtime>>().inner().clone();
-        let hermes = app.state::<Arc<hermes::Runtime>>().inner().clone();
-        let dsh = app.state::<Arc<dsh::Runtime>>().inner().clone();
-        let claude = app.state::<Arc<claude::Runtime>>().inner().clone();
-        let opencode = app.state::<opencode::Runtime>().0.clone();
-        let antigravity = app.state::<antigravity::Runtime>().0.clone();
-        let queued = question.clone();
-        std::thread::spawn(move || {
-            loop {
-                let ready = {
-                    let store = store.lock().unwrap();
-                    let Ok(rows) = store.chat_questions(&queued.conversation_id) else {
-                        return;
-                    };
-                    if !rows.iter().any(|row| {
-                        row.id == queued.id && row.status == "answered" && row.delivery == "queued"
-                    }) {
-                        return;
-                    }
-                    store.connection.query_row("SELECT NOT EXISTS(SELECT 1 FROM runs WHERE agent_id=?1 AND status IN ('starting','running','cancelling'))",[&queued.agent_id],|row|row.get::<_,bool>(0)).unwrap_or(false)
-                };
-                if ready {
-                    break;
-                }
-                std::thread::sleep(std::time::Duration::from_millis(100));
-            }
-            let message = queued.answer_message_id.as_deref().unwrap_or_default();
-            let reply = format!(
-                "对你刚才的问题“{}”，我的回答是：{}。请按这个实际回答继续，保留已完成工作。",
-                queued.prompt,
-                queued.answer.as_deref().unwrap_or_default()
-            );
-            let result = match queued.agent_id.as_str() {
-                "codex-win" => codex
-                    .send(&queued.conversation_id, message, &reply)
-                    .map(|_| ()),
-                "hermes-win" => hermes
-                    .send(&queued.conversation_id, message, &reply)
-                    .map(|_| ()),
-                "dsh-win" => dsh
-                    .send(&queued.conversation_id, message, &reply)
-                    .map(|_| ()),
-                "claude-win" => claude
-                    .send(&queued.conversation_id, message, &reply)
-                    .map(|_| ()),
-                "opencode-win" => opencode
-                    .send(&queued.conversation_id, message, &reply)
-                    .map(|_| ()),
-                "antigravity-win" => antigravity
-                    .send(&queued.conversation_id, message, &reply)
-                    .map(|_| ()),
-                _ => Err("提问成员不可用".into()),
-            };
-            let store = store.lock().unwrap();
-            match result {
-                Ok(()) => {
-                    let _ = store.connection.execute(
-                        "UPDATE chat_questions SET delivery='sent' WHERE id=?1",
-                        [&queued.id],
-                    );
-                }
-                Err(_) => {
-                    let _=store.connection.execute("UPDATE chat_questions SET status='pending',delivery='awaiting',error='回答未能送达，请连接成员或等待当前任务完成后重试' WHERE id=?1 AND delivery='queued'",[&queued.id]);
-                }
-            }
-        });
-    }
-    Ok(question)
+    let _ = app;
+    commands::chat::answer_chat_question(&state.core, &conversation_id, &question_id, &content)
 }
 /// 问答面板：项目群里主脑挂的问题（没答的全部，加最近答过的）。
 #[tauri::command]
 async fn project_inquiries(state: State<'_, AppState>, conversation_id: String) -> Result<Vec<project_inquiries::Inquiry>, String> {
-    with_store(&state, |store| store.project_inquiries(&conversation_id))
+    let core = state.core.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        commands::chat::project_inquiries(&core, &conversation_id)
+    })
+    .await
+    .map_err(|error| error.to_string())?
 }
 #[tauri::command]
 fn answer_project_inquiry(
@@ -717,15 +584,25 @@ fn answer_project_inquiry(
     inquiry_id: String,
     answer: String,
 ) -> Result<project_inquiries::Inquiry, String> {
-    with_store(&state, |store| store.answer_inquiry(&conversation_id, &inquiry_id, &answer))
+    commands::chat::answer_project_inquiry(&state.core, &conversation_id, &inquiry_id, &answer)
 }
 #[tauri::command]
 async fn brain_live_jobs(state: State<'_, AppState>, conversation_id: String) -> Result<i64, String> {
-    with_store(&state, |store| store.brain_live_jobs(&conversation_id))
+    let core = state.core.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        commands::chat::brain_live_jobs(&core, &conversation_id)
+    })
+    .await
+    .map_err(|error| error.to_string())?
 }
 #[tauri::command]
 async fn brain_overview(state: State<'_, AppState>, conversation_id: String) -> Result<project_brain::BrainOverview, String> {
-    with_store(&state, |store| store.brain_overview(&conversation_id))
+    let core = state.core.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        commands::chat::brain_overview(&core, &conversation_id)
+    })
+    .await
+    .map_err(|error| error.to_string())?
 }
 #[tauri::command]
 fn stop_brain_job(app: tauri::AppHandle, state: State<'_, AppState>, conversation_id: String, job_id: String) -> Result<(), String> {
@@ -735,23 +612,20 @@ fn stop_brain_job(app: tauri::AppHandle, state: State<'_, AppState>, conversatio
 /// 用户在派活页停掉一件项目之间的需求（发起方、做事方都能停）。
 #[tauri::command]
 fn cancel_project_request(app: tauri::AppHandle, state: State<'_, AppState>, conversation_id: String, request_id: String) -> Result<(), String> {
-    with_store(&state, |store| project_requests::cancel_by_user(&store.connection, &conversation_id, &request_id))?;
-    app.state::<Arc<events::EventBus>>().emit("brain-state", &conversation_id);
-    Ok(())
+    let _ = app;
+    commands::chat::cancel_project_request(&state.core, &conversation_id, &request_id)
 }
 /// 用户在派活页删东西（kind 见 Store::remove_brain_items），不叫醒主脑。
 #[tauri::command]
 fn remove_brain_items(app: tauri::AppHandle, state: State<'_, AppState>, conversation_id: String, kind: String, ids: Vec<String>) -> Result<(), String> {
-    with_store(&state, |store| store.remove_brain_items(&conversation_id, &kind, &ids))?;
-    app.state::<Arc<events::EventBus>>().emit("brain-state", &conversation_id);
-    Ok(())
+    let _ = app;
+    commands::chat::remove_brain_items(&state.core, &conversation_id, &kind, &ids)
 }
 /// 用户在派活页对主脑挂的待机：pause / resume / run（现在跑一次）/ remove。
 #[tauri::command]
 fn brain_watch_action(app: tauri::AppHandle, state: State<'_, AppState>, conversation_id: String, watch_id: String, action: String) -> Result<(), String> {
-    with_store(&state, |store| brain_watch::user_action(&store.connection, &conversation_id, &watch_id, &action))?;
-    app.state::<Arc<events::EventBus>>().emit("brain-state", &conversation_id);
-    Ok(())
+    let _ = app;
+    commands::chat::brain_watch_action(&state.core, &conversation_id, &watch_id, &action)
 }
 #[tauri::command]
 fn create_conversation(
@@ -760,7 +634,7 @@ fn create_conversation(
     kind: String,
     members: Vec<String>,
 ) -> Result<Conversation, String> {
-    with_store(&state, |store| store.create(&title, &kind, &members))
+    commands::chat::create_conversation(&state.core, &title, &kind, &members)
 }
 #[tauri::command]
 fn rename_conversation(
@@ -768,7 +642,7 @@ fn rename_conversation(
     id: String,
     title: String,
 ) -> Result<Conversation, String> {
-    with_store(&state, |store| store.rename(&id, &title))
+    commands::chat::rename_conversation(&state.core, &id, &title)
 }
 #[tauri::command]
 fn archive_conversation(
@@ -782,15 +656,17 @@ fn archive_conversation(
     id: String,
     archived: bool,
 ) -> Result<Conversation, String> {
-    albion.0.guard(&id, || {
-        dsh.guard(&id, || {
-            claude.guard(&id, || {
-                hermes.guard(&id, || {
-                    opencode.0.guard(&id, || antigravity.0.guard(&id, || runtime.mutate(&id, |store| store.archive(&id, archived))))
-                })
-            })
-        })
-    })
+    commands::chat::archive_conversation_with(
+        &albion.0,
+        &dsh,
+        &claude,
+        &runtime,
+        &hermes,
+        &opencode.0,
+        &antigravity.0,
+        &id,
+        archived,
+    )
 }
 #[tauri::command]
 fn delete_conversation(
@@ -803,13 +679,16 @@ fn delete_conversation(
     antigravity: State<'_, antigravity::Runtime>,
     id: String,
 ) -> Result<(), String> {
-    albion.0.guard(&id, || {
-        dsh.guard(&id, || {
-            claude.guard(&id, || {
-                hermes.guard(&id, || opencode.0.guard(&id, || antigravity.0.guard(&id, || runtime.mutate(&id, |store| store.delete(&id)))))
-            })
-        })
-    })
+    commands::chat::delete_conversation_with(
+        &albion.0,
+        &dsh,
+        &claude,
+        &runtime,
+        &hermes,
+        &opencode.0,
+        &antigravity.0,
+        &id,
+    )
 }
 #[tauri::command]
 fn update_group_members(
@@ -823,15 +702,17 @@ fn update_group_members(
     id: String,
     members: Vec<String>,
 ) -> Result<Conversation, String> {
-    albion.0.guard(&id, || {
-        dsh.guard(&id, || {
-            claude.guard(&id, || {
-                hermes.guard(&id, || {
-                    opencode.0.guard(&id, || antigravity.0.guard(&id, || runtime.mutate(&id, |store| store.replace_members(&id, &members))))
-                })
-            })
-        })
-    })
+    commands::chat::update_group_members_with(
+        &albion.0,
+        &dsh,
+        &claude,
+        &runtime,
+        &hermes,
+        &opencode.0,
+        &antigravity.0,
+        &id,
+        &members,
+    )
 }
 #[tauri::command]
 fn save_local_message(
@@ -840,9 +721,7 @@ fn save_local_message(
     message_id: String,
     content: String,
 ) -> Result<Message, String> {
-    with_store(&state, |store| {
-        store.save_message(&conversation_id, &message_id, &content)
-    })
+    commands::chat::save_local_message(&state.core, &conversation_id, &message_id, &content)
 }
 
 #[tauri::command]
@@ -858,7 +737,7 @@ fn app_info(app: tauri::AppHandle, state: State<'_, AppState>) -> Result<command
 #[tauri::command]
 async fn open_agent_client(agent_id: String) -> Result<String, String> {
     // 起客户端可能要等（DSH 网页端要等服务打印地址），放阻塞线程里别卡住界面。
-    tauri::async_runtime::spawn_blocking(move || clients::open(&agent_id))
+    tauri::async_runtime::spawn_blocking(move || commands::chat::open_agent_client(&agent_id))
         .await
         .map_err(|error| error.to_string())?
 }
@@ -870,36 +749,13 @@ async fn native_sessions(
     agent_id: String,
     conversation_id: Option<String>,
 ) -> Result<Vec<codex::NativeSession>, String> {
-    let mut sessions = match agent_id.as_str() {
-        "codex-win" => app.state::<Arc<codex::Runtime>>().list_sessions()?,
-        "dsh-win" => app.state::<Arc<dsh::Runtime>>().list_sessions()?,
-        "claude-win" => app.state::<Arc<claude::Runtime>>().list_sessions()?,
-        "hermes-win" => app.state::<Arc<hermes::Runtime>>().list_sessions()?,
-        "opencode-win" => app.state::<opencode::Runtime>().0.list_sessions()?,
-        // 桥不列 agy 的历史对话（存在 agy 自己的 .db 里，没有公开格式）。
-        "antigravity-win" => Vec::new(),
-        "albion-wsl" => app.state::<albion::Runtime>().0.list_sessions()?,
-        _ => return Err("成员不存在".into()),
-    };
-    // 标出占用情况与当前绑定，界面据此决定能不能点「接入」。
-    with_store(&state, |store| {
-        let owners = store.native_session_owners(&agent_id)?;
-        let bound = conversation_id
-            .as_deref()
-            .and_then(|id| store.detail(id).ok())
-            .and_then(|detail| {
-                detail
-                    .sessions
-                    .into_iter()
-                    .find(|session| session.agent_id == agent_id)
-            })
-            .and_then(|session| session.native_session_id);
-        for session in &mut sessions {
-            session.occupied_by = owners.get(&session.id).cloned();
-            session.current = bound.as_deref() == Some(session.id.as_str());
-        }
-        Ok(sessions)
+    let _ = app;
+    let core = state.core.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        commands::chat::native_sessions(&core, &agent_id, conversation_id.as_deref())
     })
+    .await
+    .map_err(|error| error.to_string())?
 }
 
 /// 把选中的原生会话接进这个同席会话：之后这个成员的消息就续在那个原生会话里。
@@ -912,29 +768,14 @@ fn attach_native_session(
     native_cwd: Option<String>,
     title: Option<String>,
 ) -> Result<store::ConversationDetail, String> {
-    with_store(&state, |store| {
-        store.attach_native_session(
-            &conversation_id,
-            &agent_id,
-            &native_session_id,
-            native_cwd.as_deref(),
-        )?;
-        // 接入后沿用原生会话原本的名称（去掉换行、截到 80 字）；名称不可用时保留原名。
-        if let Some(title) = title {
-            let title: String = title
-                .split_whitespace()
-                .collect::<Vec<_>>()
-                .join(" ")
-                .chars()
-                .filter(|c| !c.is_control())
-                .take(80)
-                .collect();
-            if !title.is_empty() {
-                store.rename(&conversation_id, &title)?;
-            }
-        }
-        store.detail(&conversation_id)
-    })
+    commands::chat::attach_native_session(
+        &state.core,
+        &conversation_id,
+        &agent_id,
+        &native_session_id,
+        native_cwd.as_deref(),
+        title.as_deref(),
+    )
 }
 
 /// 没装 WebView2 运行时（老的 Win10、精简系统）窗口根本建不起来，进程会静默退出：
@@ -1048,7 +889,6 @@ fn main() {
             app.manage(AppState {
                 store: core.store.clone(),
                 core: core.clone(),
-                directory: core.directory.clone(),
             });
             // 热键被别的程序占用只记日志，不让应用起不来；能注册时行为和以前一致。
             {
