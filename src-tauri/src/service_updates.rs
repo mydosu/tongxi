@@ -42,31 +42,12 @@ pub(crate) struct PackageMetadata {
     pub integrity: String,
 }
 
-/// 取 Store 所在目录（即 data 目录），要求为绝对路径。
-///
-/// 仅在极短的临界区内克隆 `path.parent()`，不在持锁期间做任何 IO。
-pub(crate) fn data_directory(app: &tauri::AppHandle) -> Result<PathBuf, String> {
-    use tauri::Manager;
-
-    let directory = {
-        let state = app.state::<crate::AppState>();
-        let store = state
-            .store
-            .lock()
-            .map_err(|_| "本地状态当前不可用".to_string())?;
-        let parent = store
-            .path
-            .parent()
-            .map(Path::to_path_buf)
-            .ok_or_else(|| "本地数据目录不可用".to_string())?;
-        drop(store); // 立刻释放锁，后续校验/返回都不持锁
-        parent
-    };
-
-    if !directory.is_absolute() {
+/// 取 Core 持有的 data 目录，要求为绝对路径。
+pub(crate) fn data_directory(core: &crate::core::Core) -> Result<PathBuf, String> {
+    if !core.directory.is_absolute() {
         return Err("本地数据目录不是绝对路径".to_string());
     }
-    Ok(directory)
+    Ok(core.directory.clone())
 }
 
 /// 运行 Node helper 并返回其 JSON 输出。

@@ -11,6 +11,7 @@ use sha2::Digest;
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use uuid::Uuid;
@@ -1906,6 +1907,7 @@ pub struct Courier {
     claude: Arc<crate::claude::Runtime>,
     opencode: Arc<crate::hermes::Runtime>,
     antigravity: Arc<crate::hermes::Runtime>,
+    threads: Mutex<Vec<std::thread::JoinHandle<()>>>,
 }
 
 struct Pending {
@@ -1933,17 +1935,32 @@ impl Courier {
         claude: Arc<crate::claude::Runtime>,
         opencode: Arc<crate::hermes::Runtime>,
         antigravity: Arc<crate::hermes::Runtime>,
+        shutdown: Arc<AtomicBool>,
     ) -> Arc<Self> {
-        crate::brain_watch::start(events.clone(), store.clone());
-        let courier = Arc::new(Self { events, store, codex, hermes, dsh, claude, opencode, antigravity });
+        let watch_handle =
+            crate::brain_watch::start(events.clone(), store.clone(), shutdown.clone());
+        let courier = Arc::new(Self {
+            events,
+            store,
+            codex,
+            hermes,
+            dsh,
+            claude,
+            opencode,
+            antigravity,
+            threads: Mutex::new(vec![watch_handle]),
+        });
         let watcher = courier.clone();
-        let handle = courier.clone();
-        std::thread::spawn(move || {
+        let loop_shutdown = shutdown.clone();
+        let main_handle = std::thread::spawn(move || {
             let mut tick: u64 = 0;
             let mut asked = watcher.open_asks();
-            loop {
+            while !loop_shutdown.load(Ordering::SeqCst) {
                 if tick % 30 == 0 {
                     watcher.refresh_models();
+                }
+                if loop_shutdown.load(Ordering::SeqCst) {
+                    break;
                 }
                 let mut rooms = watcher.tick();
                 // 主脑的工具进程直接往库里挂问题，没有事件：待答问题有增减就通知前端刷新问答面板。
@@ -1958,19 +1975,47 @@ impl Courier {
                     watcher.events.emit("brain-state", &room);
                 }
                 tick += 1;
-                std::thread::sleep(Duration::from_secs(1));
+                if crate::brain_watch::sleep_until_shutdown(&loop_shutdown, Duration::from_secs(1))
+                {
+                    break;
+                }
             }
         });
         // 额度查一次可能要十几秒，单独慢慢刷。
-        std::thread::spawn(move || loop {
-            let quota = crate::quota::overview(&courier.codex);
-            let _ = courier.store.lock().unwrap().connection.execute(
-                "INSERT INTO metadata(key,value) VALUES('brain_quota',?1) ON CONFLICT(key) DO UPDATE SET value=?1",
-                [quota.to_string()],
-            );
-            std::thread::sleep(Duration::from_secs(600));
+        let quota_courier = courier.clone();
+        let quota_handle = std::thread::spawn(move || {
+            while !shutdown.load(Ordering::SeqCst) {
+                let quota = crate::quota::overview(&quota_courier.codex);
+                if shutdown.load(Ordering::SeqCst) {
+                    break;
+                }
+                if let Ok(store) = quota_courier.store.lock() {
+                    let _ = store.connection.execute(
+                        "INSERT INTO metadata(key,value) VALUES('brain_quota',?1) ON CONFLICT(key) DO UPDATE SET value=?1",
+                        [quota.to_string()],
+                    );
+                }
+                if crate::brain_watch::sleep_until_shutdown(&shutdown, Duration::from_secs(600)) {
+                    break;
+                }
+            }
         });
-        handle
+        if let Ok(mut threads) = courier.threads.lock() {
+            threads.push(main_handle);
+            threads.push(quota_handle);
+        }
+        courier
+    }
+
+    #[cfg(test)]
+    pub(crate) fn join_threads(&self) {
+        let handles = {
+            let mut threads = self.threads.lock().unwrap_or_else(|e| e.into_inner());
+            std::mem::take(&mut *threads)
+        };
+        for handle in handles {
+            let _ = handle.join();
+        }
     }
 
     fn snapshot(&self, agent: &str) -> Option<RuntimeSnapshot> {

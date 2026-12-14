@@ -364,7 +364,9 @@ pub fn setup(id: &str) -> Result<String> {
 // async：扫描要逐个跑各 CLI 的 --version，要几秒；同步命令跑在主线程上，启动时整个窗口会跟着没响应。
 #[tauri::command(async)]
 pub fn scan_agents(app: tauri::AppHandle) -> Vec<AgentEnv> {
-    let data = crate::service_updates::data_directory(&app).ok();
+    use tauri::Manager;
+    let core = app.state::<std::sync::Arc<crate::core::Core>>();
+    let data = crate::service_updates::data_directory(&core).ok();
     scan(data.as_deref())
 }
 

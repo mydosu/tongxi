@@ -11,7 +11,7 @@ use crate::models::ModelOption;
 use crate::store::{RunRecord, Store};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
-use tauri::State;
+use tauri::{Manager, State};
 
 const ID: &str = "albion-wsl";
 const STATE_EVENT: &str = "albion-state";
@@ -344,8 +344,10 @@ pub async fn connect_albion(
     runtime: State<'_, Runtime>,
     lock: State<'_, crate::services::MaintenanceLock>,
 ) -> Result<RuntimeSnapshot, String> {
+    let _ = &lock;
+    let core = app.state::<Arc<crate::core::Core>>();
     // 连接维护互斥：guard 覆盖整个 spawn_blocking 连接过程，与维护/重启串行。
-    let _guard = crate::services::acquire(&app, lock.inner(), "albion-wsl", "connect")?;
+    let _guard = crate::services::acquire(&core, "albion-wsl", "connect")?;
     let inner = runtime.0.clone();
     tauri::async_runtime::spawn_blocking(move || inner.connect())
         .await
@@ -357,8 +359,10 @@ pub async fn disconnect_albion(
     runtime: State<'_, Runtime>,
     lock: State<'_, crate::services::MaintenanceLock>,
 ) -> Result<RuntimeSnapshot, String> {
+    let _ = &lock;
+    let core = app.state::<Arc<crate::core::Core>>();
     // store 原子 shutdown 标记挡群聊/项目、放行 privateRun；LockGuard 到命令结束才清。
-    let _guard = crate::services::acquire_shutdown(&app, lock.inner(), "albion-wsl")?;
+    let _guard = crate::services::acquire_shutdown(&core, "albion-wsl")?;
     let runtime = runtime.0.clone();
     tauri::async_runtime::spawn_blocking(move || {
         runtime.stop();

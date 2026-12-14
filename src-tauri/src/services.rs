@@ -100,11 +100,10 @@ pub struct LockState {
     pub acquired_at: u64,
 }
 
-/// Serializes maintenance per service. Reused by the next batch, which will
-/// restart self-built child processes while holding the same lock.
-#[derive(Default, Debug)]
+/// Serializes maintenance per service. Clones share the same underlying lock map.
+#[derive(Clone, Default, Debug)]
 pub struct MaintenanceLock {
-    inner: Mutex<HashMap<String, LockState>>,
+    inner: Arc<Mutex<HashMap<String, LockState>>>,
 }
 
 /// RAII handle: dropping it always releases the service lock, so every early
@@ -313,55 +312,33 @@ pub fn from_snapshot(
 /// 追加两层真实状态：本进程维护 map 里的租约（连接 / 检查 / 准备 / 切换 / 重启 /
 /// 回滚）一律算忙并报 `maintenance`；DSH 非维护时按受管 state 报 `managed` 或
 /// `external`，state 读不出来就 Err，绝不把未知状态标成 managed 成功。
-pub fn detect(app: &tauri::AppHandle, service_id: &str) -> Result<ServiceInfo, String> {
+pub fn detect(core: &crate::core::Core, service_id: &str) -> Result<ServiceInfo, String> {
     let name = ensure_managed(service_id)?;
-    let (snapshot, installed) = match service_id {
-        "codex-win" => (
-            app.state::<Arc<crate::codex::Runtime>>().snapshot(),
-            codex_installed(),
-        ),
-        "hermes-win" => (
-            app.state::<Arc<crate::hermes::Runtime>>().snapshot(),
-            (None, "unknown"),
-        ),
-        "claude-win" => (
-            app.state::<Arc<crate::claude::Runtime>>().snapshot(),
-            claude_installed(),
-        ),
-        "opencode-win" => (
-            app.state::<crate::opencode::Runtime>().0.snapshot(),
-            (None, "unknown"),
-        ),
-        "antigravity-win" => (
-            app.state::<crate::antigravity::Runtime>().0.snapshot(),
-            (None, "unknown"),
-        ),
+    let snapshot = core
+        .runtime_snapshot(service_id)
+        .ok_or_else(|| format!("未知服务：{service_id}"))?;
+    let installed = match service_id {
+        "codex-win" => codex_installed(),
+        "claude-win" => claude_installed(),
         "dsh-win" => {
             // 已激活槽也走这里：安装版本从本 app 的安装槽 manifest 读，读不到就受控地
             // 报 unknown，绝不回退到外部安装目录去猜。
-            let installed = match crate::service_updates::data_directory(app) {
+            match crate::service_updates::data_directory(core) {
                 Ok(data) => dsh_installed(&data),
                 Err(_) => (None, "unknown"),
-            };
-            (
-                app.state::<Arc<crate::dsh::Runtime>>().snapshot(),
-                installed,
-            )
+            }
         }
-        _ => (
-            app.state::<crate::albion::Runtime>().0.snapshot(),
-            (None, "unknown"),
-        ),
+        _ => (None, "unknown"),
     };
     let mut info = from_snapshot(service_id, name, &snapshot, installed);
     // 本进程维护 map 里的租约同样算忙：维护期间如实报 `maintenance`，不伪装成普通运行中。
-    let maintenance = app.state::<MaintenanceLock>().held(service_id);
+    let maintenance = core.maintenance.held(service_id);
     info.busy = info.busy || maintenance;
     if maintenance {
         info.update_state = "maintenance".to_string();
     } else if service_id == "dsh-win" {
         // 受管 state 未知 / 损坏时原样 Err：绝不把它标成受管安装的成功状态。
-        let data = crate::service_updates::data_directory(app)?;
+        let data = crate::service_updates::data_directory(core)?;
         info.update_state = match crate::service_install::read_state(&data)?.active {
             Some(_) => "managed".to_string(),
             None => "external".to_string(),
@@ -370,17 +347,10 @@ pub fn detect(app: &tauri::AppHandle, service_id: &str) -> Result<ServiceInfo, S
     Ok(info)
 }
 
-fn runtime_busy(app: &tauri::AppHandle, service_id: &str) -> bool {
-    match service_id {
-        "codex-win" => snapshot_busy(&app.state::<Arc<crate::codex::Runtime>>().snapshot()),
-        "hermes-win" => snapshot_busy(&app.state::<Arc<crate::hermes::Runtime>>().snapshot()),
-        "dsh-win" => snapshot_busy(&app.state::<Arc<crate::dsh::Runtime>>().snapshot()),
-        "claude-win" => snapshot_busy(&app.state::<Arc<crate::claude::Runtime>>().snapshot()),
-        "albion-wsl" => snapshot_busy(&app.state::<crate::albion::Runtime>().0.snapshot()),
-        "opencode-win" => snapshot_busy(&app.state::<crate::opencode::Runtime>().0.snapshot()),
-        "antigravity-win" => snapshot_busy(&app.state::<crate::antigravity::Runtime>().0.snapshot()),
-        _ => false,
-    }
+fn runtime_busy(core: &crate::core::Core, service_id: &str) -> bool {
+    core.runtime_snapshot(service_id)
+        .as_ref()
+        .is_some_and(snapshot_busy)
 }
 
 /// Takes the maintenance lock for one service.
@@ -399,14 +369,13 @@ fn runtime_busy(app: &tauri::AppHandle, service_id: &str) -> bool {
 /// privateRun，好让本 app 停掉自己的私聊会话），整服务重启走 `acquire(..., "restart")`。
 /// 命令层的 handle / UI 接线留到下一批。
 pub fn acquire<'a>(
-    app: &tauri::AppHandle,
-    lock: &'a MaintenanceLock,
+    core: &'a crate::core::Core,
     service_id: &str,
     operation: &str,
 ) -> Result<LockGuard<'a>, String> {
     ensure_managed(service_id)?;
-    let mut guard = lock.register(service_id, operation, false)?;
-    let store = app.state::<crate::AppState>().store.clone();
+    let mut guard = core.maintenance.register(service_id, operation, false)?;
+    let store = core.store.clone();
     {
         // store 中毒说明维护标记可能只写了一半：宁可拒绝进入维护，也不继续用它。
         let mut store_guard = store
@@ -421,7 +390,7 @@ pub fn acquire<'a>(
     // 标记成功写入后 guard 才接管 store，`Drop` 才会负责清理它。
     guard.store = Some(store);
     // 主脑派的活也是成员会话里的运行，这里一并挡住。
-    if runtime_busy(app, service_id) {
+    if runtime_busy(core, service_id) {
         return Err("运行中，先等待或停止".to_string());
     }
     Ok(guard)
@@ -443,14 +412,13 @@ pub fn acquire<'a>(
 /// 第 (4) 步命中 busy 也返回 Err，`Drop` 会先清掉本次自己的标记再释放维护 map。
 /// 三个 `disconnect_*` 与 `albion::disconnect_albion` 已接到这里。
 pub fn acquire_shutdown<'a>(
-    app: &tauri::AppHandle,
-    lock: &'a MaintenanceLock,
+    core: &'a crate::core::Core,
     service_id: &str,
 ) -> Result<LockGuard<'a>, String> {
     ensure_managed(service_id)?;
     // 维护 map 已有同 service 的 connect / restart 时，这里就会拒绝。
-    let mut guard = lock.register(service_id, "disconnect", false)?;
-    let store = app.state::<crate::AppState>().store.clone();
+    let mut guard = core.maintenance.register(service_id, "disconnect", false)?;
+    let store = core.store.clone();
     {
         // store 中毒说明标记可能只写了一半：宁可拒绝断开，也不带着半截状态继续。
         let mut store_guard = store
@@ -508,16 +476,16 @@ pub async fn check_service_update(
     app: tauri::AppHandle,
     service_id: String,
 ) -> Result<CheckResult, String> {
+    let core = app.state::<Arc<crate::core::Core>>().inner().clone();
     tauri::async_runtime::spawn_blocking(move || {
-        let lock = app.state::<MaintenanceLock>();
-        let _guard = acquire(&app, lock.inner(), &service_id, "check")?;
-        let info = detect(&app, &service_id)?;
+        let _guard = acquire(&core, &service_id, "check")?;
+        let info = detect(&core, &service_id)?;
         // DSH / Codex 从 npm 安装并使用隔离槽；Hermes 是从源码构建的桌面端，走自己的更新通道。
         // Hermes 的更新按钮交接给它自己的更新通道（见 service_updates::check_hermes 的说明）。
         let (latest_version, update_available, check_source, note, installed_override) =
             match service_id.as_str() {
                 "dsh-win" => {
-                    let data = crate::service_updates::data_directory(&app)?;
+                    let data = crate::service_updates::data_directory(&core)?;
                     let (metadata, latest_is_newer) = crate::service_updates::check_release(
                         &data,
                         crate::service_updates::EXPECTED_PACKAGE,
@@ -532,7 +500,7 @@ pub async fn check_service_update(
                     )
                 }
                 "codex-win" => {
-                    let data = crate::service_updates::data_directory(&app)?;
+                    let data = crate::service_updates::data_directory(&core)?;
                     let (metadata, latest_is_newer) = crate::service_updates::check_release(
                         &data,
                         crate::service_updates::CODEX_PACKAGE,
@@ -612,13 +580,13 @@ pub async fn prepare_service_update(
     app: tauri::AppHandle,
     service_id: String,
 ) -> Result<PlanResult, String> {
+    let core = app.state::<Arc<crate::core::Core>>().inner().clone();
     tauri::async_runtime::spawn_blocking(move || {
-        let lock = app.state::<MaintenanceLock>();
         // 整个准备任务都由这一份 prepare 租约覆盖，成功后到这里才释放。
-        let _guard = acquire(&app, lock.inner(), &service_id, "prepare")?;
+        let _guard = acquire(&core, &service_id, "prepare")?;
         if let Some(layout) = crate::service_install::layout_for(&service_id) {
             // 真实准备：隔离安装候选 + 完整指纹 + 该成员的原生预检 + 持久计划。
-            let data = crate::service_updates::data_directory(&app)?;
+            let data = crate::service_updates::data_directory(&core)?;
             let plan = crate::service_updates::prepare_member(&data, &layout)?;
             return Ok(PlanResult {
                 service_id,
@@ -674,7 +642,8 @@ pub fn service_update_status(
             rollback_available: false,
         });
     };
-    let data = crate::service_updates::data_directory(&app)?;
+    let core = app.state::<Arc<crate::core::Core>>();
+    let data = crate::service_updates::data_directory(&core)?;
     managed_update_status(&data, &layout, &service_id)
 }
 
@@ -758,13 +727,12 @@ fn managed_update_status(
 /// 已经在手）才释放。连接失败就把运行时给出的真实错误原样返回，不假报成功。
 /// 已由已注册的 `restart_service` 命令在阻塞线程上调用。
 fn restart_blocking(
-    app: tauri::AppHandle,
-    service_id: String,
+    core: &crate::core::Core,
+    service_id: &str,
     update: Option<&str>,
 ) -> Result<crate::codex::RuntimeSnapshot, String> {
-    let lock = app.state::<MaintenanceLock>();
     // `acquire` 会写 store 标记并挡 project / group / private；未知 id 也在这里被拒。
-    let _guard = acquire(&app, lock.inner(), &service_id, "restart")?;
+    let _guard = acquire(core, service_id, "restart")?;
     // 停掉后（exe 不再被占用）跑成员自己的更新命令；更新失败也先重新接上，再报错。
     macro_rules! cycle {
         ($runtime:expr) => {{
@@ -775,15 +743,15 @@ fn restart_blocking(
             $runtime.snapshot()
         }};
     }
-    let snapshot = match service_id.as_str() {
-        "codex-win" => cycle!(app.state::<Arc<crate::codex::Runtime>>()),
-        "hermes-win" => cycle!(app.state::<Arc<crate::hermes::Runtime>>()),
-        "dsh-win" => cycle!(app.state::<Arc<crate::dsh::Runtime>>()),
-        "claude-win" => cycle!(app.state::<Arc<crate::claude::Runtime>>()),
-        "opencode-win" => cycle!(app.state::<crate::opencode::Runtime>().0),
-        "antigravity-win" => cycle!(app.state::<crate::antigravity::Runtime>().0),
-        // 未知 id 已被上面的 `acquire` 拒掉，这里只剩 albion：runtime 放在 `.0`。
-        _ => cycle!(app.state::<crate::albion::Runtime>().0),
+    let snapshot = match service_id {
+        "codex-win" => cycle!(core.codex),
+        "hermes-win" => cycle!(core.hermes),
+        "dsh-win" => cycle!(core.dsh),
+        "claude-win" => cycle!(core.claude),
+        "opencode-win" => cycle!(core.opencode),
+        "antigravity-win" => cycle!(core.antigravity),
+        // 未知 id 已被上面的 `acquire` 拒掉，这里只剩 albion。
+        _ => cycle!(core.albion),
     };
     Ok(snapshot)
 }
@@ -795,7 +763,8 @@ pub async fn restart_service(
     app: tauri::AppHandle,
     service_id: String,
 ) -> Result<crate::codex::RuntimeSnapshot, String> {
-    tauri::async_runtime::spawn_blocking(move || restart_blocking(app, service_id, None))
+    let core = app.state::<Arc<crate::core::Core>>().inner().clone();
+    tauri::async_runtime::spawn_blocking(move || restart_blocking(&core, &service_id, None))
         .await
         .map_err(|_| "重启任务未正常完成，请重试".to_string())?
 }
@@ -806,14 +775,15 @@ pub async fn refresh_models(
     app: tauri::AppHandle,
     service_id: String,
 ) -> Result<crate::codex::RuntimeSnapshot, String> {
+    let core = app.state::<Arc<crate::core::Core>>().inner().clone();
     tauri::async_runtime::spawn_blocking(move || match service_id.as_str() {
-        "codex-win" => app.state::<Arc<crate::codex::Runtime>>().refresh_models(),
-        "hermes-win" => app.state::<Arc<crate::hermes::Runtime>>().refresh_models(),
-        "dsh-win" => app.state::<Arc<crate::dsh::Runtime>>().refresh_models(),
-        "claude-win" => app.state::<Arc<crate::claude::Runtime>>().refresh_models(),
-        "opencode-win" => app.state::<crate::opencode::Runtime>().0.refresh_models(),
-        "antigravity-win" => app.state::<crate::antigravity::Runtime>().0.refresh_models(),
-        "albion-wsl" => app.state::<crate::albion::Runtime>().0.refresh_models(),
+        "codex-win" => core.codex.refresh_models(),
+        "hermes-win" => core.hermes.refresh_models(),
+        "dsh-win" => core.dsh.refresh_models(),
+        "claude-win" => core.claude.refresh_models(),
+        "opencode-win" => core.opencode.refresh_models(),
+        "antigravity-win" => core.antigravity.refresh_models(),
+        "albion-wsl" => core.albion.refresh_models(),
         _ => Err("未知的成员".to_string()),
     })
     .await
@@ -825,11 +795,11 @@ pub async fn refresh_models(
 /// DSH / Codex 有新版就走受管的隔离安装 + 切换（可回退）；Claude / OpenCode / Antigravity / Hermes
 /// 停掉运行时后跑它们自己的更新命令；最后都重新连接，用上新版本。Albion 如实拒绝。
 fn update_blocking(
-    app: tauri::AppHandle,
-    service_id: String,
+    core: &crate::core::Core,
+    service_id: &str,
 ) -> Result<crate::codex::RuntimeSnapshot, String> {
-    let Some(layout) = crate::service_install::layout_for(&service_id) else {
-        let command = match service_id.as_str() {
+    let Some(layout) = crate::service_install::layout_for(service_id) else {
+        let command = match service_id {
             "claude-win" => "claude update".to_string(),
             "opencode-win" => "opencode upgrade".to_string(),
             "antigravity-win" => "agy update".to_string(),
@@ -839,15 +809,14 @@ fn update_blocking(
                 .filter(|exe| exe.is_file())
                 .map(|exe| format!("& '{}' update", exe.display().to_string().replace('\'', "''")))
                 .unwrap_or_else(|| "hermes update".to_string()),
-            _ => return Err(update_blocker(&service_id)?.to_string()),
+            _ => return Err(update_blocker(service_id)?.to_string()),
         };
-        return restart_blocking(app, service_id, Some(&command));
+        return restart_blocking(core, service_id, Some(&command));
     };
     let plan = {
-        let lock = app.state::<MaintenanceLock>();
-        let _guard = acquire(&app, lock.inner(), &service_id, "prepare")?;
-        let data = crate::service_updates::data_directory(&app)?;
-        let info = detect(&app, &service_id)?;
+        let _guard = acquire(core, service_id, "prepare")?;
+        let data = crate::service_updates::data_directory(core)?;
+        let info = detect(core, service_id)?;
         let (_, newer) = crate::service_updates::check_release(
             &data,
             layout.package,
@@ -859,9 +828,9 @@ fn update_blocking(
         }
     };
     if let Some(plan) = plan {
-        crate::service_apply::apply_member(&app, &layout, &plan.id)?;
+        crate::service_apply::apply_member(core, &layout, &plan.id)?;
     }
-    restart_blocking(app, service_id, None)
+    restart_blocking(core, service_id, None)
 }
 
 #[tauri::command]
@@ -869,7 +838,8 @@ pub async fn update_service(
     app: tauri::AppHandle,
     service_id: String,
 ) -> Result<crate::codex::RuntimeSnapshot, String> {
-    tauri::async_runtime::spawn_blocking(move || update_blocking(app, service_id))
+    let core = app.state::<Arc<crate::core::Core>>().inner().clone();
+    tauri::async_runtime::spawn_blocking(move || update_blocking(&core, &service_id))
         .await
         .map_err(|_| "更新任务未正常完成，请重试".to_string())?
 }
@@ -890,8 +860,9 @@ pub async fn apply_service_update(
     let Some(layout) = crate::service_install::layout_for(&service_id) else {
         return Err(update_blocker(&service_id)?.to_string());
     };
+    let core = app.state::<Arc<crate::core::Core>>().inner().clone();
     tauri::async_runtime::spawn_blocking(move || {
-        crate::service_apply::apply_member(&app, &layout, &plan_id)
+        crate::service_apply::apply_member(&core, &layout, &plan_id)
     })
     .await
     .map_err(|_| "更新任务未正常完成，请重试".to_string())?
@@ -911,8 +882,9 @@ pub async fn rollback_service_update(
     let Some(layout) = crate::service_install::layout_for(&service_id) else {
         return Err(update_blocker(&service_id)?.to_string());
     };
+    let core = app.state::<Arc<crate::core::Core>>().inner().clone();
     tauri::async_runtime::spawn_blocking(move || {
-        crate::service_apply::rollback_member(&app, &layout)
+        crate::service_apply::rollback_member(&core, &layout)
     })
     .await
     .map_err(|_| "回滚任务未正常完成，请重试".to_string())?
@@ -920,9 +892,10 @@ pub async fn rollback_service_update(
 
 #[tauri::command]
 pub fn service_inventory(app: tauri::AppHandle) -> Vec<ServiceInfo> {
+    let core = app.state::<Arc<crate::core::Core>>();
     MANAGED
         .iter()
-        .filter_map(|(id, _)| detect(&app, id).ok())
+        .filter_map(|(id, _)| detect(&core, id).ok())
         .collect()
 }
 

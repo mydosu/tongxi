@@ -9,6 +9,7 @@ use rusqlite::{params, Connection, OptionalExtension, Transaction};
 use serde::Serialize;
 use serde_json::{json, Value};
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use uuid::Uuid;
@@ -454,13 +455,35 @@ fn post(connection: &Connection, room: &str, content: &str) {
 
 // ---------- 主程序这一侧：到点的待机 ----------
 
-pub fn start(events: Arc<crate::events::EventBus>, store: Arc<Mutex<Store>>) {
-    std::thread::spawn(move || loop {
-        for room in tick(&store) {
-            events.emit("brain-state", &room);
+pub(crate) fn sleep_until_shutdown(shutdown: &AtomicBool, duration: Duration) -> bool {
+    let deadline = Instant::now() + duration;
+    while !shutdown.load(Ordering::SeqCst) {
+        let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+            return false;
+        };
+        if remaining.is_zero() {
+            return false;
         }
-        std::thread::sleep(Duration::from_secs(15));
-    });
+        std::thread::sleep(remaining.min(Duration::from_millis(100)));
+    }
+    true
+}
+
+pub fn start(
+    events: Arc<crate::events::EventBus>,
+    store: Arc<Mutex<Store>>,
+    shutdown: Arc<AtomicBool>,
+) -> std::thread::JoinHandle<()> {
+    std::thread::spawn(move || {
+        while !shutdown.load(Ordering::SeqCst) {
+            for room in tick(&store) {
+                events.emit("brain-state", &room);
+            }
+            if sleep_until_shutdown(&shutdown, Duration::from_secs(15)) {
+                break;
+            }
+        }
+    })
 }
 
 /// 跑一遍到点的待机，返回有变化的项目群。跑 check 时不占着数据库锁。
