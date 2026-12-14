@@ -5,6 +5,7 @@
 //!                       [--veil 0-100] [--open 会话id] [--scroll-to 条号] [--autoscroll] [--switch-test]
 #![windows_subsystem = "windows"]
 
+#[allow(dead_code)] mod motion;
 mod attachments;
 mod backdrop;
 mod brain_jobs;
