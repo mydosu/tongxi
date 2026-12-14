@@ -2,6 +2,8 @@
 
 mod folder_picker;
 mod quota;
+#[cfg_attr(not(test), allow(dead_code))] // S6 网关切入前，dispatch/ENTRIES 仅在单测中被调用
+mod commands;
 mod core;
 mod events;
 mod shell;
@@ -59,13 +61,13 @@ mod service_updates;
 mod services;
 mod store;
 
-use serde::Serialize;
 use std::sync::{Arc, Mutex};
 use store::{Agent, Conversation, ConversationDetail, Message, Store};
 use tauri::{Manager, State};
 
 pub(crate) struct AppState {
     pub(crate) store: Arc<Mutex<Store>>,
+    pub(crate) core: Arc<core::Core>,
     directory: std::path::PathBuf,
 }
 
@@ -90,8 +92,8 @@ async fn set_hud_enabled(
     state: State<'_, AppState>,
     enabled: bool,
 ) -> Result<bool, String> {
-    let _ = &state;
-    app.state::<Arc<core::Core>>().shell.set_hud_enabled(enabled)
+    let _ = app;
+    commands::desktop::set_hud_enabled(&state.core, enabled)
 }
 
 #[tauri::command]
@@ -215,7 +217,7 @@ fn cancel_claude_run(
 
 #[tauri::command]
 fn codex_status(runtime: State<'_, Arc<codex::Runtime>>) -> codex::RuntimeSnapshot {
-    runtime.snapshot()
+    commands::runtimes::codex_status_of(&runtime)
 }
 
 #[tauri::command]
@@ -336,12 +338,9 @@ async fn connect_codex(
     runtime: State<'_, Arc<codex::Runtime>>,
     lock: State<'_, services::MaintenanceLock>,
 ) -> Result<codex::RuntimeSnapshot, String> {
-    let _ = &lock;
-    let core = app.state::<Arc<core::Core>>();
-    // 连接维护互斥：guard 覆盖整个 spawn_blocking 连接过程，与维护/重启串行。
-    let _guard = services::acquire(&core, "codex-win", "connect")?;
-    let runtime = runtime.inner().clone();
-    tauri::async_runtime::spawn_blocking(move || runtime.connect())
+    let _ = (&runtime, &lock);
+    let core = app.state::<Arc<core::Core>>().inner().clone();
+    tauri::async_runtime::spawn_blocking(move || commands::runtimes::connect_codex(&core))
         .await
         .map_err(|_| "连接任务异常".to_string())?
 }
@@ -591,10 +590,7 @@ fn set_session_cwd(
     agent_id: String,
     cwd: Option<String>,
 ) -> Result<store::ConversationDetail, String> {
-    with_store(&state, |store| {
-        store.set_session_cwd(&conversation_id, &agent_id, cwd.as_deref())?;
-        store.detail(&conversation_id)
-    })
+    commands::runtimes::set_session_cwd(&state.core, &conversation_id, &agent_id, cwd.as_deref())
 }
 
 /// 主动收回：结束 CLI 窗口，会话回到同席。
@@ -668,7 +664,7 @@ fn list_conversations(
     search: String,
     archived: bool,
 ) -> Result<Vec<Conversation>, String> {
-    with_store(&state, |store| store.list(&search, archived))
+    commands::chat::list_conversations(&state.core, &search, archived)
 }
 #[tauri::command]
 fn set_conversation_order(state: State<'_, AppState>, ids: Vec<String>) -> Result<(), String> {
@@ -869,9 +865,8 @@ async fn brain_overview(state: State<'_, AppState>, conversation_id: String) -> 
 }
 #[tauri::command]
 fn stop_brain_job(app: tauri::AppHandle, state: State<'_, AppState>, conversation_id: String, job_id: String) -> Result<(), String> {
-    with_store(&state, |store| store.stop_brain_job(&conversation_id, &job_id))?;
-    app.state::<Arc<events::EventBus>>().emit("brain-state", &conversation_id);
-    Ok(())
+    let _ = app;
+    commands::chat::stop_brain_job(&state.core, &conversation_id, &job_id)
 }
 /// 用户在派活页停掉一件项目之间的需求（发起方、做事方都能停）。
 #[tauri::command]
@@ -986,28 +981,10 @@ fn save_local_message(
     })
 }
 
-#[derive(Serialize)]
-struct AppInfo {
-    version: String,
-    milestone: u32,
-    database_path: String,
-    /// Ctrl+Shift+H 是否真的在系统里注册成功（问插件，不问自己）。
-    hud_shortcut: bool,
-    /// 启动时是否自动扫描并接入本机成员；`AGENT_HUB_AUTOCONNECT=0` 关掉（自动化测试用）。
-    autoconnect: bool,
-}
-
 #[tauri::command]
-fn app_info(app: tauri::AppHandle, state: State<'_, AppState>) -> Result<AppInfo, String> {
-    with_store(&state, |store| {
-        Ok(AppInfo {
-            version: env!("CARGO_PKG_VERSION").into(),
-            milestone: 7,
-            database_path: store.path.to_string_lossy().into(),
-            hud_shortcut: app.state::<Arc<core::Core>>().shell.hud_shortcut_registered(),
-            autoconnect: std::env::var("AGENT_HUB_AUTOCONNECT").map_or(true, |value| value != "0"),
-        })
-    })
+fn app_info(app: tauri::AppHandle, state: State<'_, AppState>) -> Result<commands::desktop::AppInfo, String> {
+    let _ = app;
+    commands::desktop::app_info(&state.core)
 }
 
 /// 只读列出某个成员自己的历史会话（各家原生实现）。
@@ -1206,6 +1183,7 @@ fn main() {
             app.manage((*core.maintenance).clone());
             app.manage(AppState {
                 store: core.store.clone(),
+                core: core.clone(),
                 directory: core.directory.clone(),
             });
             // 热键被别的程序占用只记日志，不让应用起不来；能注册时行为和以前一致。

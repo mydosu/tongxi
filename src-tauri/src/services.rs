@@ -726,7 +726,7 @@ fn managed_update_status(
 /// 也不动系统服务。严格租约在 stop + connect 全程持有，`_guard` 到函数结束（快照
 /// 已经在手）才释放。连接失败就把运行时给出的真实错误原样返回，不假报成功。
 /// 已由已注册的 `restart_service` 命令在阻塞线程上调用。
-fn restart_blocking(
+pub(crate) fn restart_blocking(
     core: &crate::core::Core,
     service_id: &str,
     update: Option<&str>,
@@ -764,9 +764,11 @@ pub async fn restart_service(
     service_id: String,
 ) -> Result<crate::codex::RuntimeSnapshot, String> {
     let core = app.state::<Arc<crate::core::Core>>().inner().clone();
-    tauri::async_runtime::spawn_blocking(move || restart_blocking(&core, &service_id, None))
-        .await
-        .map_err(|_| "重启任务未正常完成，请重试".to_string())?
+    tauri::async_runtime::spawn_blocking(move || {
+        crate::commands::services::restart_service(&core, &service_id)
+    })
+    .await
+    .map_err(|_| "重启任务未正常完成，请重试".to_string())?
 }
 
 /// 「刷新模型」：不重启、不占维护租约，只让运行时把模型目录重读一遍；正在跑的对话不受影响。
@@ -890,13 +892,17 @@ pub async fn rollback_service_update(
     .map_err(|_| "回滚任务未正常完成，请重试".to_string())?
 }
 
+pub(crate) fn inventory(core: &crate::core::Core) -> Vec<ServiceInfo> {
+    MANAGED
+        .iter()
+        .filter_map(|(id, _)| detect(core, id).ok())
+        .collect()
+}
+
 #[tauri::command]
 pub fn service_inventory(app: tauri::AppHandle) -> Vec<ServiceInfo> {
     let core = app.state::<Arc<crate::core::Core>>();
-    MANAGED
-        .iter()
-        .filter_map(|(id, _)| detect(&core, id).ok())
-        .collect()
+    crate::commands::services::service_inventory(&core)
 }
 
 /// Header of the public development digest.
