@@ -249,9 +249,10 @@ impl Hub {
         let names: HashMap<String, String> = entries.iter().map(|e| (e.author.clone(), self.member_name(&e.author))).collect();
         let mut questions: HashMap<String, Vec<ChatQuestion>> = HashMap::new();
         if let Some(r) = self.room.as_ref() { for q in r.detail.chat_questions.iter() { questions.entry(q.message_id.clone()).or_default().push(q.clone()); } }
+        let arrive = crate::chat::arrive_frames(self, &chat, entries.iter().map(|e| e.id.as_str()));
         let (total, empty) = (entries.len(), entries.is_empty());
         let ec = Rc::new(EntryCx { names, shared: self.shared.clone(), hub: cx.weak_entity(), btn: self.btn, btn_soft: self.btn_soft, thumbs: self.thumbs.clone(), chat: chat.clone(), questions, total });
-        let list = MessageScroller::new("transcript", self.scroller.clone(), move |ix, _, cx| entry(&entries[ix], ix, &ec, cx))
+        let list = MessageScroller::new("transcript", self.scroller.clone(), move |ix, _, cx| crate::chat::arrive_wrap(entry(&entries[ix], ix, &ec, cx), arrive.get(&entries[ix].id)))
             .with_jump_button_label("回到最新 ↓").flex_1().min_h_0();
         let welcome = div().flex_1().min_h_0().flex().flex_col().items_center().justify_center().gap(px(10.))
             .child(div().text_size(px(18.)).font_weight(FontWeight::SEMIBOLD).text_color(rgb(0x4b5373)).child(format!("与 {name} 一起工作")))
@@ -288,8 +289,8 @@ impl Hub {
         crate::chat::composer_drag_root(div().relative().flex_1().min_w_0().h_full().flex().flex_col().text_color(rgba(INK)), cx)
             .child(header)
             .child(div().flex_1().min_h_0().flex().flex_col().px(px(20.)).pt(px(12.)).pb(px(14.)).child(heading)
-                .child(if empty { welcome.into_any_element() } else { list.into_any_element() }).child(composer))
-            .children(crate::chat::overlays(window, cx))
+                .child(if empty { welcome.into_any_element() } else { crate::chat::scroll_area(list.into_any_element(), cx).into_any_element() }).child(composer))
+            .children(crate::chat::overlays(self, window, cx))
     }
 }
 
