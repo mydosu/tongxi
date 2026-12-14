@@ -1328,7 +1328,9 @@ impl Hub {
                     div()
                         .flex_none()
                         .px(px(16.))
-                        .py(px(12.))
+                        // .panel-footer（theme.css:211）：padding 10px 0 2px，它 sticky 在 .members-body 的 16px 底部内边距里。
+                        .pt(px(10.))
+                        .pb(px(18.))
                         .border_t_1()
                         .border_color(rgba(LINE))
                         .flex()
@@ -1363,7 +1365,9 @@ impl Hub {
                     div()
                         .flex_none()
                         .px(px(16.))
-                        .py(px(12.))
+                        // .panel-footer（theme.css:211）：padding 10px 0 2px，它 sticky 在 .members-body 的 16px 底部内边距里。
+                        .pt(px(10.))
+                        .pb(px(18.))
                         .border_t_1()
                         .border_color(rgba(LINE))
                         .flex()
@@ -1425,7 +1429,9 @@ impl Hub {
                         .w(px(drawer_w))
                         .opacity(drawer_frame.opacity)
                         .rounded(px(18.))
-                        .bg(rgba(0xfafaffe6))
+                        // theme.css:182-184：rgb(250 250 255 / .9) + backdrop-filter: blur(22px)。
+                        // GPUI 这一层没有背景模糊，90% 会把后面的紫钮轮廓透出来（v4 审图 13/14），把那档模糊折算成不透明度：97%。
+                        .bg(rgba(0xfafafff7))
                         .border_1()
                         .border_color(rgba(0xffffffe6))
                         // d2ae647: .members-panel { box-shadow: none; }
@@ -1477,10 +1483,12 @@ impl Hub {
                                 .min_h_0()
                                 .overflow_y_scroll()
                                 .px(px(16.))
-                                .py(px(14.))
+                                .pt(px(14.))
+                                .pb(px(16.))
                                 .flex()
                                 .flex_col()
-                                .gap(px(12.))
+                                // .members-body（theme.css:190）：padding 14px 16px 16px、gap 14px。
+                                .gap(px(14.))
                                 .child(body),
                         )
                         .children(footer),
