@@ -160,16 +160,6 @@ pub(crate) fn export(core: &crate::core::Core) -> Result<String, String> {
     Ok(path.to_string_lossy().into_owned())
 }
 
-/// 写到「下载」文件夹并在资源管理器里选中它；返回文件路径。不含会话内容，只有失败原因这类元信息。
-#[tauri::command]
-pub async fn export_diagnostics(app: tauri::AppHandle) -> Result<String, String> {
-    use tauri::Manager;
-    let core = app.state::<std::sync::Arc<crate::core::Core>>().inner().clone();
-    tauri::async_runtime::spawn_blocking(move || crate::commands::desktop::export_diagnostics(&core))
-        .await
-        .map_err(|_| "导出诊断异常".to_string())?
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

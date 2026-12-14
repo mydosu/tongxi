@@ -10,7 +10,6 @@ use std::sync::{
     Arc, Mutex,
 };
 use std::time::{Duration, Instant};
-use tauri::State;
 
 type Result<T> = std::result::Result<T, String>;
 
@@ -280,36 +279,4 @@ impl Runtime {
     pub fn stop(&self) {
         self.shutting_down.store(true, Ordering::SeqCst);
     }
-}
-
-#[tauri::command]
-pub fn discussion_status(runtime: State<'_, Arc<Runtime>>) -> Result<Option<Discussion>> {
-    crate::commands::projects::discussion_status_of(&runtime)
-}
-#[tauri::command]
-pub fn start_discussion(
-    runtime: State<'_, Arc<Runtime>>,
-    conversation_id: String,
-    message_id: String,
-    content: String,
-    participants: Vec<String>,
-    rounds: u32,
-) -> Result<Discussion> {
-    crate::commands::projects::start_discussion_of(
-        &runtime,
-        &conversation_id,
-        &message_id,
-        &content,
-        &participants,
-        rounds,
-    )
-}
-#[tauri::command]
-pub async fn cancel_discussion(runtime: State<'_, Arc<Runtime>>, id: String) -> Result<Discussion> {
-    let runtime = runtime.inner().clone();
-    tauri::async_runtime::spawn_blocking(move || {
-        crate::commands::projects::cancel_discussion_of(&runtime, &id)
-    })
-    .await
-    .map_err(|_| "停止讨论任务异常".to_string())?
 }

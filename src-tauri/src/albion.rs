@@ -11,7 +11,6 @@ use crate::models::ModelOption;
 use crate::store::{RunRecord, Store};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
-use tauri::{Manager, State};
 
 const ID: &str = "albion-wsl";
 const STATE_EVENT: &str = "albion-state";
@@ -324,70 +323,4 @@ impl Brain {
         self.emit();
         Ok(self.snapshot())
     }
-}
-
-/// 状态身份保持 `.0`：`services.rs` 等处按这个字段取运行时。
-pub struct Runtime(pub Arc<Brain>);
-impl Runtime {
-    pub fn new(events: Arc<crate::events::EventBus>, store: Arc<Mutex<Store>>, directory: PathBuf) -> Self {
-        Self(Arc::new(Brain::new(events, store, directory)))
-    }
-}
-
-#[tauri::command]
-pub fn albion_status(runtime: State<'_, Runtime>) -> RuntimeSnapshot {
-    crate::commands::services::albion_status_of(&runtime.0)
-}
-#[tauri::command]
-pub async fn connect_albion(
-    app: tauri::AppHandle,
-    runtime: State<'_, Runtime>,
-    lock: State<'_, crate::services::MaintenanceLock>,
-) -> Result<RuntimeSnapshot, String> {
-    let _ = &lock;
-    let core = app.state::<Arc<crate::core::Core>>().inner().clone();
-    let inner = runtime.0.clone();
-    // 维护租约由 commands::services 在阻塞线程里取，覆盖整个连接过程。
-    tauri::async_runtime::spawn_blocking(move || {
-        crate::commands::services::connect_albion_of(&core, &inner)
-    })
-    .await
-    .map_err(|_| "阿尔比恩连接任务异常".to_string())?
-}
-#[tauri::command]
-pub async fn disconnect_albion(
-    app: tauri::AppHandle,
-    runtime: State<'_, Runtime>,
-    lock: State<'_, crate::services::MaintenanceLock>,
-) -> Result<RuntimeSnapshot, String> {
-    let _ = &lock;
-    let core = app.state::<Arc<crate::core::Core>>().inner().clone();
-    let inner = runtime.0.clone();
-    // shutdown 标记与 stop 都在 commands::services 里，租约覆盖整个停止过程。
-    tauri::async_runtime::spawn_blocking(move || {
-        crate::commands::services::disconnect_albion_of(&core, &inner)
-    })
-    .await
-    .map_err(|_| "阿尔比恩停止任务异常".to_string())?
-}
-#[tauri::command]
-pub fn send_albion_message(
-    runtime: State<'_, Runtime>,
-    conversation_id: String,
-    message_id: String,
-    content: String,
-) -> Result<RunRecord, String> {
-    crate::commands::services::send_albion_message_of(
-        &runtime.0,
-        &conversation_id,
-        &message_id,
-        &content,
-    )
-}
-#[tauri::command]
-pub fn cancel_albion_run(
-    runtime: State<'_, Runtime>,
-    conversation_id: String,
-) -> Result<RuntimeSnapshot, String> {
-    crate::commands::services::cancel_albion_run_of(&runtime.0, &conversation_id)
 }

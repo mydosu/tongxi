@@ -5,7 +5,6 @@ use serde::Serialize;
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
-use tauri::Manager;
 
 /// Managed services, in the order the inventory reports them.
 const MANAGED: [(&str, &str); 7] = [
@@ -462,46 +461,6 @@ pub(crate) fn claude_auto_updated(running: Option<&str>, installed: Option<&str>
     Some(running? != installed?)
 }
 
-/// 更新检查的薄壳：维护租约与远程核对都在阻塞线程上的
-/// `crate::commands::services::check_service_update` 里完成。
-#[tauri::command]
-pub async fn check_service_update(
-    app: tauri::AppHandle,
-    service_id: String,
-) -> Result<CheckResult, String> {
-    let core = app.state::<Arc<crate::core::Core>>().inner().clone();
-    tauri::async_runtime::spawn_blocking(move || {
-        crate::commands::services::check_service_update(&core, &service_id)
-    })
-    .await
-    .map_err(|_| "检查任务未正常完成，请重试".to_string())?
-}
-
-/// 更新准备的薄壳：整段 prepare 租约都在阻塞线程上的
-/// `crate::commands::services::prepare_service_update` 里完成。
-#[tauri::command]
-pub async fn prepare_service_update(
-    app: tauri::AppHandle,
-    service_id: String,
-) -> Result<PlanResult, String> {
-    let core = app.state::<Arc<crate::core::Core>>().inner().clone();
-    tauri::async_runtime::spawn_blocking(move || {
-        crate::commands::services::prepare_service_update(&core, &service_id)
-    })
-    .await
-    .map_err(|_| "准备任务未正常完成，请重试".to_string())?
-}
-
-/// 受管更新状态的薄壳：只读安装槽与计划目录，逻辑在 `commands::services`。
-#[tauri::command]
-pub fn service_update_status(
-    app: tauri::AppHandle,
-    service_id: String,
-) -> Result<UpdateStatus, String> {
-    let core = app.state::<Arc<crate::core::Core>>();
-    crate::commands::services::service_update_status(&core, &service_id)
-}
-
 /// 阻塞线程里做的整服务重启：停掉本 app 自己持有的运行时，再重新连接。
 ///
 /// 只碰本进程 own 的 runtime（Codex / Hermes / DSH / Albion）不杀外部 gateway，
@@ -538,89 +497,11 @@ pub(crate) fn restart_blocking(
     Ok(snapshot)
 }
 
-/// 维护门禁内的整服务重启，工作放在阻塞线程上，避免卡住 async 命令。
-/// 失败时返回真实的连接错误；已在 `main.rs` 的 invoke handler 注册，服务页重启按钮调用。
-#[tauri::command]
-pub async fn restart_service(
-    app: tauri::AppHandle,
-    service_id: String,
-) -> Result<crate::codex::RuntimeSnapshot, String> {
-    let core = app.state::<Arc<crate::core::Core>>().inner().clone();
-    tauri::async_runtime::spawn_blocking(move || {
-        crate::commands::services::restart_service(&core, &service_id)
-    })
-    .await
-    .map_err(|_| "重启任务未正常完成，请重试".to_string())?
-}
-
-/// 「刷新模型」的薄壳：重读模型目录在阻塞线程上做。
-#[tauri::command]
-pub async fn refresh_models(
-    app: tauri::AppHandle,
-    service_id: String,
-) -> Result<crate::codex::RuntimeSnapshot, String> {
-    let core = app.state::<Arc<crate::core::Core>>().inner().clone();
-    tauri::async_runtime::spawn_blocking(move || {
-        crate::commands::services::refresh_models(&core, &service_id)
-    })
-    .await
-    .map_err(|_| "刷新模型的任务未正常完成，请重试".to_string())?
-}
-
-/// 一键更新的薄壳：受管切换与重启都在阻塞线程上做。
-#[tauri::command]
-pub async fn update_service(
-    app: tauri::AppHandle,
-    service_id: String,
-) -> Result<crate::codex::RuntimeSnapshot, String> {
-    let core = app.state::<Arc<crate::core::Core>>().inner().clone();
-    tauri::async_runtime::spawn_blocking(move || {
-        crate::commands::services::update_service(&core, &service_id)
-    })
-    .await
-    .map_err(|_| "更新任务未正常完成，请重试".to_string())?
-}
-
-/// 切换候选的薄壳：只有拥有受管 Layout 的成员可启用，逻辑在 `commands::services`。
-#[tauri::command]
-pub async fn apply_service_update(
-    app: tauri::AppHandle,
-    service_id: String,
-    plan_id: String,
-) -> Result<crate::codex::RuntimeSnapshot, String> {
-    let core = app.state::<Arc<crate::core::Core>>().inner().clone();
-    tauri::async_runtime::spawn_blocking(move || {
-        crate::commands::services::apply_service_update(&core, &service_id, &plan_id)
-    })
-    .await
-    .map_err(|_| "更新任务未正常完成，请重试".to_string())?
-}
-
-/// 回滚的薄壳：只有拥有受管 Layout 的成员可回滚，逻辑在 `commands::services`。
-#[tauri::command]
-pub async fn rollback_service_update(
-    app: tauri::AppHandle,
-    service_id: String,
-) -> Result<crate::codex::RuntimeSnapshot, String> {
-    let core = app.state::<Arc<crate::core::Core>>().inner().clone();
-    tauri::async_runtime::spawn_blocking(move || {
-        crate::commands::services::rollback_service_update(&core, &service_id)
-    })
-    .await
-    .map_err(|_| "回滚任务未正常完成，请重试".to_string())?
-}
-
 pub(crate) fn inventory(core: &crate::core::Core) -> Vec<ServiceInfo> {
     MANAGED
         .iter()
         .filter_map(|(id, _)| detect(core, id).ok())
         .collect()
-}
-
-#[tauri::command]
-pub fn service_inventory(app: tauri::AppHandle) -> Vec<ServiceInfo> {
-    let core = app.state::<Arc<crate::core::Core>>();
-    crate::commands::services::service_inventory(&core)
 }
 
 /// Header of the public development digest.

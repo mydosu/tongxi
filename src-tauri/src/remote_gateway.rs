@@ -20,7 +20,6 @@ use std::sync::mpsc::{sync_channel, RecvTimeoutError, SyncSender};
 use std::sync::{Arc, Mutex, Weak};
 use std::thread::JoinHandle;
 use std::time::Duration;
-use tauri::{AppHandle, Manager, State};
 use tiny_http::{Header, Method, Request, Response, Server};
 
 const PORT: u16 = 47680;
@@ -683,33 +682,6 @@ pub fn init(core: &Arc<Core>, assets: Arc<dyn AssetProvider>) -> Result<Gateway,
         gateway.start();
     }
     Ok(gateway)
-}
-
-#[tauri::command]
-pub fn remote_gateway_status(app: AppHandle, gateway: State<'_, Gateway>) -> GatewayStatus {
-    let _ = &gateway;
-    crate::commands::desktop::remote_gateway_status(&app.state::<Arc<Core>>())
-        .unwrap_or_else(|_| gateway.status())
-}
-
-#[tauri::command]
-pub fn set_remote_gateway(
-    app: AppHandle,
-    gateway: State<'_, Gateway>,
-    enabled: bool,
-) -> Result<GatewayStatus, String> {
-    let _ = gateway;
-    crate::commands::desktop::set_remote_gateway(&app.state::<Arc<Core>>(), enabled)
-}
-
-/// 换新 token：旧的立即失效（每个请求都读当前 token），等于吊销。
-#[tauri::command]
-pub fn reset_remote_gateway_token(
-    app: AppHandle,
-    gateway: State<'_, Gateway>,
-) -> Result<GatewayStatus, String> {
-    let _ = gateway;
-    crate::commands::desktop::reset_remote_gateway_token(&app.state::<Arc<Core>>())
 }
 
 #[cfg(test)]

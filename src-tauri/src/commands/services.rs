@@ -1,7 +1,6 @@
 //! 服务巡检/更新/回滚与独立封装成员运行时命令（S4b 主阵地）。
 
 use super::{parse_args, to_json, Access, CommandEntry, DispatchError, EmptyArgs, ExecMode, MAX_BODY};
-use crate::albion;
 use crate::antigravity;
 use crate::codex::RuntimeSnapshot;
 use crate::core::Core;
@@ -11,7 +10,6 @@ use crate::store::RunRecord;
 use serde::Deserialize;
 use serde_json::Value;
 use std::path::Path;
-use std::sync::Arc;
 
 pub const ENTRIES: &[CommandEntry] = &[
     CommandEntry {
@@ -565,36 +563,36 @@ fn dispatch_rollback_service_update(core: &Core, args: Value) -> Result<Value, D
     to_json(rollback_service_update(core, &a.service_id))
 }
 
-pub fn albion_status_of(brain: &albion::Brain) -> RuntimeSnapshot {
-    brain.snapshot()
+pub fn albion_status(core: &Core) -> RuntimeSnapshot {
+    core.albion.snapshot()
 }
 
 fn dispatch_albion_status(core: &Core, args: Value) -> Result<Value, DispatchError> {
     let _: EmptyArgs = parse_args(args)?;
-    to_json(Ok(albion_status_of(&core.albion)))
+    to_json(Ok(albion_status(core)))
 }
 
-pub fn connect_albion_of(core: &Core, brain: &albion::Brain) -> Result<RuntimeSnapshot, String> {
+pub fn connect_albion(core: &Core) -> Result<RuntimeSnapshot, String> {
     // 连接维护互斥：guard 覆盖整个连接过程，与维护/重启串行。
     let _guard = services::acquire(core, "albion-wsl", "connect")?;
-    brain.connect()
+    core.albion.connect()
 }
 
 fn dispatch_connect_albion(core: &Core, args: Value) -> Result<Value, DispatchError> {
     let _: EmptyArgs = parse_args(args)?;
-    to_json(connect_albion_of(core, &core.albion))
+    to_json(connect_albion(core))
 }
 
-pub fn disconnect_albion_of(core: &Core, brain: &albion::Brain) -> Result<RuntimeSnapshot, String> {
+pub fn disconnect_albion(core: &Core) -> Result<RuntimeSnapshot, String> {
     // store 原子 shutdown 标记挡群聊/项目、放行 privateRun；guard 到函数结束才清。
     let _guard = services::acquire_shutdown(core, "albion-wsl")?;
-    brain.stop();
-    Ok(brain.snapshot())
+    core.albion.stop();
+    Ok(core.albion.snapshot())
 }
 
 fn dispatch_disconnect_albion(core: &Core, args: Value) -> Result<Value, DispatchError> {
     let _: EmptyArgs = parse_args(args)?;
-    to_json(disconnect_albion_of(core, &core.albion))
+    to_json(disconnect_albion(core))
 }
 
 #[derive(Deserialize)]
@@ -605,19 +603,19 @@ struct SendMessageArgs {
     content: String,
 }
 
-pub fn send_albion_message_of(
-    brain: &Arc<albion::Brain>,
+pub fn send_albion_message(
+    core: &Core,
     conversation_id: &str,
     message_id: &str,
     content: &str,
 ) -> Result<RunRecord, String> {
-    brain.send(conversation_id, message_id, content)
+    core.albion.send(conversation_id, message_id, content)
 }
 
 fn dispatch_send_albion_message(core: &Core, args: Value) -> Result<Value, DispatchError> {
     let a: SendMessageArgs = parse_args(args)?;
-    to_json(send_albion_message_of(
-        &core.albion,
+    to_json(send_albion_message(
+        core,
         &a.conversation_id,
         &a.message_id,
         &a.content,
@@ -630,150 +628,132 @@ struct ConversationIdArgs {
     conversation_id: String,
 }
 
-pub fn cancel_albion_run_of(
-    brain: &albion::Brain,
-    conversation_id: &str,
-) -> Result<RuntimeSnapshot, String> {
-    brain.cancel(conversation_id)
+pub fn cancel_albion_run(core: &Core, conversation_id: &str) -> Result<RuntimeSnapshot, String> {
+    core.albion.cancel(conversation_id)
 }
 
 fn dispatch_cancel_albion_run(core: &Core, args: Value) -> Result<Value, DispatchError> {
     let a: ConversationIdArgs = parse_args(args)?;
-    to_json(cancel_albion_run_of(&core.albion, &a.conversation_id))
+    to_json(cancel_albion_run(core, &a.conversation_id))
 }
 
-pub fn opencode_status_of(runtime: &Arc<crate::hermes::Runtime>) -> RuntimeSnapshot {
-    runtime.snapshot()
+pub fn opencode_status(core: &Core) -> RuntimeSnapshot {
+    core.opencode.snapshot()
 }
 
 fn dispatch_opencode_status(core: &Core, args: Value) -> Result<Value, DispatchError> {
     let _: EmptyArgs = parse_args(args)?;
-    to_json(Ok(opencode_status_of(&core.opencode)))
+    to_json(Ok(opencode_status(core)))
 }
 
-pub fn connect_opencode_of(
-    core: &Core,
-    runtime: &Arc<crate::hermes::Runtime>,
-) -> Result<RuntimeSnapshot, String> {
+pub fn connect_opencode(core: &Core) -> Result<RuntimeSnapshot, String> {
     let _guard = services::acquire(core, opencode::AGENT_ID, "connect")?;
-    runtime.connect()
+    core.opencode.connect()
 }
 
 fn dispatch_connect_opencode(core: &Core, args: Value) -> Result<Value, DispatchError> {
     let _: EmptyArgs = parse_args(args)?;
-    to_json(connect_opencode_of(core, &core.opencode))
+    to_json(connect_opencode(core))
 }
 
-pub fn disconnect_opencode_of(
-    core: &Core,
-    runtime: &Arc<crate::hermes::Runtime>,
-) -> Result<RuntimeSnapshot, String> {
+pub fn disconnect_opencode(core: &Core) -> Result<RuntimeSnapshot, String> {
     let _guard = services::acquire_shutdown(core, opencode::AGENT_ID)?;
-    runtime.stop();
-    Ok(runtime.snapshot())
+    core.opencode.stop();
+    Ok(core.opencode.snapshot())
 }
 
 fn dispatch_disconnect_opencode(core: &Core, args: Value) -> Result<Value, DispatchError> {
     let _: EmptyArgs = parse_args(args)?;
-    to_json(disconnect_opencode_of(core, &core.opencode))
+    to_json(disconnect_opencode(core))
 }
 
-pub fn send_opencode_message_of(
-    runtime: &Arc<crate::hermes::Runtime>,
+pub fn send_opencode_message(
+    core: &Core,
     conversation_id: &str,
     message_id: &str,
     content: &str,
 ) -> Result<RunRecord, String> {
-    runtime.send(conversation_id, message_id, content)
+    core.opencode.send(conversation_id, message_id, content)
 }
 
 fn dispatch_send_opencode_message(core: &Core, args: Value) -> Result<Value, DispatchError> {
     let a: SendMessageArgs = parse_args(args)?;
-    to_json(send_opencode_message_of(
-        &core.opencode,
+    to_json(send_opencode_message(
+        core,
         &a.conversation_id,
         &a.message_id,
         &a.content,
     ))
 }
 
-pub fn cancel_opencode_run_of(
-    runtime: &Arc<crate::hermes::Runtime>,
-    conversation_id: &str,
-) -> Result<RuntimeSnapshot, String> {
-    runtime.cancel(conversation_id)
+pub fn cancel_opencode_run(core: &Core, conversation_id: &str) -> Result<RuntimeSnapshot, String> {
+    core.opencode.cancel(conversation_id)
 }
 
 fn dispatch_cancel_opencode_run(core: &Core, args: Value) -> Result<Value, DispatchError> {
     let a: ConversationIdArgs = parse_args(args)?;
-    to_json(cancel_opencode_run_of(&core.opencode, &a.conversation_id))
+    to_json(cancel_opencode_run(core, &a.conversation_id))
 }
 
-pub fn antigravity_status_of(runtime: &Arc<crate::hermes::Runtime>) -> RuntimeSnapshot {
-    runtime.snapshot()
+pub fn antigravity_status(core: &Core) -> RuntimeSnapshot {
+    core.antigravity.snapshot()
 }
 
 fn dispatch_antigravity_status(core: &Core, args: Value) -> Result<Value, DispatchError> {
     let _: EmptyArgs = parse_args(args)?;
-    to_json(Ok(antigravity_status_of(&core.antigravity)))
+    to_json(Ok(antigravity_status(core)))
 }
 
-pub fn connect_antigravity_of(
-    core: &Core,
-    runtime: &Arc<crate::hermes::Runtime>,
-) -> Result<RuntimeSnapshot, String> {
+pub fn connect_antigravity(core: &Core) -> Result<RuntimeSnapshot, String> {
     let _guard = services::acquire(core, antigravity::AGENT_ID, "connect")?;
-    runtime.connect()
+    core.antigravity.connect()
 }
 
 fn dispatch_connect_antigravity(core: &Core, args: Value) -> Result<Value, DispatchError> {
     let _: EmptyArgs = parse_args(args)?;
-    to_json(connect_antigravity_of(core, &core.antigravity))
+    to_json(connect_antigravity(core))
 }
 
-pub fn disconnect_antigravity_of(
-    core: &Core,
-    runtime: &Arc<crate::hermes::Runtime>,
-) -> Result<RuntimeSnapshot, String> {
+pub fn disconnect_antigravity(core: &Core) -> Result<RuntimeSnapshot, String> {
     let _guard = services::acquire_shutdown(core, antigravity::AGENT_ID)?;
-    runtime.stop();
-    Ok(runtime.snapshot())
+    core.antigravity.stop();
+    Ok(core.antigravity.snapshot())
 }
 
 fn dispatch_disconnect_antigravity(core: &Core, args: Value) -> Result<Value, DispatchError> {
     let _: EmptyArgs = parse_args(args)?;
-    to_json(disconnect_antigravity_of(core, &core.antigravity))
+    to_json(disconnect_antigravity(core))
 }
 
-pub fn send_antigravity_message_of(
-    runtime: &Arc<crate::hermes::Runtime>,
+pub fn send_antigravity_message(
+    core: &Core,
     conversation_id: &str,
     message_id: &str,
     content: &str,
 ) -> Result<RunRecord, String> {
-    runtime.send(conversation_id, message_id, content)
+    core.antigravity.send(conversation_id, message_id, content)
 }
 
 fn dispatch_send_antigravity_message(core: &Core, args: Value) -> Result<Value, DispatchError> {
     let a: SendMessageArgs = parse_args(args)?;
-    to_json(send_antigravity_message_of(
-        &core.antigravity,
+    to_json(send_antigravity_message(
+        core,
         &a.conversation_id,
         &a.message_id,
         &a.content,
     ))
 }
 
-pub fn cancel_antigravity_run_of(
-    runtime: &Arc<crate::hermes::Runtime>,
+pub fn cancel_antigravity_run(
+    core: &Core,
     conversation_id: &str,
 ) -> Result<RuntimeSnapshot, String> {
-    runtime.cancel(conversation_id)
+    core.antigravity.cancel(conversation_id)
 }
 
 fn dispatch_cancel_antigravity_run(core: &Core, args: Value) -> Result<Value, DispatchError> {
     let a: ConversationIdArgs = parse_args(args)?;
-    to_json(cancel_antigravity_run_of(&core.antigravity, &a.conversation_id))
+    to_json(cancel_antigravity_run(core, &a.conversation_id))
 }
 
 #[cfg(test)]

@@ -74,36 +74,6 @@ impl Store {
     }
 }
 
-#[tauri::command]
-pub fn list_backgrounds(state: tauri::State<'_, crate::AppState>) -> Result<Vec<Background>> {
-    crate::commands::desktop::list_backgrounds(&state.core)
-}
-
-#[tauri::command]
-pub fn background_image(state: tauri::State<'_, crate::AppState>, id: String) -> Result<String> {
-    crate::commands::desktop::background_image(&state.core, &id)
-}
-
-#[tauri::command]
-pub fn add_background(state: tauri::State<'_, crate::AppState>, name: String, mode: String, image: String, thumb: String) -> Result<String> {
-    crate::commands::desktop::add_background(&state.core, &name, &mode, &image, &thumb)
-}
-
-#[tauri::command]
-pub fn set_background_mode(state: tauri::State<'_, crate::AppState>, id: String, mode: String) -> Result<()> {
-    crate::commands::desktop::set_background_mode(&state.core, &id, &mode)
-}
-
-#[tauri::command]
-pub fn set_background_focus(state: tauri::State<'_, crate::AppState>, id: String, focus: Option<f64>) -> Result<()> {
-    crate::commands::desktop::set_background_focus(&state.core, &id, focus)
-}
-
-#[tauri::command]
-pub fn remove_background(state: tauri::State<'_, crate::AppState>, id: String) -> Result<()> {
-    crate::commands::desktop::remove_background(&state.core, &id)
-}
-
 #[cfg(test)]
 mod tests {
     #[test]

@@ -4,8 +4,8 @@ use crate::events::EventBus;
 use crate::shell::Shell;
 use crate::store::Store;
 use crate::{
-    albion, antigravity, claude, codex, discussion, dsh, hermes, opencode, pricing,
-    project_brain, prompts, service_updates, services, updater,
+    albion, claude, codex, discussion, dsh, hermes, pricing, project_brain, prompts,
+    service_updates, services, updater,
 };
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -54,10 +54,23 @@ impl Core {
         let hermes = hermes::Runtime::new(events.clone(), store.clone(), directory.clone());
         let dsh = dsh::Runtime::new(events.clone(), store.clone(), directory.clone());
         let claude = claude::Runtime::new(events.clone(), store.clone(), directory.clone());
-        let albion = albion::Runtime::new(events.clone(), store.clone(), directory.clone()).0;
-        let opencode = opencode::Runtime::new(events.clone(), store.clone(), directory.clone()).0;
-        let antigravity =
-            antigravity::Runtime::new(events.clone(), store.clone(), directory.clone()).0;
+        let albion = Arc::new(albion::Brain::new(
+            events.clone(),
+            store.clone(),
+            directory.clone(),
+        ));
+        let opencode = hermes::Runtime::with_target(
+            events.clone(),
+            store.clone(),
+            directory.clone(),
+            crate::acp_transport::Target::OpenCode,
+        );
+        let antigravity = hermes::Runtime::with_target(
+            events.clone(),
+            store.clone(),
+            directory.clone(),
+            crate::acp_transport::Target::Antigravity,
+        );
 
         let discussion = discussion::Runtime::new(
             events.clone(),

@@ -5,9 +5,7 @@ use crate::codex::{self, RuntimeSnapshot};
 use crate::core::Core;
 use crate::events::EventBus;
 use crate::store::{ConversationDetail, Message, RunRecord, Store};
-use crate::{
-    acp_transport, claude, cli_open, dsh, hermes, models, project_brain, service_updates, services,
-};
+use crate::{acp_transport, claude, cli_open, models, service_updates, services};
 use serde::Deserialize;
 use serde_json::Value;
 use std::sync::{Arc, Mutex};
@@ -122,12 +120,8 @@ fn dispatch_set_hud_bounds(core: &Core, args: Value) -> Result<Value, DispatchEr
 
 // ── Codex ──
 
-pub fn codex_status_of(runtime: &codex::Runtime) -> RuntimeSnapshot {
-    runtime.snapshot()
-}
-
 pub fn codex_status(core: &Core) -> RuntimeSnapshot {
-    codex_status_of(&core.codex)
+    core.codex.snapshot()
 }
 
 fn dispatch_codex_status(core: &Core, args: Value) -> Result<Value, DispatchError> {
@@ -158,22 +152,13 @@ fn dispatch_disconnect_codex(core: &Core, args: Value) -> Result<Value, Dispatch
     to_json(disconnect_codex(core))
 }
 
-pub fn send_codex_message_with(
-    runtime: &Arc<codex::Runtime>,
-    conversation_id: &str,
-    message_id: &str,
-    content: &str,
-) -> Result<RunRecord, String> {
-    runtime.send(conversation_id, message_id, content)
-}
-
 pub fn send_codex_message(
     core: &Core,
     conversation_id: &str,
     message_id: &str,
     content: &str,
 ) -> Result<RunRecord, String> {
-    send_codex_message_with(&core.codex, conversation_id, message_id, content)
+    core.codex.send(conversation_id, message_id, content)
 }
 
 fn dispatch_send_codex_message(core: &Core, args: Value) -> Result<Value, DispatchError> {
@@ -181,15 +166,8 @@ fn dispatch_send_codex_message(core: &Core, args: Value) -> Result<Value, Dispat
     to_json(send_codex_message(core, &a.conversation_id, &a.message_id, &a.content))
 }
 
-pub fn cancel_codex_run_with(
-    runtime: &codex::Runtime,
-    conversation_id: &str,
-) -> Result<RuntimeSnapshot, String> {
-    runtime.cancel(conversation_id)
-}
-
 pub fn cancel_codex_run(core: &Core, conversation_id: &str) -> Result<RuntimeSnapshot, String> {
-    cancel_codex_run_with(&core.codex, conversation_id)
+    core.codex.cancel(conversation_id)
 }
 
 fn dispatch_cancel_codex_run(core: &Core, args: Value) -> Result<Value, DispatchError> {
@@ -199,12 +177,8 @@ fn dispatch_cancel_codex_run(core: &Core, args: Value) -> Result<Value, Dispatch
 
 // ── DSH ──
 
-pub fn dsh_status_of(runtime: &dsh::Runtime) -> RuntimeSnapshot {
-    runtime.snapshot()
-}
-
 pub fn dsh_status(core: &Core) -> RuntimeSnapshot {
-    dsh_status_of(&core.dsh)
+    core.dsh.snapshot()
 }
 
 fn dispatch_dsh_status(core: &Core, args: Value) -> Result<Value, DispatchError> {
@@ -235,22 +209,13 @@ fn dispatch_disconnect_dsh(core: &Core, args: Value) -> Result<Value, DispatchEr
     to_json(disconnect_dsh(core))
 }
 
-pub fn send_dsh_message_with(
-    runtime: &dsh::Runtime,
-    conversation_id: &str,
-    message_id: &str,
-    content: &str,
-) -> Result<RunRecord, String> {
-    runtime.send(conversation_id, message_id, content)
-}
-
 pub fn send_dsh_message(
     core: &Core,
     conversation_id: &str,
     message_id: &str,
     content: &str,
 ) -> Result<RunRecord, String> {
-    send_dsh_message_with(&core.dsh, conversation_id, message_id, content)
+    core.dsh.send(conversation_id, message_id, content)
 }
 
 fn dispatch_send_dsh_message(core: &Core, args: Value) -> Result<Value, DispatchError> {
@@ -258,15 +223,8 @@ fn dispatch_send_dsh_message(core: &Core, args: Value) -> Result<Value, Dispatch
     to_json(send_dsh_message(core, &a.conversation_id, &a.message_id, &a.content))
 }
 
-pub fn cancel_dsh_run_with(
-    runtime: &dsh::Runtime,
-    conversation_id: &str,
-) -> Result<RuntimeSnapshot, String> {
-    runtime.cancel(conversation_id)
-}
-
 pub fn cancel_dsh_run(core: &Core, conversation_id: &str) -> Result<RuntimeSnapshot, String> {
-    cancel_dsh_run_with(&core.dsh, conversation_id)
+    core.dsh.cancel(conversation_id)
 }
 
 fn dispatch_cancel_dsh_run(core: &Core, args: Value) -> Result<Value, DispatchError> {
@@ -276,12 +234,8 @@ fn dispatch_cancel_dsh_run(core: &Core, args: Value) -> Result<Value, DispatchEr
 
 // ── Claude & 主脑交接 ──
 
-pub fn claude_status_of(runtime: &claude::Runtime) -> RuntimeSnapshot {
-    runtime.snapshot()
-}
-
 pub fn claude_status(core: &Core) -> RuntimeSnapshot {
-    claude_status_of(&core.claude)
+    core.claude.snapshot()
 }
 
 fn dispatch_claude_status(core: &Core, args: Value) -> Result<Value, DispatchError> {
@@ -310,22 +264,13 @@ fn dispatch_disconnect_claude(core: &Core, args: Value) -> Result<Value, Dispatc
     to_json(disconnect_claude(core))
 }
 
-pub fn send_claude_message_with(
-    runtime: &claude::Runtime,
-    conversation_id: &str,
-    message_id: &str,
-    content: &str,
-) -> Result<RunRecord, String> {
-    runtime.send(conversation_id, message_id, content)
-}
-
 pub fn send_claude_message(
     core: &Core,
     conversation_id: &str,
     message_id: &str,
     content: &str,
 ) -> Result<RunRecord, String> {
-    send_claude_message_with(&core.claude, conversation_id, message_id, content)
+    core.claude.send(conversation_id, message_id, content)
 }
 
 fn dispatch_send_claude_message(core: &Core, args: Value) -> Result<Value, DispatchError> {
@@ -333,15 +278,8 @@ fn dispatch_send_claude_message(core: &Core, args: Value) -> Result<Value, Dispa
     to_json(send_claude_message(core, &a.conversation_id, &a.message_id, &a.content))
 }
 
-pub fn cancel_claude_run_with(
-    runtime: &claude::Runtime,
-    conversation_id: &str,
-) -> Result<RuntimeSnapshot, String> {
-    runtime.cancel(conversation_id)
-}
-
 pub fn cancel_claude_run(core: &Core, conversation_id: &str) -> Result<RuntimeSnapshot, String> {
-    cancel_claude_run_with(&core.claude, conversation_id)
+    core.claude.cancel(conversation_id)
 }
 
 fn dispatch_cancel_claude_run(core: &Core, args: Value) -> Result<Value, DispatchError> {
@@ -349,12 +287,8 @@ fn dispatch_cancel_claude_run(core: &Core, args: Value) -> Result<Value, Dispatc
     to_json(cancel_claude_run(core, &a.conversation_id))
 }
 
-pub fn brain_wrap_up_with(courier: &project_brain::Courier, conversation_id: &str) -> bool {
-    courier.wrap_up(conversation_id)
-}
-
 pub fn brain_wrap_up(core: &Core, conversation_id: &str) -> bool {
-    brain_wrap_up_with(&core.courier, conversation_id)
+    core.courier.wrap_up(conversation_id)
 }
 
 fn dispatch_brain_wrap_up(core: &Core, args: Value) -> Result<Value, DispatchError> {
@@ -364,12 +298,8 @@ fn dispatch_brain_wrap_up(core: &Core, args: Value) -> Result<Value, DispatchErr
 
 // ── Hermes ──
 
-pub fn hermes_status_of(runtime: &hermes::Runtime) -> RuntimeSnapshot {
-    runtime.snapshot()
-}
-
 pub fn hermes_status(core: &Core) -> RuntimeSnapshot {
-    hermes_status_of(&core.hermes)
+    core.hermes.snapshot()
 }
 
 fn dispatch_hermes_status(core: &Core, args: Value) -> Result<Value, DispatchError> {
@@ -400,22 +330,13 @@ fn dispatch_disconnect_hermes(core: &Core, args: Value) -> Result<Value, Dispatc
     to_json(disconnect_hermes(core))
 }
 
-pub fn send_hermes_message_with(
-    runtime: &Arc<hermes::Runtime>,
-    conversation_id: &str,
-    message_id: &str,
-    content: &str,
-) -> Result<RunRecord, String> {
-    runtime.send(conversation_id, message_id, content)
-}
-
 pub fn send_hermes_message(
     core: &Core,
     conversation_id: &str,
     message_id: &str,
     content: &str,
 ) -> Result<RunRecord, String> {
-    send_hermes_message_with(&core.hermes, conversation_id, message_id, content)
+    core.hermes.send(conversation_id, message_id, content)
 }
 
 fn dispatch_send_hermes_message(core: &Core, args: Value) -> Result<Value, DispatchError> {
@@ -423,15 +344,8 @@ fn dispatch_send_hermes_message(core: &Core, args: Value) -> Result<Value, Dispa
     to_json(send_hermes_message(core, &a.conversation_id, &a.message_id, &a.content))
 }
 
-pub fn cancel_hermes_run_with(
-    runtime: &hermes::Runtime,
-    conversation_id: &str,
-) -> Result<RuntimeSnapshot, String> {
-    runtime.cancel(conversation_id)
-}
-
 pub fn cancel_hermes_run(core: &Core, conversation_id: &str) -> Result<RuntimeSnapshot, String> {
-    cancel_hermes_run_with(&core.hermes, conversation_id)
+    core.hermes.cancel(conversation_id)
 }
 
 fn dispatch_cancel_hermes_run(core: &Core, args: Value) -> Result<Value, DispatchError> {
@@ -705,33 +619,17 @@ struct SetAgentDefaultModelArgs {
     model: Option<String>,
 }
 
-pub fn set_agent_default_model_with(
-    hermes: &hermes::Runtime,
-    opencode: &hermes::Runtime,
-    antigravity: &hermes::Runtime,
-    agent_id: &str,
-    model: Option<&str>,
-) -> Result<(), String> {
-    match agent_id {
-        "hermes-win" => hermes.set_default_model(model),
-        "opencode-win" => opencode.set_default_model(model),
-        "antigravity-win" => antigravity.set_default_model(model),
-        _ => Err("暂只支持为 Hermes、OpenCode、Antigravity 设置同席默认模型".into()),
-    }
-}
-
 pub fn set_agent_default_model(
     core: &Core,
     agent_id: &str,
     model: Option<&str>,
 ) -> Result<(), String> {
-    set_agent_default_model_with(
-        &core.hermes,
-        &core.opencode,
-        &core.antigravity,
-        agent_id,
-        model,
-    )
+    match agent_id {
+        "hermes-win" => core.hermes.set_default_model(model),
+        "opencode-win" => core.opencode.set_default_model(model),
+        "antigravity-win" => core.antigravity.set_default_model(model),
+        _ => Err("暂只支持为 Hermes、OpenCode、Antigravity 设置同席默认模型".into()),
+    }
 }
 
 fn dispatch_set_agent_default_model(core: &Core, args: Value) -> Result<Value, DispatchError> {

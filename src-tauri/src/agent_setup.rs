@@ -361,24 +361,6 @@ pub fn setup(id: &str) -> Result<String> {
     Ok(format!("已在新终端里打开 {} 的初次配置", recipe.name))
 }
 
-// async：扫描要逐个跑各 CLI 的 --version，要几秒；同步命令跑在主线程上，启动时整个窗口会跟着没响应。
-#[tauri::command(async)]
-pub fn scan_agents(app: tauri::AppHandle) -> Vec<AgentEnv> {
-    use tauri::Manager;
-    let core = app.state::<std::sync::Arc<crate::core::Core>>();
-    crate::commands::desktop::scan_agents(&core)
-}
-
-#[tauri::command]
-pub fn install_agent(agent_id: String) -> Result<String> {
-    crate::commands::desktop::install_agent(&agent_id)
-}
-
-#[tauri::command]
-pub fn setup_agent(agent_id: String) -> Result<String> {
-    crate::commands::desktop::setup_agent(&agent_id)
-}
-
 #[cfg(test)]
 mod tests {
     #[test]

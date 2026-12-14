@@ -264,30 +264,6 @@ pub fn view(config: CompanionConfig) -> CompanionView {
     CompanionView { config: CompanionConfig { key_secret: None, ..config }, has_secret }
 }
 
-#[tauri::command]
-pub fn companion_config(state: tauri::State<'_, crate::AppState>) -> Result<CompanionView> {
-    crate::commands::desktop::companion_config(&state.core)
-}
-
-#[tauri::command]
-pub fn save_companion(
-    state: tauri::State<'_, crate::AppState>,
-    runtime: tauri::State<'_, crate::albion::Runtime>,
-    config: CompanionInput,
-) -> Result<CompanionView> {
-    let _ = runtime;
-    crate::commands::desktop::save_companion(&state.core, config)
-}
-
-/// 测试连接：按界面上还没保存的配置取一次模型目录。
-#[tauri::command]
-pub async fn test_companion(state: tauri::State<'_, crate::AppState>, config: CompanionInput) -> Result<Vec<String>> {
-    let core = state.core.clone();
-    tauri::async_runtime::spawn_blocking(move || crate::commands::desktop::test_companion(&core, config))
-        .await
-        .map_err(|error| error.to_string())?
-}
-
 #[cfg(test)]
 mod tests {
     use super::normalize;

@@ -1,22 +1,5 @@
 //! 目录输入框旁的「选择…」：弹 Windows 原生的选文件夹对话框（和资源管理器同一套），不用手打路径。
 
-/// 用户取消返回 None。`start` 是对话框一打开时所在的文件夹（输入框里已有的路径），不存在就忽略。
-#[tauri::command]
-pub async fn pick_folder(window: tauri::WebviewWindow, title: String, start: Option<String>) -> Result<Option<String>, String> {
-    use tauri::Manager;
-    let core = window
-        .app_handle()
-        .state::<std::sync::Arc<crate::core::Core>>()
-        .inner()
-        .clone();
-    // 对话框要在单线程套间（STA）里跑，别占用 Tauri 的异步线程。
-    tauri::async_runtime::spawn_blocking(move || {
-        crate::commands::desktop::pick_folder(&core, &title, start.as_deref())
-    })
-    .await
-    .map_err(|error| error.to_string())?
-}
-
 /// 固定在全新 OS 线程初始化 COM STA，彻底不依赖调用方线程池类型。
 #[cfg(windows)]
 pub fn show(owner: isize, title: &str, start: Option<&str>) -> Result<Option<String>, String> {

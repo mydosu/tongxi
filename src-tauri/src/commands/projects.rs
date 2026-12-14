@@ -12,7 +12,6 @@ use serde::Deserialize;
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::path::Path;
-use std::sync::Arc;
 
 pub const ENTRIES: &[CommandEntry] = &[
     CommandEntry {
@@ -566,15 +565,8 @@ fn dispatch_bind_project_sessions(core: &Core, args: Value) -> Result<Value, Dis
     to_json(bind_project_sessions(core, &a.conversation_id, &a.bindings))
 }
 
-pub fn discussion_status_of(
-    runtime: &crate::discussion::Runtime,
-) -> Result<Option<Discussion>, String> {
-    runtime.active()
-}
-
-#[allow(dead_code)] // 统一命令表与 GPUI 直连调用
 pub fn discussion_status(core: &Core) -> Result<Option<Discussion>, String> {
-    discussion_status_of(&core.discussion)
+    core.discussion.active()
 }
 
 fn dispatch_discussion_status(core: &Core, args: Value) -> Result<Value, DispatchError> {
@@ -592,18 +584,6 @@ struct StartDiscussionArgs {
     rounds: u32,
 }
 
-pub fn start_discussion_of(
-    runtime: &Arc<crate::discussion::Runtime>,
-    conversation_id: &str,
-    message_id: &str,
-    content: &str,
-    participants: &[String],
-    rounds: u32,
-) -> Result<Discussion, String> {
-    runtime.start(conversation_id, message_id, content, participants, rounds)
-}
-
-#[allow(dead_code)] // 统一命令表与 GPUI 直连调用
 pub fn start_discussion(
     core: &Core,
     conversation_id: &str,
@@ -612,14 +592,8 @@ pub fn start_discussion(
     participants: &[String],
     rounds: u32,
 ) -> Result<Discussion, String> {
-    start_discussion_of(
-        &core.discussion,
-        conversation_id,
-        message_id,
-        content,
-        participants,
-        rounds,
-    )
+    core.discussion
+        .start(conversation_id, message_id, content, participants, rounds)
 }
 
 fn dispatch_start_discussion(core: &Core, args: Value) -> Result<Value, DispatchError> {
@@ -640,16 +614,8 @@ struct CancelDiscussionArgs {
     id: String,
 }
 
-pub fn cancel_discussion_of(
-    runtime: &crate::discussion::Runtime,
-    id: &str,
-) -> Result<Discussion, String> {
-    runtime.cancel(id)
-}
-
-#[allow(dead_code)] // 统一命令表与 GPUI 直连调用
 pub fn cancel_discussion(core: &Core, id: &str) -> Result<Discussion, String> {
-    cancel_discussion_of(&core.discussion, id)
+    core.discussion.cancel(id)
 }
 
 fn dispatch_cancel_discussion(core: &Core, args: Value) -> Result<Value, DispatchError> {
@@ -665,6 +631,7 @@ mod tests {
     use crate::shell::NoopShell;
     use serde_json::json;
     use std::collections::HashSet;
+    use std::sync::Arc;
 
     #[test]
     fn projects_entries_count_permissions_and_exec_modes_match() {

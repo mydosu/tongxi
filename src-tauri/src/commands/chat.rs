@@ -5,10 +5,10 @@ use super::{
     MAX_LARGE_BODY,
 };
 use crate::core::Core;
-use crate::store::{Agent, Conversation, ConversationDetail, Message, Store};
+use crate::store::{Agent, Conversation, ConversationDetail, Message};
 use crate::{
-    albion, attachments, avatars, brain_watch, chat_questions, claude, clients, codex,
-    conversation_cleanup, dsh, hermes, project_brain, project_requests, project_store,
+    attachments, avatars, brain_watch, chat_questions, clients, codex, conversation_cleanup,
+    project_brain, project_requests, project_store,
 };
 use serde::Deserialize;
 use serde_json::Value;
@@ -282,51 +282,11 @@ fn dispatch_rename_conversation(core: &Core, args: Value) -> Result<Value, Dispa
     to_json(rename_conversation(core, &a.id, &a.title))
 }
 
-#[allow(clippy::too_many_arguments)]
-pub fn guard_all_with<T>(
-    albion: &albion::Brain,
-    dsh: &dsh::Runtime,
-    claude: &claude::Runtime,
-    codex: &codex::Runtime,
-    hermes: &hermes::Runtime,
-    opencode: &hermes::Runtime,
-    antigravity: &hermes::Runtime,
-    id: &str,
-    action: impl FnOnce(&mut Store) -> Result<T, String>,
-) -> Result<T, String> {
-    albion.guard(id, || {
-        dsh.guard(id, || {
-            claude.guard(id, || {
-                hermes.guard(id, || {
-                    opencode.guard(id, || antigravity.guard(id, || codex.mutate(id, action)))
-                })
-            })
-        })
-    })
-}
-
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct ArchiveConversationArgs {
     id: String,
     archived: bool,
-}
-
-#[allow(clippy::too_many_arguments)]
-pub fn archive_conversation_with(
-    albion: &albion::Brain,
-    dsh: &dsh::Runtime,
-    claude: &claude::Runtime,
-    codex: &codex::Runtime,
-    hermes: &hermes::Runtime,
-    opencode: &hermes::Runtime,
-    antigravity: &hermes::Runtime,
-    id: &str,
-    archived: bool,
-) -> Result<Conversation, String> {
-    guard_all_with(albion, dsh, claude, codex, hermes, opencode, antigravity, id, |store| {
-        store.archive(id, archived)
-    })
 }
 
 pub fn archive_conversation(core: &Core, id: &str, archived: bool) -> Result<Conversation, String> {
@@ -336,22 +296,6 @@ pub fn archive_conversation(core: &Core, id: &str, archived: bool) -> Result<Con
 fn dispatch_archive_conversation(core: &Core, args: Value) -> Result<Value, DispatchError> {
     let a: ArchiveConversationArgs = parse_args(args)?;
     to_json(archive_conversation(core, &a.id, a.archived))
-}
-
-#[allow(clippy::too_many_arguments)]
-pub fn delete_conversation_with(
-    albion: &albion::Brain,
-    dsh: &dsh::Runtime,
-    claude: &claude::Runtime,
-    codex: &codex::Runtime,
-    hermes: &hermes::Runtime,
-    opencode: &hermes::Runtime,
-    antigravity: &hermes::Runtime,
-    id: &str,
-) -> Result<(), String> {
-    guard_all_with(albion, dsh, claude, codex, hermes, opencode, antigravity, id, |store| {
-        store.delete(id)
-    })
 }
 
 pub fn delete_conversation(core: &Core, id: &str) -> Result<(), String> {
@@ -368,23 +312,6 @@ fn dispatch_delete_conversation(core: &Core, args: Value) -> Result<Value, Dispa
 struct UpdateGroupMembersArgs {
     id: String,
     members: Vec<String>,
-}
-
-#[allow(clippy::too_many_arguments)]
-pub fn update_group_members_with(
-    albion: &albion::Brain,
-    dsh: &dsh::Runtime,
-    claude: &claude::Runtime,
-    codex: &codex::Runtime,
-    hermes: &hermes::Runtime,
-    opencode: &hermes::Runtime,
-    antigravity: &hermes::Runtime,
-    id: &str,
-    members: &[String],
-) -> Result<Conversation, String> {
-    guard_all_with(albion, dsh, claude, codex, hermes, opencode, antigravity, id, |store| {
-        store.replace_members(id, members)
-    })
 }
 
 pub fn update_group_members(

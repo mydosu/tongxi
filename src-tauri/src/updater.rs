@@ -96,13 +96,6 @@ pub(crate) fn check() -> Result<Option<Update>> {
     Ok(newer(&release, env!("CARGO_PKG_VERSION")))
 }
 
-#[tauri::command]
-pub async fn check_app_update() -> Result<Option<Update>> {
-    tauri::async_runtime::spawn_blocking(crate::commands::desktop::check_app_update)
-        .await
-        .map_err(|_| "检查更新异常".to_string())?
-}
-
 fn old_copy(exe: &Path) -> PathBuf {
     exe.with_extension("exe.old")
 }
@@ -146,15 +139,6 @@ fn download(update: &Update, exe: &Path) -> Result<PathBuf> {
 pub(crate) fn download_and_swap(update: &Update, target: &Path) -> Result<()> {
     let fresh = download(update, target)?;
     swap(target, &fresh)
-}
-
-#[tauri::command]
-pub async fn apply_app_update(app: tauri::AppHandle, state: tauri::State<'_, crate::AppState>, update: Update) -> Result<()> {
-    let _ = app;
-    let core = state.core.clone();
-    tauri::async_runtime::spawn_blocking(move || crate::commands::desktop::apply_app_update(&core, update))
-        .await
-        .map_err(|_| "更新任务异常".to_string())?
 }
 
 #[cfg(test)]
