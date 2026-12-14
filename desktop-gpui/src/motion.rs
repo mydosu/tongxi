@@ -15,6 +15,7 @@
 //! 6. 呼吸点用 `pulse_01(period)`，计划图 `doing` 边用 `dash_offset(...)`，闪烁用 `flash(key)` + `flash_alpha(key)`。
 //!
 //! 不跟随系统的「减少动态效果」（与 motion.ts 一致）。
+#![allow(dead_code)] // F-1~F-5 将陆续接入 glider / arrivals / folds / overlays / flash 等方法
 
 use std::{
     collections::{HashMap, HashSet},
