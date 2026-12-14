@@ -195,10 +195,15 @@ pub fn should_auto_connect_boot(
         && pref_autoconnect != Some("0")
 }
 
+/// UI 勾选框「启动时自动接入」只反映用户偏好（agent_setup.ts `autoConnectEnabled`，R2-5）；
+/// 测试实例通过 `AGENT_HUB_AUTOCONNECT=0` 阻断开机自动连接由 `should_auto_connect_boot` 在 `auto_connect_on_boot_impl` 负责。
+pub(crate) fn auto_connect_pref_enabled(pref_autoconnect: Option<&str>) -> bool {
+    pref_autoconnect != Some("0")
+}
+
 pub fn auto_connect_enabled() -> bool {
-    let env_val = std::env::var("AGENT_HUB_AUTOCONNECT").ok();
     let pref_val = prefs::get(AUTO_CONNECT_KEY);
-    should_auto_connect_boot(None, env_val.as_deref(), pref_val.as_deref())
+    auto_connect_pref_enabled(pref_val.as_deref())
 }
 
 pub fn set_auto_connect(on: bool) {
@@ -1695,9 +1700,11 @@ impl Hub {
             .child(
                 div()
                     .relative()
-                    .child(
+                    .child({
+                        let av_group: SharedString = format!("av-btn-grp-{id}").into();
                         div()
                             .id(SharedString::from(format!("av-btn-{id}")))
+                            .group(av_group.clone())
                             .relative()
                             .rounded(px(13.))
                             .cursor_pointer()
@@ -1728,9 +1735,11 @@ impl Hub {
                                     .flex()
                                     .items_center()
                                     .justify_center()
+                                    .opacity(0.)
+                                    .group_hover(av_group, |d| d.opacity(1.))
                                     .child(icon("camera", 10., rgb(0x5d6788))),
-                            ),
-                    )
+                            )
+                    })
                     .when(av_open, |d| {
                         d.child(deferred(div().absolute().top(px(52.)).left_0().child(self.render_avatar_picker_pop(&av_target, cx))).with_priority(1))
                     }),
@@ -2344,18 +2353,15 @@ impl Hub {
         let setup_banner = div()
             .mb(px(26.))
             .flex()
-            .items_center()
-            .justify_between()
-            .flex_wrap()
-            .gap(px(18.))
+            .flex_col()
+            .items_start()
+            .gap(px(14.))
             .py(px(18.))
             .px(px(20.))
             .rounded(px(18.))
             .bg(rgba(0xffffff4d))
             .child(
                 div()
-                    .flex_1()
-                    .min_w(px(220.))
                     .flex()
                     .flex_col()
                     .gap(px(5.))
@@ -2387,7 +2393,7 @@ impl Hub {
                             .child("启动时自动接入"),
                     )
                     .child(
-                        flat_btn("setup-rescan", if self.services.scanning { "扫描中…" } else { "重新扫描" }, self.services.scanning)
+                        flat_btn("setup-rescan", "重新扫描", self.services.scanning)
                             .tooltip(ui::hover_tip("重新检测本机可连接的成员"))
                             .when(!self.services.scanning, |d| {
                                 d.on_click(cx.listener(|this, _, _, cx| this.scan_agents_cmd(true, cx)))
@@ -2428,6 +2434,7 @@ impl Hub {
                     .child(
                         div()
                             .id("user-avatar-btn")
+                            .group("user-avatar-grp")
                             .relative()
                             .rounded(px(13.))
                             .cursor_pointer()
@@ -2458,6 +2465,8 @@ impl Hub {
                                     .flex()
                                     .items_center()
                                     .justify_center()
+                                    .opacity(0.)
+                                    .group_hover("user-avatar-grp", |d| d.opacity(1.))
                                     .child(icon("camera", 10., rgb(0x5d6788))),
                             ),
                     )
@@ -2777,6 +2786,7 @@ impl Hub {
             self.motion.open_overlay("avatar-modal", OverlayKind::Modal);
             let frame = self.motion.overlay_frame("avatar-modal");
             let pop = self.render_avatar_picker_pop(&target, cx);
+            let inner = self.motion.apply_modal_in("avatar-modal", div().flex().justify_center().child(pop)).into_any_element();
             let el = ui::modal_shell(
                 "conv-avatar-modal",
                 268.0,
@@ -2784,14 +2794,14 @@ impl Hub {
                 "",
                 frame.backdrop_alpha,
                 self.services.modal_guard.clone(),
-                div().flex().justify_center().child(pop).into_any_element(),
+                inner,
                 cx.listener(|this, _, _, cx| {
                     this.services.open_avatar_target = None;
                     this.motion.close_overlay("avatar-modal");
                     cx.notify();
                 }),
             );
-            return Some(self.motion.apply_modal_in("avatar-modal", el).into_any_element());
+            return Some(el.into_any_element());
         }
         None
     }
@@ -2886,14 +2896,14 @@ impl Hub {
             "会打开一个终端窗口，按官方方式安装；装好后接着进入初次登录/配置。整个过程都在终端里，你能看到每一步。",
             frame.backdrop_alpha,
             self.services.modal_guard.clone(),
-            body,
+            self.motion.apply_modal_in("install-modal", div().child(body)).into_any_element(),
             cx.listener(|this, _, _, cx| {
                 this.services.install_confirm_agent = None;
                 this.motion.close_overlay("install-modal");
                 cx.notify();
             }),
         );
-        Some(self.motion.apply_modal_in("install-modal", modal).into_any_element())
+        Some(modal.into_any_element())
     }
 
     fn render_companion_modal(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
@@ -3236,14 +3246,14 @@ impl Hub {
             "每个人可以接入自己的情感陪伴。同席只当客户端：人格、记忆在你的服务里，或者写在下面的人设里。",
             frame.backdrop_alpha,
             self.services.modal_guard.clone(),
-            body,
+            self.motion.apply_modal_in("companion-modal", div().child(body)).into_any_element(),
             cx.listener(|this, _, _, cx| {
                 this.services.companion_modal = None;
                 this.motion.close_overlay("companion-modal");
                 cx.notify();
             }),
         );
-        Some(self.motion.apply_modal_in("companion-modal", modal).into_any_element())
+        Some(modal.into_any_element())
     }
 
     fn render_app_update_modal(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
@@ -3308,14 +3318,14 @@ impl Hub {
             format!("当前 v{current}。下载新版、核对校验值后替换并重启同席。"),
             frame.backdrop_alpha,
             self.services.modal_guard.clone(),
-            body,
+            self.motion.apply_modal_in("app-update-modal", div().child(body)).into_any_element(),
             cx.listener(|this, _, _, cx| {
                 this.services.app_update_modal = None;
                 this.motion.close_overlay("app-update-modal");
                 cx.notify();
             }),
         );
-        Some(self.motion.apply_modal_in("app-update-modal", modal).into_any_element())
+        Some(modal.into_any_element())
     }
 }
 
@@ -3402,8 +3412,12 @@ mod tests {
         let long_name = "名".repeat(21);
         assert!(validate_companion_fields(&long_name, None, "http://127.0.0.1", None).is_err());
 
-        // 自动接入闸门：AGENT_HUB_AUTOCONNECT=0 或 app_info.autoconnect=false 均必须阻断自动接入。
-        use super::should_auto_connect_boot;
+        // 自动接入闸门：AGENT_HUB_AUTOCONNECT=0 或 app_info.autoconnect=false 均必须阻断自动接入；
+        // 但复选框展示值只反映用户偏好（与 AGENT_HUB_AUTOCONNECT=0 解耦，R2-5）。
+        use super::{auto_connect_pref_enabled, should_auto_connect_boot};
+        assert!(auto_connect_pref_enabled(None));
+        assert!(auto_connect_pref_enabled(Some("1")));
+        assert!(!auto_connect_pref_enabled(Some("0")));
         assert!(should_auto_connect_boot(Some(true), None, None));
         assert!(should_auto_connect_boot(None, None, Some("1")));
         assert!(!should_auto_connect_boot(Some(false), None, Some("1")));
