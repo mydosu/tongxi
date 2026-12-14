@@ -1,7 +1,11 @@
 //! 附件暂存与剪贴板/文件选择：照 `src/attachments.ts` 的 `stage_attachment` / `paste_clipboard_files` / `composeMessage`
 //! 补齐输入区「＋」选文件、输入框 `Ctrl+V` 粘贴图片/文件、待发附件胶囊展示与删除。
 
-use std::path::{Path, PathBuf};
+use std::{
+    cell::RefCell,
+    collections::HashSet,
+    path::{Path, PathBuf},
+};
 
 use base64::{engine::general_purpose::STANDARD, Engine};
 use gpui_kit::{
@@ -12,9 +16,9 @@ use gpui_kit::{
 use serde_json::json;
 
 use crate::{
-    thumb,
+    prefs, thumb,
     transport::{self, invoke},
-    ui::LINE,
+    ui::{self, LINE},
     Hub, Thumbs,
 };
 
@@ -117,14 +121,14 @@ pub fn encode_clipboard_image_as_png(
 }
 
 fn read_file_for_stage(path: &Path) -> Result<(String, String, String), String> {
-    let meta = std::fs::metadata(path).map_err(|_| format!("无法读取文件：{}", path.display()))?;
+    let meta = std::fs::metadata(path).map_err(|_| "无法读取附件".to_string())?;
     if !meta.is_file() {
         return Err(format!("只能添加普通文件：{}", path.display()));
     }
     if meta.len() > MAX_ATTACHMENT_BYTES as u64 {
         return Err("单个附件最大32 MiB".into());
     }
-    let bytes = std::fs::read(path).map_err(|_| format!("无法读取文件：{}", path.display()))?;
+    let bytes = std::fs::read(path).map_err(|_| "无法读取附件".to_string())?;
     if bytes.len() > MAX_ATTACHMENT_BYTES {
         return Err("单个附件最大32 MiB".into());
     }
@@ -162,7 +166,58 @@ fn extract_clipboard_payload(clipboard: &ClipboardItem) -> Option<ClipboardPaylo
     None
 }
 
+thread_local! {
+    static HYDRATED_ATTACHMENT_ROOMS: RefCell<HashSet<String>> = RefCell::new(HashSet::new());
+}
+
+pub(crate) fn attachments_pref_key(room: &str) -> String {
+    format!("hub.attachments.{room}")
+}
+
+pub(crate) fn load_staged_from_prefs(room: &str) -> Vec<StagedAttachment> {
+    let Some(raw) = prefs::get(&attachments_pref_key(room)) else {
+        return Vec::new();
+    };
+    let Ok(items) = serde_json::from_str::<Vec<StagedAttachment>>(&raw) else {
+        return Vec::new();
+    };
+    items
+        .into_iter()
+        .filter(|item| !item.id.trim().is_empty() && !item.path.trim().is_empty())
+        .take(MAX_ATTACHMENTS)
+        .collect()
+}
+
+pub(crate) fn save_staged_to_prefs(room: &str, items: &[StagedAttachment]) {
+    let key = attachments_pref_key(room);
+    if items.is_empty() {
+        prefs::remove(&key);
+    } else if let Ok(json) = serde_json::to_string(items) {
+        prefs::set(&key, &json);
+    }
+}
+
+fn mark_room_hydrated(room: &str) -> bool {
+    HYDRATED_ATTACHMENT_ROOMS.with(|rooms| rooms.borrow_mut().insert(room.to_string()))
+}
+
+fn is_room_hydrated(room: &str) -> bool {
+    HYDRATED_ATTACHMENT_ROOMS.with(|rooms| rooms.borrow().contains(room))
+}
+
 impl Hub {
+    /// 启动或首次进入会话时从 `prefs`（`hub.attachments.<room>`）恢复待发附件（G-014）。
+    pub fn ensure_staged_hydrated(&mut self, room: &str, cx: &mut Context<Self>) {
+        if !mark_room_hydrated(room) || self.pending_attachments.contains_key(room) {
+            return;
+        }
+        let persisted = load_staged_from_prefs(room);
+        if !persisted.is_empty() {
+            self.pending_attachments.insert(room.to_string(), persisted);
+            cx.notify();
+        }
+    }
+
     pub fn staged_for(&self, room: &str) -> &[StagedAttachment] {
         self.pending_attachments
             .get(room)
@@ -195,28 +250,41 @@ impl Hub {
         items: Vec<StagedAttachment>,
         cx: &mut Context<Self>,
     ) {
+        self.ensure_staged_hydrated(room, cx);
         if items.is_empty() {
             return;
         }
-        let list = self.pending_attachments.entry(room.to_string()).or_default();
-        for item in items {
-            if list.len() >= MAX_ATTACHMENTS {
-                self.toast("一条消息最多20个附件", true, cx);
-                break;
+        let mut overflow = false;
+        let snapshot = {
+            let list = self.pending_attachments.entry(room.to_string()).or_default();
+            for item in items {
+                if list.len() >= MAX_ATTACHMENTS {
+                    overflow = true;
+                    break;
+                }
+                if !list.iter().any(|existing| existing.id == item.id) {
+                    list.push(item);
+                }
             }
-            if !list.iter().any(|existing| existing.id == item.id) {
-                list.push(item);
-            }
+            list.clone()
+        };
+        save_staged_to_prefs(room, &snapshot);
+        if overflow {
+            self.toast("一条消息最多20个附件", true, cx);
         }
         cx.notify();
     }
 
     pub fn remove_staged_attachment(&mut self, room: &str, id: &str, cx: &mut Context<Self>) {
+        self.ensure_staged_hydrated(room, cx);
         if let Some(list) = self.pending_attachments.get_mut(room) {
             list.retain(|item| item.id != id);
+            save_staged_to_prefs(room, list);
             if list.is_empty() {
                 self.pending_attachments.remove(room);
             }
+        } else {
+            save_staged_to_prefs(room, &[]);
         }
         cx.notify();
     }
@@ -225,8 +293,15 @@ impl Hub {
         if sent.is_empty() {
             return;
         }
+        if mark_room_hydrated(room) && !self.pending_attachments.contains_key(room) {
+            let persisted = load_staged_from_prefs(room);
+            if !persisted.is_empty() {
+                self.pending_attachments.insert(room.to_string(), persisted);
+            }
+        }
         if let Some(list) = self.pending_attachments.get_mut(room) {
             list.retain(|item| !sent.iter().any(|s| s.id == item.id));
+            save_staged_to_prefs(room, list);
             if list.is_empty() {
                 self.pending_attachments.remove(room);
             }
@@ -256,7 +331,8 @@ impl Hub {
         .detach();
     }
 
-    fn stage_paths_for_room(&mut self, room: String, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
+    pub fn stage_paths_for_room(&mut self, room: String, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
+        self.ensure_staged_hydrated(&room, cx);
         let current = self.staged_for(&room).len();
         if current + paths.len() > MAX_ATTACHMENTS {
             return self.toast("一条消息最多20个附件", true, cx);
@@ -305,6 +381,40 @@ impl Hub {
         .detach();
     }
 
+    fn invoke_paste_clipboard_files_for_room(
+        &mut self,
+        room: String,
+        fallback_paths: Vec<PathBuf>,
+        cx: &mut Context<Self>,
+    ) {
+        self.begin_staging(&room, cx);
+        let task = invoke::<Vec<StagedAttachment>>(
+            cx,
+            "paste_clipboard_files",
+            json!({ "conversationId": room }),
+        );
+        cx.spawn(async move |this, cx| {
+            match task.await {
+                Ok(items) if !items.is_empty() => {
+                    let _ = this.update(cx, |this, cx| {
+                        this.push_staged_attachments(&room, items, cx);
+                    });
+                }
+                Ok(_) if !fallback_paths.is_empty() => {
+                    let _ = this.update(cx, |this, cx| {
+                        this.stage_paths_for_room(room.clone(), fallback_paths, cx);
+                    });
+                }
+                Ok(_) => {}
+                Err(e) => {
+                    let _ = this.update(cx, |this, cx| this.toast(e, true, cx));
+                }
+            }
+            let _ = this.update(cx, |this, cx| this.end_staging(&room, cx));
+        })
+        .detach();
+    }
+
     /// 输入框 `Ctrl+V` 粘贴拦截：剪贴板有图片转 PNG 调 `stage_attachment`；有文件走 `paste_clipboard_files`（或回退路径读取）。
     pub fn paste_clipboard_for_room(
         &mut self,
@@ -312,10 +422,18 @@ impl Hub {
         clipboard: &ClipboardItem,
         cx: &mut Context<Self>,
     ) -> bool {
+        let desktop_only = transport::supports_desktop_only(cx);
         let Some(payload) = extract_clipboard_payload(clipboard) else {
+            // 剪贴板既非图片/路径又无纯文本时（如 Windows CF_HDROP），回退请求后端读系统剪贴板文件（G-037）。
+            if desktop_only && clipboard.text().is_none_or(|t| t.is_empty()) {
+                if self.staged_for(&room).len() >= MAX_ATTACHMENTS {
+                    self.toast("一条消息最多20个附件", true, cx);
+                } else {
+                    self.invoke_paste_clipboard_files_for_room(room, Vec::new(), cx);
+                }
+            }
             return false;
         };
-        let desktop_only = transport::supports_desktop_only(cx);
         match payload {
             ClipboardPayload::Image { format, bytes } => {
                 if self.staged_for(&room).len() >= MAX_ATTACHMENTS {
@@ -365,31 +483,7 @@ impl Hub {
             }
             ClipboardPayload::Paths(paths) => {
                 if desktop_only {
-                    self.begin_staging(&room, cx);
-                    let task = invoke::<Vec<StagedAttachment>>(
-                        cx,
-                        "paste_clipboard_files",
-                        json!({ "conversationId": room }),
-                    );
-                    cx.spawn(async move |this, cx| {
-                        match task.await {
-                            Ok(items) if !items.is_empty() => {
-                                let _ = this.update(cx, |this, cx| {
-                                    this.push_staged_attachments(&room, items, cx);
-                                });
-                            }
-                            Ok(_) => {
-                                let _ = this.update(cx, |this, cx| {
-                                    this.stage_paths_for_room(room.clone(), paths, cx);
-                                });
-                            }
-                            Err(e) => {
-                                let _ = this.update(cx, |this, cx| this.toast(e, true, cx));
-                            }
-                        }
-                        let _ = this.update(cx, |this, cx| this.end_staging(&room, cx));
-                    })
-                    .detach();
+                    self.invoke_paste_clipboard_files_for_room(room, paths, cx);
                 } else {
                     self.stage_paths_for_room(room, paths, cx);
                 }
@@ -424,6 +518,43 @@ impl Hub {
         .detach();
     }
 
+    fn invoke_paste_clipboard_files_for_answer(
+        &mut self,
+        room: String,
+        input: Entity<TextareaState>,
+        fallback_paths: Vec<PathBuf>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let task = invoke::<Vec<StagedAttachment>>(
+            cx,
+            "paste_clipboard_files",
+            json!({ "conversationId": room }),
+        );
+        cx.spawn_in(window, async move |this, cx| {
+            match task.await {
+                Ok(items) if !items.is_empty() => {
+                    let _ = this.update_in(cx, |_, window, cx| {
+                        input.update(cx, |s, cx| {
+                            let next = append_answer_attachments(&s.value(), &items);
+                            s.set_value(next, window, cx);
+                        });
+                    });
+                }
+                Ok(_) if !fallback_paths.is_empty() => {
+                    let _ = this.update_in(cx, |this, window, cx| {
+                        this.stage_paths_for_answer(room.clone(), fallback_paths, input, window, cx);
+                    });
+                }
+                Ok(_) => {}
+                Err(e) => {
+                    let _ = this.update(cx, |this, cx| this.toast(e, true, cx));
+                }
+            }
+        })
+        .detach();
+    }
+
     /// 协作问答输入框 `Ctrl+V` 粘贴图片/文件：暂存后追加 `[附件] 名称：路径` 到回答框。
     pub fn paste_clipboard_for_answer(
         &mut self,
@@ -433,10 +564,13 @@ impl Hub {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
+        let desktop_only = transport::supports_desktop_only(cx);
         let Some(payload) = extract_clipboard_payload(clipboard) else {
+            if desktop_only && clipboard.text().is_none_or(|t| t.is_empty()) {
+                self.invoke_paste_clipboard_files_for_answer(room, input, Vec::new(), window, cx);
+            }
             return false;
         };
-        let desktop_only = transport::supports_desktop_only(cx);
         match payload {
             ClipboardPayload::Image { format, bytes } => {
                 cx.spawn_in(window, async move |this, cx| {
@@ -483,32 +617,7 @@ impl Hub {
             }
             ClipboardPayload::Paths(paths) => {
                 if desktop_only {
-                    let task = invoke::<Vec<StagedAttachment>>(
-                        cx,
-                        "paste_clipboard_files",
-                        json!({ "conversationId": room }),
-                    );
-                    cx.spawn_in(window, async move |this, cx| {
-                        match task.await {
-                            Ok(items) if !items.is_empty() => {
-                                let _ = this.update_in(cx, |_, window, cx| {
-                                    input.update(cx, |s, cx| {
-                                        let next = append_answer_attachments(&s.value(), &items);
-                                        s.set_value(next, window, cx);
-                                    });
-                                });
-                            }
-                            Ok(_) => {
-                                let _ = this.update_in(cx, |this, window, cx| {
-                                    this.stage_paths_for_answer(room.clone(), paths, input, window, cx);
-                                });
-                            }
-                            Err(e) => {
-                                let _ = this.update(cx, |this, cx| this.toast(e, true, cx));
-                            }
-                        }
-                    })
-                    .detach();
+                    self.invoke_paste_clipboard_files_for_answer(room, input, paths, window, cx);
                 } else {
                     self.stage_paths_for_answer(room, paths, input, window, cx);
                 }
@@ -517,7 +626,7 @@ impl Hub {
         }
     }
 
-    fn stage_paths_for_answer(
+    pub fn stage_paths_for_answer(
         &mut self,
         room: String,
         paths: Vec<PathBuf>,
@@ -586,6 +695,7 @@ pub fn attach_button(id: impl Into<ElementId>) -> Stateful<Div> {
         .text_color(rgb(0x6c6aa8))
         .cursor_pointer()
         .hover(|d| d.bg(rgba(0xffffffb3)))
+        .tooltip(ui::hover_tip("添加图片或附件"))
         .child("＋")
 }
 
@@ -596,22 +706,34 @@ pub fn composer_tray(
     thumbs: &Entity<Thumbs>,
     cx: &mut Context<Hub>,
 ) -> Option<Div> {
-    let items = hub.staged_for(room);
+    let mut items_owned = hub.staged_for(room).to_vec();
+    if items_owned.is_empty() && !hub.pending_attachments.contains_key(room) && !is_room_hydrated(room) {
+        let persisted = load_staged_from_prefs(room);
+        let room_hydrate = room.to_string();
+        let hub_entity = cx.entity().downgrade();
+        cx.defer(move |cx| {
+            let _ = hub_entity.update(cx, |this, cx| this.ensure_staged_hydrated(&room_hydrate, cx));
+        });
+        items_owned = persisted;
+    }
     let saving = hub.is_staging(room);
-    if items.is_empty() && !saving {
+    if items_owned.is_empty() && !saving {
         return None;
     }
-    let items_owned = items.to_vec();
     let room_owned = room.to_string();
     let thumbs = thumbs.clone();
     Some(
-        div()
-            .flex()
-            .flex_wrap()
-            .items_center()
-            .gap(px(8.))
-            .py(px(4.))
-            .children(items_owned.into_iter().map(|item| {
+        div().child(
+            div()
+                .id(SharedString::from(format!("composer-tray-{room_owned}")))
+                .max_h(px(140.))
+                .overflow_y_scroll()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap(px(8.))
+                .py(px(4.))
+                .children(items_owned.into_iter().map(|item| {
                 let is_img = item.mime.starts_with("image/");
                 let kb = (item.bytes as u64 + 1023) / 1024;
                 let path = PathBuf::from(&item.path);
@@ -695,6 +817,7 @@ pub fn composer_tray(
                         .child("正在保存附件…"),
                 )
             }),
+        ),
     )
 }
 
@@ -768,5 +891,27 @@ mod tests {
         assert_eq!(mime_for_path(Path::new("b.jpeg")), "image/jpeg");
         assert_eq!(mime_for_path(Path::new("c.pdf")), "application/pdf");
         assert_eq!(mime_for_path(Path::new("d.bin")), "application/octet-stream");
+    }
+
+    #[test]
+    fn staged_attachments_persist_in_prefs_and_clear_on_empty() {
+        let dir = std::env::temp_dir().join(format!(
+            "tongxi-gpui-att-prefs-{}",
+            uuid::Uuid::new_v4()
+        ));
+        crate::prefs::init(dir.clone());
+        let room = format!("room-{}", uuid::Uuid::new_v4());
+        let att1 = sample_att("a1", "shot.png", "image/png");
+        let att2 = sample_att("a2", "spec.pdf", "application/pdf");
+
+        super::save_staged_to_prefs(&room, &[att1.clone(), att2.clone()]);
+        let loaded = super::load_staged_from_prefs(&room);
+        assert_eq!(loaded, vec![att1, att2]);
+
+        super::save_staged_to_prefs(&room, &[]);
+        assert_eq!(crate::prefs::get(&super::attachments_pref_key(&room)), None);
+        assert!(super::load_staged_from_prefs(&room).is_empty());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

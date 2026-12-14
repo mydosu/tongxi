@@ -2,6 +2,7 @@
 //! 开关时隐藏/唤回主窗口并广播 `hud:active`，以及快捷对话/切换会话/返回主窗口视图。
 
 use std::cell::RefCell;
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
@@ -13,10 +14,19 @@ use gpui_kit::{
     prelude::FluentBuilder as _,
     *,
 };
+use serde_json::json;
 use tongxi_core::core::Core;
 
+use crate::chat;
+use crate::data::{self, Attachment};
 use crate::gpui_shell::GpuiShell;
-use crate::ui::{icon, SANS};
+use crate::md;
+use crate::snapshot;
+use crate::team;
+use crate::thumb;
+use crate::transport::invoke;
+use crate::types::ConversationDetail;
+use crate::ui::{self, icon, LINE, SANS};
 use crate::Hub;
 
 pub const HUD_STATE_FILE: &str = "hud-window.json";
@@ -285,6 +295,109 @@ fn apply_window_pos(hwnd: isize, x: i32, y: i32, width: i32, height: i32) {
     }
 }
 
+#[cfg(windows)]
+fn apply_skip_taskbar(hwnd: isize) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GetWindowLongPtrW, IsWindow, SetWindowLongPtrW, SetWindowPos, GWL_EXSTYLE,
+        SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, WS_EX_APPWINDOW,
+        WS_EX_TOOLWINDOW,
+    };
+    if hwnd == 0 {
+        return;
+    }
+    unsafe {
+        let hwnd = hwnd as *mut _;
+        if IsWindow(hwnd) == 0 {
+            return;
+        }
+        let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+        let next = (ex | WS_EX_TOOLWINDOW as isize) & !(WS_EX_APPWINDOW as isize);
+        if next != ex {
+            SetWindowLongPtrW(hwnd, GWL_EXSTYLE, next);
+            SetWindowPos(
+                hwnd,
+                std::ptr::null_mut(),
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+            );
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn apply_skip_taskbar(_hwnd: isize) {}
+
+fn current_cursor_pos() -> Option<(i32, i32)> {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Foundation::POINT;
+        use windows_sys::Win32::UI::WindowsAndMessaging::GetCursorPos;
+        let mut pt = POINT { x: 0, y: 0 };
+        if unsafe { GetCursorPos(&mut pt) } != 0 {
+            return Some((pt.x, pt.y));
+        }
+    }
+    None
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ResizeDir {
+    N,
+    S,
+    E,
+    W,
+    NE,
+    NW,
+    SE,
+    SW,
+}
+
+/// 八向缩放边界计算：保持对边固定，并限制不小于最小逻辑宽高（`380×160 * scale`）（G-010）。
+pub fn compute_resize_bounds(
+    start: HudBounds,
+    dir: ResizeDir,
+    dx_px: i32,
+    dy_px: i32,
+    scale: f64,
+) -> HudBounds {
+    let scale = if scale > 0.0 { scale } else { 1.0 };
+    let min_w = (HUD_MIN_WIDTH * scale).round() as i32;
+    let min_h = (HUD_MIN_HEIGHT * scale).round() as i32;
+    let start_w = start.width as i32;
+    let start_h = start.height as i32;
+
+    let (x, width) = match dir {
+        ResizeDir::W | ResizeDir::NW | ResizeDir::SW => {
+            let right = start.x + start_w;
+            let new_w = (start_w - dx_px).max(min_w);
+            (right - new_w, new_w as u32)
+        }
+        ResizeDir::E | ResizeDir::NE | ResizeDir::SE => {
+            let new_w = (start_w + dx_px).max(min_w);
+            (start.x, new_w as u32)
+        }
+        ResizeDir::N | ResizeDir::S => (start.x, start.width),
+    };
+
+    let (y, height) = match dir {
+        ResizeDir::N | ResizeDir::NE | ResizeDir::NW => {
+            let bottom = start.y + start_h;
+            let new_h = (start_h - dy_px).max(min_h);
+            (bottom - new_h, new_h as u32)
+        }
+        ResizeDir::S | ResizeDir::SE | ResizeDir::SW => {
+            let new_h = (start_h + dy_px).max(min_h);
+            (start.y, new_h as u32)
+        }
+        ResizeDir::E | ResizeDir::W => (start.y, start.height),
+    };
+
+    HudBounds { x, y, width, height }
+}
+
 // ---------------- 运行时控制 ----------------
 
 enum HudCommand {
@@ -512,13 +625,16 @@ fn open_hud(
     let open_task = gpui_kit::open_window(options, cx, move |window, cx| {
         let hwnd = crate::extract_win32_hwnd(window);
         #[cfg(windows)]
-        apply_window_pos(
-            hwnd,
-            bounds.x,
-            bounds.y,
-            bounds.width as i32,
-            bounds.height as i32,
-        );
+        {
+            apply_window_pos(
+                hwnd,
+                bounds.x,
+                bounds.y,
+                bounds.width as i32,
+                bounds.height as i32,
+            );
+            apply_skip_taskbar(hwnd);
+        }
         {
             let mut rt = runtime_for_win.borrow_mut();
             rt.hud_window = Some(window.window_handle());
@@ -562,13 +678,16 @@ fn close_hud(runtime: &Rc<RefCell<HudRuntime>>, cx: &mut App) -> Result<bool, St
         rt.hud_hwnd = 0;
         (rt.hud_window.take(), Arc::clone(&rt.core), Arc::clone(&rt.shell))
     };
+    let had_window = handle.is_some();
     if let Some(handle) = handle {
         let _ = handle.update(cx, |_, window, _| {
             window.remove_window();
         });
     }
-    shell.focus_main_window();
-    core.events.emit("hud:active", &false);
+    if had_window {
+        shell.focus_main_window();
+        core.events.emit("hud:active", &false);
+    }
     Ok(false)
 }
 
@@ -641,6 +760,49 @@ fn pick_gpui_display(bounds: &HudBounds, scale: f64, cx: &App) -> Option<Display
 
 // ---------------- HUD 视图 ----------------
 
+struct HudRichMessage {
+    own: bool,
+    body: String,
+    thought: String,
+    tool_count: usize,
+    last_tool: Option<String>,
+    attachments: Vec<Attachment>,
+}
+
+struct HudModelContext {
+    conv_id: String,
+    agent_id: String,
+    agent_name: String,
+    current_model: Option<String>,
+    current_effort: Option<String>,
+    default_model: Option<String>,
+    models: Vec<crate::types::ModelOption>,
+}
+
+struct ResizeDragState {
+    dir: ResizeDir,
+    start_cursor: (i32, i32),
+    start_bounds: HudBounds,
+    scale: f64,
+}
+
+struct BarDragState {
+    start_cursor: (i32, i32),
+    start_bounds: HudBounds,
+}
+
+const EFFORT_LABELS: [(&str, &str); 9] = [
+    ("none", "关闭思考"),
+    ("off", "关闭思考"),
+    ("minimal", "最少"),
+    ("low", "低"),
+    ("medium", "中"),
+    ("high", "高"),
+    ("xhigh", "很高"),
+    ("max", "最大"),
+    ("ultra", "Ultra"),
+];
+
 pub struct HudView {
     hub: WeakEntity<Hub>,
     data_dir: PathBuf,
@@ -649,7 +811,13 @@ pub struct HudView {
     input: Entity<TextareaState>,
     scroll: ScrollHandle,
     switcher_open: bool,
+    model_open: bool,
     focused: bool,
+    expanded_thoughts: HashSet<usize>,
+    last_conv_key: String,
+    last_msg_count: usize,
+    resize_drag: Option<ResizeDragState>,
+    bar_drag: Option<BarDragState>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -670,7 +838,12 @@ impl HudView {
 
         let mut subscriptions = vec![
             cx.subscribe_in(&input, window, |this, _, event: &InputEvent, window, cx| match event {
-                InputEvent::PressEnter { shift: false, .. } => this.submit(window, cx),
+                InputEvent::PressEnter { shift: false, .. } => {
+                    let mods = window.modifiers();
+                    if !mods.control && !mods.alt && !mods.platform && !mods.function {
+                        this.submit(window, cx);
+                    }
+                }
                 InputEvent::Focus => {
                     this.focused = true;
                     cx.notify();
@@ -687,6 +860,10 @@ impl HudView {
             }),
             cx.observe_window_activation(window, |this, window, cx| {
                 this.focused = window.is_window_active();
+                if !this.focused {
+                    this.resize_drag = None;
+                    this.bar_drag = None;
+                }
                 cx.notify();
             }),
         ];
@@ -703,35 +880,122 @@ impl HudView {
             input,
             scroll: ScrollHandle::new(),
             switcher_open: false,
+            model_open: false,
             focused: true,
+            expanded_thoughts: HashSet::new(),
+            last_conv_key: String::new(),
+            last_msg_count: 0,
+            resize_drag: None,
+            bar_drag: None,
             _subscriptions: subscriptions,
         }
     }
 
-    fn persist_bounds(&self, window: &Window) {
+    fn current_bounds(&self, window: &Window) -> HudBounds {
         #[cfg(windows)]
-        let current = read_window_rect(self.hwnd);
-        #[cfg(not(windows))]
-        let current = {
-            let b = window.bounds();
-            let s = window.scale_factor();
-            Some(HudBounds {
-                x: (f32::from(b.origin.x) * s).round() as i32,
-                y: (f32::from(b.origin.y) * s).round() as i32,
-                width: (f32::from(b.size.width) * s).round().max(1.0) as u32,
-                height: (f32::from(b.size.height) * s).round().max(1.0) as u32,
-            })
-        };
-        let _ = window;
-        let Some(next) = current else {
-            return;
-        };
+        if let Some(b) = read_window_rect(self.hwnd) {
+            return b;
+        }
+        let b = window.bounds();
+        let s = window.scale_factor();
+        HudBounds {
+            x: (f32::from(b.origin.x) * s).round() as i32,
+            y: (f32::from(b.origin.y) * s).round() as i32,
+            width: (f32::from(b.size.width) * s).round().max(1.0) as u32,
+            height: (f32::from(b.size.height) * s).round().max(1.0) as u32,
+        }
+    }
+
+    fn persist_bounds(&self, window: &Window) {
+        let next = self.current_bounds(window);
         let mut guard = self.remembered.lock().unwrap_or_else(|e| e.into_inner());
         if guard.as_ref() == Some(&next) {
             return;
         }
         *guard = Some(next);
         write_hud_bounds(&self.data_dir, &next);
+    }
+
+    fn begin_resize(&mut self, dir: ResizeDir, window: &Window) {
+        let Some(start_cursor) = current_cursor_pos() else {
+            return;
+        };
+        let start_bounds = self.current_bounds(window);
+        self.bar_drag = None;
+        self.resize_drag = Some(ResizeDragState {
+            dir,
+            start_cursor,
+            start_bounds,
+            scale: window.scale_factor() as f64,
+        });
+    }
+
+    fn begin_bar_drag(&mut self, window: &Window) {
+        if self.resize_drag.is_some() {
+            return;
+        }
+        let Some(start_cursor) = current_cursor_pos() else {
+            return;
+        };
+        self.bar_drag = Some(BarDragState {
+            start_cursor,
+            start_bounds: self.current_bounds(window),
+        });
+    }
+
+    fn handle_mouse_move(&mut self, _window: &Window, cx: &mut Context<Self>) {
+        if let Some(drag) = &self.resize_drag {
+            if let Some((cx_pos, cy_pos)) = current_cursor_pos() {
+                let next = compute_resize_bounds(
+                    drag.start_bounds,
+                    drag.dir,
+                    cx_pos - drag.start_cursor.0,
+                    cy_pos - drag.start_cursor.1,
+                    drag.scale,
+                );
+                #[cfg(windows)]
+                apply_window_pos(
+                    self.hwnd,
+                    next.x,
+                    next.y,
+                    next.width as i32,
+                    next.height as i32,
+                );
+                *self.remembered.lock().unwrap_or_else(|e| e.into_inner()) = Some(next);
+                self.scroll.scroll_to_bottom();
+                cx.notify();
+            }
+            return;
+        }
+        if let Some(drag) = &self.bar_drag {
+            if let Some((cx_pos, cy_pos)) = current_cursor_pos() {
+                let nx = drag.start_bounds.x + (cx_pos - drag.start_cursor.0);
+                let ny = drag.start_bounds.y + (cy_pos - drag.start_cursor.1);
+                let next = HudBounds {
+                    x: nx,
+                    y: ny,
+                    width: drag.start_bounds.width,
+                    height: drag.start_bounds.height,
+                };
+                #[cfg(windows)]
+                apply_window_pos(
+                    self.hwnd,
+                    next.x,
+                    next.y,
+                    next.width as i32,
+                    next.height as i32,
+                );
+                *self.remembered.lock().unwrap_or_else(|e| e.into_inner()) = Some(next);
+            }
+        }
+    }
+
+    fn end_window_drag(&mut self, window: &Window) {
+        if self.resize_drag.take().is_some() || self.bar_drag.take().is_some() {
+            let bounds = self.current_bounds(window);
+            *self.remembered.lock().unwrap_or_else(|e| e.into_inner()) = Some(bounds);
+            write_hud_bounds(&self.data_dir, &bounds);
+        }
     }
 
     fn submit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -750,6 +1014,232 @@ impl HudView {
             }
         }
     }
+
+    fn apply_session_settings(
+        &mut self,
+        conv_id: String,
+        agent_id: String,
+        model: Option<String>,
+        effort: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(hub) = self.hub.upgrade() else {
+            return;
+        };
+        self.model_open = false;
+        cx.notify();
+        let task = invoke::<ConversationDetail>(
+            cx,
+            "set_session_settings",
+            json!({
+                "id": conv_id,
+                "agentId": agent_id,
+                "model": model,
+                "reasoningEffort": effort,
+            }),
+        );
+        cx.spawn(async move |_, cx| match task.await {
+            Ok(updated) => {
+                let _ = hub.update(cx, |hub, cx| {
+                    if hub
+                        .detail
+                        .as_ref()
+                        .is_some_and(|d| d.conversation.id == updated.conversation.id)
+                    {
+                        hub.detail = Some(updated);
+                    }
+                    hub.toast("会话设置已保存", false, cx);
+                    cx.notify();
+                });
+            }
+            Err(err) => {
+                let _ = hub.update(cx, |hub, cx| hub.toast(err, true, cx));
+            }
+        })
+        .detach();
+    }
+}
+
+fn collect_rich_view_data(
+    hub: &Hub,
+    fallback: &HudSnapshot,
+) -> (String, Vec<HudRichMessage>, Option<HudModelContext>) {
+    if let Some(room) = &hub.room {
+        let key = format!("room:{}", room.chat);
+        let msgs = room
+            .entries
+            .iter()
+            .map(|e| {
+                let busy = data::entry_busy(&e.status);
+                let clean = chat::strip_question_blocks(&e.body, busy);
+                HudRichMessage {
+                    own: !e.agent && e.author == "user",
+                    body: if clean.is_empty() && busy {
+                        "正在等待原生输出…".into()
+                    } else {
+                        clean
+                    },
+                    thought: e.thought.clone(),
+                    tool_count: e.tools.len(),
+                    last_tool: e.tools.last().map(|t| t.title.clone()),
+                    attachments: e.attachments.clone(),
+                }
+            })
+            .collect();
+        let model_ctx = hub.detail.as_ref().map(|d| {
+            let sess = d.sessions.iter().find(|s| s.agent_id == room.agent);
+            let rt = hub.runtimes.get(snapshot::base_agent(&room.agent));
+            HudModelContext {
+                conv_id: room.chat.clone(),
+                agent_id: room.agent.clone(),
+                agent_name: hub.member_name(&room.agent),
+                current_model: sess.and_then(|s| s.model.clone()),
+                current_effort: sess.and_then(|s| s.reasoning_effort.clone()),
+                default_model: rt.and_then(|r| r.default_model.clone()),
+                models: rt.map(|r| r.models.clone()).unwrap_or_default(),
+            }
+        });
+        return (key, msgs, model_ctx);
+    }
+
+    if let (Some(detail), Some(team)) = (&hub.detail, &hub.team) {
+        let key = format!("team:{}", detail.conversation.id);
+        let msgs = team
+            .items
+            .iter()
+            .map(|item| match item {
+                team::Item::Relay { relay, .. } => {
+                    let text = match relay {
+                        team::Relay::Handoff { to, text } => {
+                            format!("**{} → {to}**\n\n{text}", hub.leader)
+                        }
+                        team::Relay::Return { who, task, state, .. } => {
+                            format!("**{who}** 任务 {task} · {state}")
+                        }
+                        team::Relay::Note { text } => text.clone(),
+                    };
+                    HudRichMessage {
+                        own: false,
+                        body: text,
+                        thought: String::new(),
+                        tool_count: 0,
+                        last_tool: None,
+                        attachments: Vec::new(),
+                    }
+                }
+                team::Item::Message {
+                    own,
+                    body,
+                    attachments,
+                    ..
+                } => HudRichMessage {
+                    own: *own,
+                    body: chat::strip_question_blocks(body, false),
+                    thought: String::new(),
+                    tool_count: 0,
+                    last_tool: None,
+                    attachments: attachments.clone(),
+                },
+            })
+            .collect();
+        let brain = detail
+            .project_agent_chats
+            .iter()
+            .find(|c| c.agent_id.ends_with("-brain"));
+        let model_ctx = brain.map(|b| {
+            let sess = detail.sessions.iter().find(|s| s.agent_id == b.agent_id);
+            let rt = hub.runtimes.get(snapshot::base_agent(&b.agent_id));
+            HudModelContext {
+                conv_id: b.conversation_id.clone(),
+                agent_id: b.agent_id.clone(),
+                agent_name: hub.member_name(&b.agent_id),
+                current_model: sess.and_then(|s| s.model.clone()),
+                current_effort: sess.and_then(|s| s.reasoning_effort.clone()),
+                default_model: rt.and_then(|r| r.default_model.clone()),
+                models: rt.map(|r| r.models.clone()).unwrap_or_default(),
+            }
+        });
+        return (key, msgs, model_ctx);
+    }
+
+    if let (Some(detail), Some(chat)) = (&hub.detail, &hub.chat) {
+        let key = format!("chat:{}", chat.conversation);
+        let msgs = chat
+            .entries
+            .iter()
+            .map(|e| {
+                let busy = data::entry_busy(&e.status);
+                let clean = chat::strip_question_blocks(&e.body, busy);
+                HudRichMessage {
+                    own: !e.agent && e.author == "user",
+                    body: if clean.is_empty() && busy {
+                        "正在等待回复…".into()
+                    } else {
+                        clean
+                    },
+                    thought: e.thought.clone(),
+                    tool_count: e.tools.len(),
+                    last_tool: e.tools.last().map(|t| t.title.clone()),
+                    attachments: e.attachments.clone(),
+                }
+            })
+            .collect();
+        let first_agent = detail.conversation.members.first().cloned().unwrap_or_default();
+        let model_ctx = (!first_agent.is_empty()).then(|| {
+            let sess = detail.sessions.iter().find(|s| s.agent_id == first_agent);
+            let rt = hub.runtimes.get(snapshot::base_agent(&first_agent));
+            HudModelContext {
+                conv_id: chat.conversation.clone(),
+                agent_id: first_agent.clone(),
+                agent_name: hub.member_name(&first_agent),
+                current_model: sess.and_then(|s| s.model.clone()),
+                current_effort: sess.and_then(|s| s.reasoning_effort.clone()),
+                default_model: rt.and_then(|r| r.default_model.clone()),
+                models: rt.map(|r| r.models.clone()).unwrap_or_default(),
+            }
+        });
+        return (key, msgs, model_ctx);
+    }
+
+    let msgs = fallback
+        .messages
+        .iter()
+        .map(|m| HudRichMessage {
+            own: m.own,
+            body: m.text.clone(),
+            thought: String::new(),
+            tool_count: 0,
+            last_tool: None,
+            attachments: Vec::new(),
+        })
+        .collect();
+    (String::new(), msgs, None)
+}
+
+fn effort_label(effort: &str) -> &str {
+    EFFORT_LABELS
+        .iter()
+        .find(|(k, _)| *k == effort)
+        .map(|(_, v)| *v)
+        .unwrap_or(effort)
+}
+
+fn hud_icon_button(id: &'static str, label: SharedString, tip: &'static str) -> Stateful<Div> {
+    div()
+        .id(id)
+        .size(px(30.))
+        .flex_none()
+        .rounded_full()
+        .flex()
+        .items_center()
+        .justify_center()
+        .text_size(px(14.))
+        .text_color(rgb(0x5d6788))
+        .cursor_pointer()
+        .hover(|d| d.bg(rgb(0xeef0f2)).text_color(rgb(0x2c3036)))
+        .tooltip(ui::hover_tip(tip))
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .child(label)
 }
 
 impl Render for HudView {
@@ -759,6 +1249,33 @@ impl Render for HudView {
             .upgrade()
             .map(|h| h.read(cx).hud_snapshot())
             .unwrap_or_default();
+
+        // 若有待发附件未从 prefs 恢复，确保触发水合（G-014）
+        if let (Some(room), Some(hub)) = (snapshot.attachment_room.as_ref(), self.hub.upgrade()) {
+            let needs_hydrate = !hub.read(cx).pending_attachments.contains_key(room);
+            if needs_hydrate {
+                let r = room.clone();
+                let hub_weak = self.hub.clone();
+                cx.defer(move |cx| {
+                    if let Some(hub) = hub_weak.upgrade() {
+                        let _ = hub.update(cx, |hub, cx| hub.ensure_staged_hydrated(&r, cx));
+                    }
+                });
+            }
+        }
+
+        let (conv_key, rich_messages, model_ctx) = self
+            .hub
+            .upgrade()
+            .map(|h| collect_rich_view_data(h.read(cx), &snapshot))
+            .unwrap_or_else(|| (String::new(), Vec::new(), None));
+        let thumbs_opt = self.hub.upgrade().map(|h| h.read(cx).thumbs.clone());
+
+        if conv_key != self.last_conv_key || rich_messages.len() != self.last_msg_count {
+            self.last_conv_key = conv_key;
+            self.last_msg_count = rich_messages.len();
+            self.scroll.scroll_to_bottom();
+        }
 
         let status_dot = if snapshot.busy {
             rgb(0xb5873a)
@@ -771,47 +1288,47 @@ impl Render for HudView {
         let target_conv = snapshot.attachment_room.clone();
         let hub_for_paste = self.hub.clone();
         let attach_room = target_conv.clone();
+        let drop_room = target_conv.clone();
+        let remove_room = target_conv.clone();
         let hub_for_attach = self.hub.clone();
+        let hub_for_remove = self.hub.clone();
         let hub_for_stop = self.hub.clone();
         let hub_for_switch = self.hub.clone();
+        let hub_for_drop = self.hub.clone();
+        let hub_for_esc = self.hub.clone();
         let pending_count = snapshot.pending_attachments.len();
 
-        let input_area = Textarea::new(&self.input)
-            .appearance(false)
-            .h(px(28.))
-            .when_some(target_conv, |ta, room| {
-                ta.on_paste(move |clipboard, _window, cx| {
-                    let Some(hub) = hub_for_paste.upgrade() else {
-                        return false;
-                    };
-                    let mut handled = false;
-                    let _ = hub.update(cx, |hub, cx| {
-                        handled = hub.paste_clipboard_for_room(room.clone(), clipboard, cx);
-                    });
-                    handled
-                })
-            });
+        let win_w = f32::from(window.viewport_size().width);
+        let input_text = self.input.read(cx).value().to_string();
+        let est_w = (win_w - 280.0).max(120.0);
+        let input_h = ui::estimate_textarea_height(&input_text, est_w, 22.5, 30.0, 96.0, None);
 
-        let bar = div()
-            .flex_none()
+        let input_area = div()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(
+                Textarea::new(&self.input)
+                    .appearance(false)
+                    .h(px(input_h))
+                    .when_some(target_conv, |ta, room| {
+                        ta.on_paste(move |clipboard, _window, cx| {
+                            let Some(hub) = hub_for_paste.upgrade() else {
+                                return false;
+                            };
+                            let mut handled = false;
+                            let _ = hub.update(cx, |hub, cx| {
+                                handled = hub.paste_clipboard_for_room(room.clone(), clipboard, cx);
+                            });
+                            handled
+                        })
+                    }),
+            );
+
+        let bar_top_row = div()
             .w_full()
-            .rounded(px(12.))
-            .bg(rgba(0xffffffeb))
-            .border_1()
-            .border_color(rgba(0xe3e5e8ff))
-            .px(px(8.))
-            .py(px(5.))
             .flex()
             .items_center()
-            .gap(px(6.))
-            .shadow(vec![BoxShadow {
-                color: rgba(0x20243a24).into(),
-                offset: point(px(0.), px(6.)),
-                blur_radius: px(18.),
-                spread_radius: px(0.),
-                inset: false,
-            }])
-            // 拖动手柄：可按住拖动 HUD 浮窗（独立非按钮区域）
+            .gap(px(4.))
+            // 拖动手柄：可按住拖动 HUD 浮窗
             .child(
                 div()
                     .id("hud-drag-grip")
@@ -826,17 +1343,19 @@ impl Render for HudView {
                     .text_color(rgb(0x8d939c))
                     .cursor_grab()
                     .hover(|d| d.bg(rgb(0xeef0f2)).text_color(rgb(0x4b5059)))
+                    .tooltip(ui::hover_tip("按住拖动 HUD"))
                     .window_control_area(WindowControlArea::Drag)
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .child("⋮⋮"),
             )
             // 当前会话切换胶囊
             .child(
                 div()
                     .id("hud-conv-pill")
-                    .max_w(px(150.))
-                    .h(px(26.))
+                    .max_w(px(148.))
+                    .h(px(28.))
                     .px(px(8.))
-                    .rounded(px(8.))
+                    .rounded(px(10.))
                     .bg(if self.switcher_open {
                         rgba(0xa598d826)
                     } else {
@@ -847,8 +1366,13 @@ impl Render for HudView {
                     .gap(px(5.))
                     .cursor_pointer()
                     .hover(|d| d.bg(rgb(0xe9ebf1)))
+                    .tooltip(ui::hover_tip("切换会话"))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.switcher_open = !this.switcher_open;
+                        if this.switcher_open {
+                            this.model_open = false;
+                        }
                         cx.notify();
                     }))
                     .child(div().size(px(6.)).flex_none().rounded_full().bg(status_dot))
@@ -869,46 +1393,52 @@ impl Render for HudView {
                             .child(if self.switcher_open { "▴" } else { "▾" }),
                     ),
             )
-            // 紧凑输入框
+            // 自动长高输入框（15px 字号 / 22.5px 行高，30..=96px，G-012 / G-062）
             .child(
                 div()
                     .flex_1()
                     .min_w_0()
-                    .text_size(px(13.5))
+                    .text_size(px(15.))
+                    .line_height(px(22.5))
                     .text_color(rgb(0x39404f))
                     .child(input_area),
             )
-            // 附件按钮
+            // 附件按钮（30×30 圆，G-062）
             .when_some(attach_room, |d, room| {
                 d.child(
-                    div()
-                        .id("hud-attach")
-                        .size(px(24.))
-                        .flex_none()
-                        .rounded(px(6.))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .text_size(px(13.))
-                        .text_color(if pending_count > 0 {
-                            rgb(0x7f74b4)
-                        } else {
-                            rgb(0x6b747f)
-                        })
-                        .cursor_pointer()
-                        .hover(|d| d.bg(rgb(0xf1f2f4)))
-                        .on_click(move |_, _, cx| {
-                            if let Some(hub) = hub_for_attach.upgrade() {
-                                let _ = hub.update(cx, |hub, cx| {
-                                    hub.pick_attachments_for_room(room.clone(), cx);
-                                });
-                            }
-                        })
-                        .child(if pending_count > 0 {
+                    hud_icon_button(
+                        "hud-attach",
+                        if pending_count > 0 {
                             SharedString::from(format!("+{pending_count}"))
                         } else {
                             SharedString::from("＋")
-                        }),
+                        },
+                        "添加图片或附件",
+                    )
+                    .when(pending_count > 0, |b| b.text_color(rgb(0x7f74b4)))
+                    .on_click(move |_, _, cx| {
+                        if let Some(hub) = hub_for_attach.upgrade() {
+                            let _ = hub.update(cx, |hub, cx| {
+                                hub.pick_attachments_for_room(room.clone(), cx);
+                            });
+                        }
+                    }),
+                )
+            })
+            // 模型与思考强度切换按钮（#hud-model，G-012 / G-062）
+            .when(model_ctx.is_some(), |d| {
+                d.child(
+                    hud_icon_button("hud-model", "⌄".into(), "模型与思考强度")
+                        .when(self.model_open, |b| {
+                            b.bg(rgba(0xa598d826)).text_color(rgb(0x4b5373))
+                        })
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.model_open = !this.model_open;
+                            if this.model_open {
+                                this.switcher_open = false;
+                            }
+                            cx.notify();
+                        })),
                 )
             })
             // 停止按钮（正在回复时显示）
@@ -916,18 +1446,20 @@ impl Render for HudView {
                 d.child(
                     div()
                         .id("hud-stop")
-                        .h(px(24.))
-                        .px(px(8.))
+                        .h(px(28.))
+                        .px(px(9.))
                         .flex_none()
-                        .rounded(px(6.))
+                        .rounded_full()
                         .bg(rgba(0xb4473a1f))
                         .flex()
                         .items_center()
                         .gap(px(4.))
-                        .text_size(px(11.))
+                        .text_size(px(11.5))
                         .text_color(rgb(0xb4473a))
                         .cursor_pointer()
                         .hover(|d| d.bg(rgba(0xb4473a33)))
+                        .tooltip(ui::hover_tip("停止当前回复（Esc）"))
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                         .on_click(move |_, _, cx| {
                             if let Some(hub) = hub_for_stop.upgrade() {
                                 let _ = hub.update(cx, |hub, cx| hub.stop_from_hud(cx));
@@ -936,44 +1468,140 @@ impl Render for HudView {
                         .child("■ 停止"),
                 )
             })
-            // 发送按钮
+            // 发送按钮（30×30 圆，G-062）
             .child(
                 div()
                     .id("hud-send")
-                    .size(px(24.))
+                    .size(px(30.))
                     .flex_none()
-                    .rounded(px(12.))
+                    .rounded_full()
                     .bg(rgb(0x7f74b4))
                     .flex()
                     .items_center()
                     .justify_center()
                     .cursor_pointer()
                     .hover(|d| d.bg(rgb(0x6d61a6)))
+                    .tooltip(ui::hover_tip("发送消息（Enter）"))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .on_click(cx.listener(|this, _, window, cx| this.submit(window, cx)))
-                    .child(icon("arrow", 12., white())),
+                    .child(icon("arrow", 13., white())),
             )
-            // 返回主窗口按钮
+            // 返回主窗口按钮（30×30 圆，G-062）
             .child(
-                div()
-                    .id("hud-exit")
-                    .h(px(24.))
-                    .px(px(8.))
-                    .flex_none()
-                    .rounded(px(12.))
-                    .border_1()
-                    .border_color(rgb(0xe3e5e8))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .text_size(px(11.))
-                    .text_color(rgb(0x5d6788))
-                    .cursor_pointer()
-                    .hover(|d| d.bg(rgb(0xf1f2f4)).text_color(rgb(0x2c3036)))
-                    .on_click(|_, _, cx| {
+                hud_icon_button("hud-exit", "×".into(), "退出 HUD（回到主窗口）").on_click(
+                    |_, _, cx| {
                         let _ = set_hud_enabled(false, cx);
-                    })
-                    .child("主窗"),
+                    },
+                ),
             );
+
+        // 待发附件放在输入胶囊内底层（可点击 × 删除，G-012）
+        let bar_attachments = (!snapshot.pending_attachments.is_empty()).then(|| {
+            let items = snapshot.pending_attachments.clone();
+            div()
+                .w_full()
+                .pt(px(4.))
+                .px(px(6.))
+                .border_t_1()
+                .border_color(rgba(0xe3e5e899))
+                .flex()
+                .flex_wrap()
+                .gap(px(6.))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .children(items.into_iter().map(|att| {
+                    let is_img = att.mime.starts_with("image/");
+                    let kb = (att.bytes as u64 + 1023) / 1024;
+                    let thumb_img = is_img
+                        .then(|| {
+                            thumbs_opt
+                                .as_ref()
+                                .and_then(|ts| thumb(ts, Path::new(&att.path), cx))
+                        })
+                        .flatten();
+                    let rm_room = remove_room.clone();
+                    let rm_id = att.id.clone();
+                    let hub_rm = hub_for_remove.clone();
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(5.))
+                        .max_w(px(210.))
+                        .pl(px(6.))
+                        .pr(px(4.))
+                        .py(px(3.))
+                        .rounded(px(8.))
+                        .border_1()
+                        .border_color(rgba(LINE))
+                        .bg(rgb(0xf6f6fa))
+                        .text_size(px(11.))
+                        .text_color(rgb(0x4b5373))
+                        .when_some(thumb_img, |d, img_arc| {
+                            d.child(
+                                img(img_arc)
+                                    .size(px(20.))
+                                    .rounded(px(4.))
+                                    .object_fit(ObjectFit::Contain),
+                            )
+                        })
+                        .child(
+                            div()
+                                .min_w_0()
+                                .truncate()
+                                .child(format!("{} · {kb}KB", att.name)),
+                        )
+                        .child(
+                            div()
+                                .id(SharedString::from(format!("hud-rm-{}", att.id)))
+                                .size(px(16.))
+                                .rounded_full()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .text_size(px(11.))
+                                .text_color(rgb(0x7f86a3))
+                                .cursor_pointer()
+                                .hover(|d| d.bg(rgba(0xb4473a1f)).text_color(rgb(0xb4473a)))
+                                .on_click(move |_, _, cx| {
+                                    if let (Some(room), Some(hub)) = (&rm_room, hub_rm.upgrade()) {
+                                        let _ = hub.update(cx, |hub, cx| {
+                                            hub.remove_staged_attachment(room, &rm_id, cx);
+                                        });
+                                    }
+                                })
+                                .child("×"),
+                        )
+                }))
+        });
+
+        let bar = div()
+            .id("hud-bar")
+            .flex_none()
+            .w_full()
+            .rounded(px(22.))
+            .bg(rgba(0xffffffeb))
+            .border_1()
+            .border_color(rgba(0xe3e5e8ff))
+            .pt(px(6.))
+            .pr(px(6.))
+            .pb(px(6.))
+            .pl(px(8.))
+            .flex()
+            .flex_col()
+            .gap(px(4.))
+            .cursor_grab()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, window, _| this.begin_bar_drag(window)),
+            )
+            .shadow(vec![BoxShadow {
+                color: rgba(0x20243a24).into(),
+                offset: point(px(0.), px(6.)),
+                blur_radius: px(18.),
+                spread_radius: px(0.),
+                inset: false,
+            }])
+            .child(bar_top_row)
+            .when_some(bar_attachments, |d, tray| d.child(tray));
 
         let switcher = self.switcher_open.then(|| {
             div()
@@ -982,7 +1610,7 @@ impl Render for HudView {
                 .w_full()
                 .max_h(px(120.))
                 .overflow_y_scroll()
-                .rounded(px(10.))
+                .rounded(px(12.))
                 .bg(rgba(0x141720eb))
                 .border_1()
                 .border_color(rgba(0xffffff24))
@@ -1026,105 +1654,420 @@ impl Render for HudView {
                 }))
         });
 
-        let scrim = if self.focused || self.switcher_open || !snapshot.messages.is_empty() {
-            rgba(0x0c0e12b8)
-        } else {
-            rgba(0x0c0e128c)
-        };
-
-        let body = div()
-            .id("hud-messages")
-            .track_scroll(&self.scroll)
-            .flex_1()
-            .min_h_0()
-            .w_full()
-            .overflow_y_scroll()
-            .rounded(px(12.))
-            .bg(scrim)
-            .border_1()
-            .border_color(rgba(0xffffff1f))
-            .px(px(12.))
-            .py(px(10.))
-            .flex()
-            .flex_col()
-            .gap(px(8.))
-            .when(!snapshot.pending_attachments.is_empty(), |d| {
-                d.child(
-                    div().flex().flex_wrap().gap(px(6.)).children(
-                        snapshot.pending_attachments.iter().map(|att| {
+        let model_pop = self.model_open.then_some(model_ctx).flatten().map(|ctx| {
+            let effective_model = ctx
+                .current_model
+                .as_deref()
+                .or(ctx.default_model.as_deref())
+                .unwrap_or("");
+            let efforts: Vec<String> = ctx
+                .models
+                .iter()
+                .find(|m| m.id == effective_model)
+                .map(|m| m.efforts.clone())
+                .filter(|v| !v.is_empty())
+                .unwrap_or_else(|| {
+                    ["none", "minimal", "low", "medium", "high", "xhigh"]
+                        .into_iter()
+                        .map(str::to_string)
+                        .collect()
+                });
+            let conv_default = ctx.conv_id.clone();
+            let agent_default = ctx.agent_id.clone();
+            let cur_eff_default = ctx.current_effort.clone();
+            div()
+                .id("hud-model-pop")
+                .flex_none()
+                .w_full()
+                .max_h(px(160.))
+                .overflow_y_scroll()
+                .rounded(px(12.))
+                .bg(rgba(0x141720eb))
+                .border_1()
+                .border_color(rgba(0xffffff24))
+                .p(px(8.))
+                .flex()
+                .flex_col()
+                .gap(px(6.))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .text_size(px(11.))
+                        .text_color(rgb(0xcfd5e3))
+                        .child(format!("{} · 模型与思考强度", ctx.agent_name))
+                        .child(
                             div()
+                                .id("hud-model-reset")
+                                .px(px(6.))
+                                .py(px(2.))
+                                .rounded(px(6.))
+                                .bg(rgba(0xffffff1a))
+                                .text_color(white())
+                                .cursor_pointer()
+                                .hover(|d| d.bg(rgba(0xffffff33)))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.apply_session_settings(
+                                        conv_default.clone(),
+                                        agent_default.clone(),
+                                        None,
+                                        None,
+                                        cx,
+                                    );
+                                }))
+                                .child("恢复默认"),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .gap(px(4.))
+                        .child({
+                            let on = ctx.current_model.is_none();
+                            let conv = ctx.conv_id.clone();
+                            let agent = ctx.agent_id.clone();
+                            let eff = cur_eff_default.clone();
+                            let def_label = ctx
+                                .default_model
+                                .as_deref()
+                                .map(|m| format!("默认 · {m}"))
+                                .unwrap_or_else(|| "沿用本机默认".into());
+                            div()
+                                .id("hud-model-inherit")
                                 .px(px(8.))
                                 .py(px(3.))
                                 .rounded(px(7.))
-                                .bg(rgba(0xffffff22))
+                                .bg(if on {
+                                    rgba(0x7f74b4cc)
+                                } else {
+                                    rgba(0xffffff1a)
+                                })
                                 .text_size(px(11.))
-                                .text_color(rgb(0xe3e7f3))
-                                .child(format!("📎 {}", att.name))
-                        }),
-                    ),
+                                .text_color(white())
+                                .cursor_pointer()
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.apply_session_settings(
+                                        conv.clone(),
+                                        agent.clone(),
+                                        None,
+                                        eff.clone(),
+                                        cx,
+                                    );
+                                }))
+                                .child(def_label)
+                        })
+                        .children(ctx.models.iter().enumerate().map(|(ix, m)| {
+                            let on = ctx.current_model.as_deref() == Some(m.id.as_str());
+                            let conv = ctx.conv_id.clone();
+                            let agent = ctx.agent_id.clone();
+                            let mid = m.id.clone();
+                            let eff = ctx.current_effort.clone();
+                            let label = if m.name.is_empty() {
+                                m.id.clone()
+                            } else {
+                                m.name.clone()
+                            };
+                            div()
+                                .id(SharedString::from(format!("hud-m-{ix}")))
+                                .px(px(8.))
+                                .py(px(3.))
+                                .rounded(px(7.))
+                                .bg(if on {
+                                    rgba(0x7f74b4cc)
+                                } else {
+                                    rgba(0xffffff1a)
+                                })
+                                .text_size(px(11.))
+                                .text_color(white())
+                                .cursor_pointer()
+                                .hover(|d| d.bg(rgba(0x7f74b499)))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.apply_session_settings(
+                                        conv.clone(),
+                                        agent.clone(),
+                                        Some(mid.clone()),
+                                        eff.clone(),
+                                        cx,
+                                    );
+                                }))
+                                .child(label)
+                        })),
                 )
-            })
-            .when(snapshot.messages.is_empty(), |d| {
-                d.child(
+                .child(
                     div()
+                        .flex()
+                        .flex_wrap()
+                        .gap(px(4.))
+                        .child({
+                            let on = ctx.current_effort.is_none();
+                            let conv = ctx.conv_id.clone();
+                            let agent = ctx.agent_id.clone();
+                            let cur_m = ctx.current_model.clone();
+                            div()
+                                .id("hud-eff-inherit")
+                                .px(px(7.))
+                                .py(px(3.))
+                                .rounded(px(6.))
+                                .bg(if on {
+                                    rgba(0xb5873acc)
+                                } else {
+                                    rgba(0xffffff14)
+                                })
+                                .text_size(px(10.5))
+                                .text_color(white())
+                                .cursor_pointer()
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.apply_session_settings(
+                                        conv.clone(),
+                                        agent.clone(),
+                                        cur_m.clone(),
+                                        None,
+                                        cx,
+                                    );
+                                }))
+                                .child("默认强度")
+                        })
+                        .children(efforts.into_iter().enumerate().map(|(ix, eff)| {
+                            let on = ctx.current_effort.as_deref() == Some(eff.as_str());
+                            let conv = ctx.conv_id.clone();
+                            let agent = ctx.agent_id.clone();
+                            let cur_m = ctx.current_model.clone();
+                            let eff_val = eff.clone();
+                            div()
+                                .id(SharedString::from(format!("hud-eff-{ix}")))
+                                .px(px(7.))
+                                .py(px(3.))
+                                .rounded(px(6.))
+                                .bg(if on {
+                                    rgba(0xb5873acc)
+                                } else {
+                                    rgba(0xffffff14)
+                                })
+                                .text_size(px(10.5))
+                                .text_color(white())
+                                .cursor_pointer()
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.apply_session_settings(
+                                        conv.clone(),
+                                        agent.clone(),
+                                        cur_m.clone(),
+                                        Some(eff_val.clone()),
+                                        cx,
+                                    );
+                                }))
+                                .child(effort_label(&eff).to_string())
+                        })),
+                )
+        });
+
+        // 常态/失焦透明，只有输入聚焦或展开面板时出现半透明底罩（0.62 alpha = 0x9e，G-011）
+        let show_scrim = self.focused || self.switcher_open || self.model_open;
+        let scrim = if show_scrim {
+            rgba(0x0c0e129e)
+        } else {
+            rgba(0x00000000)
+        };
+        let body_border = if show_scrim {
+            rgba(0xffffff1f)
+        } else {
+            rgba(0x00000000)
+        };
+        let show_body_box = show_scrim || !rich_messages.is_empty();
+
+        let body = show_body_box.then(|| {
+            div()
+                .id("hud-messages")
+                .track_scroll(&self.scroll)
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .overflow_y_scroll()
+                .rounded(px(12.))
+                .bg(scrim)
+                .border_1()
+                .border_color(body_border)
+                .px(px(12.))
+                .py(px(10.))
+                .flex()
+                .flex_col()
+                .gap(px(8.))
+                .when(rich_messages.is_empty() && show_scrim, |d| {
+                    d.child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(4.))
+                            .child(
+                                div()
+                                    .text_size(px(13.))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(white())
+                                    .child(snapshot.status_line.clone()),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.5))
+                                    .text_color(rgb(0xcfd5e3))
+                                    .child("Ctrl+Shift+H 随时呼出/收起 HUD · 拖放文件可直接添加到输入框"),
+                            ),
+                    )
+                })
+                .children(rich_messages.into_iter().enumerate().map(|(ix, msg)| {
+                    let text_color: Hsla = if msg.own {
+                        rgb(0xf0c04a).into()
+                    } else {
+                        white().into()
+                    };
+                    let thought_open = self.expanded_thoughts.contains(&ix);
+                    let blocks = md::parse(&msg.body);
+                    div()
+                        .when(!show_scrim, |d| {
+                            // 失焦透明状态下消息文字加极轻暗影垫底，兼顾透桌与可读性（G-011）
+                            d.px(px(8.)).py(px(5.)).rounded(px(8.)).bg(rgba(0x0c0e1278))
+                        })
                         .flex()
                         .flex_col()
                         .gap(px(4.))
-                        .child(
-                            div()
-                                .text_size(px(13.))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(white())
-                                .child(snapshot.status_line.clone()),
-                        )
-                        .child(
-                            div()
-                                .text_size(px(11.5))
-                                .text_color(rgb(0xcfd5e3))
-                                .child("Ctrl+Shift+H 随时呼出/收起 HUD · 点击上方胶囊可切换会话"),
-                        ),
-                )
-            })
-            .children(snapshot.messages.iter().map(|msg| {
-                let color = if msg.own {
-                    rgb(0xf0c04a)
-                } else {
-                    rgb(0xffffff)
-                };
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(2.))
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(6.))
-                            .text_size(px(11.))
-                            .text_color(rgb(0xb4bccb))
-                            .child(msg.author.clone())
-                            .when(!msg.time.is_empty(), |d| d.child(msg.time.clone())),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(13.5))
-                            .line_height(px(22.))
-                            .text_color(color)
-                            .child(msg.text.clone()),
-                    )
-            }));
+                        .when(!msg.thought.is_empty(), |d| {
+                            d.child(
+                                div()
+                                    .id(("hud-thought", ix))
+                                    .self_start()
+                                    .px(px(7.))
+                                    .py(px(2.))
+                                    .rounded(px(6.))
+                                    .bg(rgba(0xffffff1a))
+                                    .text_size(px(11.))
+                                    .text_color(rgb(0xc7cee0))
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        if !this.expanded_thoughts.insert(ix) {
+                                            this.expanded_thoughts.remove(&ix);
+                                        }
+                                        cx.notify();
+                                    }))
+                                    .child(if thought_open {
+                                        format!("▾ 思考过程：{}", msg.thought)
+                                    } else {
+                                        "▸ 查看思考过程".into()
+                                    }),
+                            )
+                        })
+                        .when(msg.tool_count > 0, |d| {
+                            let label = match &msg.last_tool {
+                                Some(last) => format!("工具调用 · {} 项（最近：{last}）", msg.tool_count),
+                                None => format!("工具调用 · {} 项", msg.tool_count),
+                            };
+                            d.child(
+                                div()
+                                    .text_size(px(11.5))
+                                    .text_color(rgb(0x9fb0cc))
+                                    .child(label),
+                            )
+                        })
+                        .child(md::render(&blocks, ix as u64 + 1, 14.5, 22.5, text_color))
+                        .when(!msg.attachments.is_empty(), |d| {
+                            d.child(div().flex().flex_wrap().gap(px(4.)).children(
+                                msg.attachments.iter().map(|att| {
+                                    div()
+                                        .px(px(6.))
+                                        .py(px(2.))
+                                        .rounded(px(6.))
+                                        .bg(rgba(0xffffff1f))
+                                        .text_size(px(11.))
+                                        .text_color(rgb(0xdbe0ee))
+                                        .child(format!("📎 {} ({}KB)", att.name, att.kb))
+                                }),
+                            ))
+                        })
+                }))
+        });
 
-        let _ = window;
+        let resize_strip = |id: &'static str, dir: ResizeDir, cx: &mut Context<Self>| {
+            let base = div().id(id).absolute().on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, _, window, cx| {
+                    cx.stop_propagation();
+                    this.begin_resize(dir, window);
+                }),
+            );
+            match dir {
+                ResizeDir::N => base.top_0().left(px(8.)).right(px(8.)).h(px(5.)).cursor_ns_resize(),
+                ResizeDir::S => base.bottom_0().left(px(8.)).right(px(8.)).h(px(5.)).cursor_ns_resize(),
+                ResizeDir::W => base.left_0().top(px(8.)).bottom(px(8.)).w(px(5.)).cursor_ew_resize(),
+                ResizeDir::E => base.right_0().top(px(8.)).bottom(px(8.)).w(px(5.)).cursor_ew_resize(),
+                ResizeDir::NW => base.top_0().left_0().size(px(9.)).cursor_nwse_resize(),
+                ResizeDir::SE => base.bottom_0().right_0().size(px(9.)).cursor_nwse_resize(),
+                ResizeDir::NE => base.top_0().right_0().size(px(9.)).cursor_nesw_resize(),
+                ResizeDir::SW => base.bottom_0().left_0().size(px(9.)).cursor_nesw_resize(),
+            }
+        };
+
         div()
+            .id("hud-root")
+            .relative()
             .size_full()
             .p(px(6.))
             .flex()
             .flex_col()
             .gap(px(6.))
             .font_family(SANS)
+            .on_key_down(cx.listener(move |this, ev: &KeyDownEvent, _, cx| {
+                if ev.keystroke.key.as_str().eq_ignore_ascii_case("escape") {
+                    if this.switcher_open || this.model_open {
+                        this.switcher_open = false;
+                        this.model_open = false;
+                        cx.stop_propagation();
+                        cx.notify();
+                    } else if snapshot.busy {
+                        if let Some(hub) = hub_for_esc.upgrade() {
+                            let _ = hub.update(cx, |hub, cx| hub.stop_from_hud(cx));
+                        }
+                        cx.stop_propagation();
+                    }
+                }
+            }))
+            .on_mouse_move(cx.listener(|this, _: &MouseMoveEvent, window, cx| {
+                this.handle_mouse_move(window, cx);
+            }))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, _: &MouseUpEvent, window, _| this.end_window_drag(window)),
+            )
+            .on_mouse_up_out(
+                MouseButton::Left,
+                cx.listener(|this, _: &MouseUpEvent, window, _| this.end_window_drag(window)),
+            )
+            .rounded(px(14.))
+            .border_2()
+            .border_color(rgba(0x00000000))
+            .drag_over::<ExternalPaths>(|style, _, _, _| {
+                style.border_color(rgba(0x7f74b4cc))
+            })
+            .on_drop::<ExternalPaths>(cx.listener(move |_, paths: &ExternalPaths, _, cx| {
+                if let (Some(room), Some(hub)) = (&drop_room, hub_for_drop.upgrade()) {
+                    let list = paths.paths().to_vec();
+                    let room_id = room.clone();
+                    let _ = hub.update(cx, |hub, cx| {
+                        hub.stage_external_paths_for_room(room_id, list, cx);
+                    });
+                }
+                cx.notify();
+            }))
             .child(bar)
             .when_some(switcher, |d, s| d.child(s))
-            .child(body)
+            .when_some(model_pop, |d, p| d.child(p))
+            .when_some(body, |d, b| d.child(b))
+            .child(resize_strip("hud-resize-n", ResizeDir::N, cx))
+            .child(resize_strip("hud-resize-s", ResizeDir::S, cx))
+            .child(resize_strip("hud-resize-w", ResizeDir::W, cx))
+            .child(resize_strip("hud-resize-e", ResizeDir::E, cx))
+            .child(resize_strip("hud-resize-nw", ResizeDir::NW, cx))
+            .child(resize_strip("hud-resize-ne", ResizeDir::NE, cx))
+            .child(resize_strip("hud-resize-sw", ResizeDir::SW, cx))
+            .child(resize_strip("hud-resize-se", ResizeDir::SE, cx))
     }
 }
 
@@ -1258,5 +2201,52 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn hud_eight_dir_resize_preserves_opposite_edge_and_clamps_minimums() {
+        use super::{compute_resize_bounds, ResizeDir};
+        let start = HudBounds {
+            x: 200,
+            y: 300,
+            width: 600,
+            height: 300,
+        };
+        // 向东和向南放大：左上不变
+        assert_eq!(
+            compute_resize_bounds(start, ResizeDir::SE, 40, 50, 1.0),
+            HudBounds { x: 200, y: 300, width: 640, height: 350 }
+        );
+        // 向西和向北缩：右下 (800, 600) 固定，且不低于 380x160
+        assert_eq!(
+            compute_resize_bounds(start, ResizeDir::NW, 500, 500, 1.0),
+            HudBounds { x: 800 - 380, y: 600 - 160, width: 380, height: 160 }
+        );
+        // NE / SW 组合
+        assert_eq!(
+            compute_resize_bounds(start, ResizeDir::NE, -30, -20, 1.0),
+            HudBounds { x: 200, y: 280, width: 570, height: 320 }
+        );
+        assert_eq!(
+            compute_resize_bounds(start, ResizeDir::SW, 20, -10, 1.0),
+            HudBounds { x: 220, y: 300, width: 580, height: 290 }
+        );
+        // 单向 N/S/E/W
+        assert_eq!(
+            compute_resize_bounds(start, ResizeDir::N, 99, -25, 1.0),
+            HudBounds { x: 200, y: 275, width: 600, height: 325 }
+        );
+        assert_eq!(
+            compute_resize_bounds(start, ResizeDir::S, 99, 25, 1.0),
+            HudBounds { x: 200, y: 300, width: 600, height: 325 }
+        );
+        assert_eq!(
+            compute_resize_bounds(start, ResizeDir::W, -25, 99, 1.0),
+            HudBounds { x: 175, y: 300, width: 625, height: 300 }
+        );
+        assert_eq!(
+            compute_resize_bounds(start, ResizeDir::E, 25, 99, 1.0),
+            HudBounds { x: 200, y: 300, width: 625, height: 300 }
+        );
     }
 }

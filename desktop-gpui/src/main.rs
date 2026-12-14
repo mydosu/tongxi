@@ -1747,21 +1747,21 @@ impl Hub {
     }
 
     /// 拖放外部文件到聊天/成员/团队/HUD 输入区（G-013）。
-    // F-1 实现：在 attachments.rs 公开 `stage_paths_for_room` 后由此处直接转发。
-    #[allow(dead_code)]
-    pub fn stage_external_paths_for_room(&mut self, _room: String, _paths: Vec<PathBuf>, _cx: &mut Context<Self>) {}
+    pub fn stage_external_paths_for_room(&mut self, room: String, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
+        self.stage_paths_for_room(room, paths, cx);
+    }
 
     /// 拖放外部文件到协作问答输入框（G-013）。
-    // F-1 实现：在 attachments.rs 公开 `stage_paths_for_answer` 后由此处直接转发。
-    #[allow(dead_code)]
     pub fn stage_external_paths_for_answer(
         &mut self,
-        _group: String,
-        _input: Entity<TextareaState>,
-        _paths: Vec<PathBuf>,
-        _window: &mut Window,
-        _cx: &mut Context<Self>,
-    ) {}
+        group: String,
+        input: Entity<TextareaState>,
+        paths: Vec<PathBuf>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.stage_paths_for_answer(group, paths, input, window, cx);
+    }
 
     pub fn toggle_hud(&mut self, cx: &mut Context<Self>) {
         // 进程内主线程直接调 hud::toggle_hud，免经后台 invoke 往返（G-062）。
