@@ -10,7 +10,7 @@ use std::{
 use base64::Engine;
 use chrono::TimeZone;
 use gpui_kit::{
-    component::input::{Input, InputEvent, InputState, Textarea, TextareaState},
+    component::input::{Input, InputEvent, InputState, SelectAll, Textarea, TextareaState},
     prelude::FluentBuilder as _,
     *,
 };
@@ -20,6 +20,7 @@ use serde_json::json;
 use crate::{
     harness_key,
     inquiries::ld,
+    motion::{self, OverlayKind},
     prefs,
     snapshot::base_agent,
     transport::{self, invoke},
@@ -27,17 +28,75 @@ use crate::{
         Agent, AgentEnv, AppUpdate, CompanionInput, CompanionView, HermesProfiles, OwnAvatars,
         RemoteGatewayStatus, RuntimeSnapshot, ServiceCheckResult, ServiceInfo, ServiceUpdateStatus,
     },
-    ui::{self, header_button, icon, page_header, primary_button, text_button, ACCENT2, INK, LINE, MONO},
+    ui::{self, header_button, icon, page_header, primary_button, ACCENT2, INK, LINE, MONO},
     Hub, Screen,
 };
 
 const AUTO_CONNECT_KEY: &str = "hub.autoConnect";
 const AUTO_PICKS_KEY: &str = "hub.autoConnectPicks";
+const ONBOARDED_KEY: &str = "hub.onboarded";
+const AGENT_RENAME_MAX_CHARS: usize = 20;
+const COMPANION_NAME_MAX_CHARS: usize = 20;
+const COMPANION_SUBTITLE_MAX_CHARS: usize = 40;
+const COMPANION_PERSONA_MAX_CHARS: usize = 8000;
 const MANAGED_SERVICES: [&str; 2] = ["dsh-win", "codex-win"];
 const AVATAR_COLORS: [&str; 10] = [
     "#8b80c4", "#6f9fd8", "#4fa8b8", "#5fae86", "#d8a04f",
     "#e0806f", "#d47ba6", "#9a8478", "#5d6788", "#3a4157",
 ];
+
+fn fallback_docs_url(agent_id: &str) -> &'static str {
+    match agent_id {
+        "codex-win" => "https://github.com/openai/codex",
+        "claude-win" => "https://docs.anthropic.com/en/docs/claude-code",
+        "hermes-win" => "https://github.com/NousResearch/hermes-agent",
+        "opencode-win" => "https://opencode.ai/docs",
+        "antigravity-win" => "https://antigravity.google",
+        _ => "",
+    }
+}
+
+pub fn load_picks() -> HashMap<String, bool> {
+    prefs::get(AUTO_PICKS_KEY)
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default()
+}
+
+/// 可选成员默认不自动连，只有显式连过才自动连；任何成员断开过不再自动连（agent_setup.ts:28，G-002）。
+pub fn should_auto_connect_agent(
+    id: &str,
+    installed: bool,
+    connected: bool,
+    picks: &HashMap<String, bool>,
+) -> bool {
+    let default_on = !matches!(id, "opencode-win" | "antigravity-win");
+    installed && !connected && picks.get(id).copied().unwrap_or(default_on)
+}
+
+pub fn validate_companion_fields(
+    name: &str,
+    subtitle: Option<&str>,
+    endpoint: &str,
+    persona: Option<&str>,
+) -> Result<(), String> {
+    let n = name.trim();
+    if n.is_empty() {
+        return Err("请填写陪伴名字".into());
+    }
+    if n.chars().count() > COMPANION_NAME_MAX_CHARS {
+        return Err(format!("陪伴名字最多 {COMPANION_NAME_MAX_CHARS} 个字"));
+    }
+    if subtitle.is_some_and(|s| s.chars().count() > COMPANION_SUBTITLE_MAX_CHARS) {
+        return Err(format!("一句话介绍最多 {COMPANION_SUBTITLE_MAX_CHARS} 个字"));
+    }
+    if endpoint.trim().is_empty() {
+        return Err("请填写接口地址".into());
+    }
+    if persona.is_some_and(|s| s.chars().count() > COMPANION_PERSONA_MAX_CHARS) {
+        return Err(format!("人设最多 {COMPANION_PERSONA_MAX_CHARS} 个字"));
+    }
+    Ok(())
+}
 
 #[allow(dead_code)]
 #[derive(Clone, Debug, Default)]
@@ -69,6 +128,7 @@ pub struct CompanionDraft {
     pub model_input: Entity<InputState>,
     pub persona_input: Entity<TextareaState>,
     pub key_dropdown_open: bool,
+    pub subs: Vec<Subscription>,
 }
 
 pub struct AppUpdateModal {
@@ -116,6 +176,8 @@ pub struct ServicesState {
     pub busy_checks: HashSet<String>,
     pub busy_restarts: HashSet<String>,
     pub busy_models: HashSet<String>,
+    pub picking_workspace: bool,
+    pub modal_guard: ui::ModalBackdropGuard,
 }
 
 /// 判断是否为 `transport.rs` `DESKTOP_ONLY` 返回的桌面专属未接通错误。
@@ -348,6 +410,93 @@ impl Hub {
         self.load_remote_gateway_status(cx);
     }
 
+    /// G-002：桌面启动完成后的后台扫描、按 `hub.autoConnectPicks` 静默接入及 `hub.onboarded` 首次引导实现。
+    #[allow(dead_code)]
+    pub(crate) fn auto_connect_on_boot_impl(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let do_auto = auto_connect_enabled();
+        let scan_t = do_auto.then(|| invoke::<Vec<AgentEnv>>(cx, "scan_agents", json!({})));
+        let comp_t = do_auto.then(|| invoke::<CompanionView>(cx, "companion_config", json!({})));
+
+        cx.spawn_in(window, async move |this, cx| {
+            if let Some(scan_task) = scan_t {
+                if let Ok(found) = scan_task.await {
+                    let _ = this.update(cx, |this, cx| {
+                        this.services.envs = found.clone();
+                        this.services.scan_error = None;
+                        cx.notify();
+                    });
+                    let picks = load_picks();
+                    for env in found {
+                        let Ok(should) = this.update(cx, |this, _| {
+                            let connected = this
+                                .runtimes
+                                .get(base_agent(&env.id))
+                                .is_some_and(|r| r.connection == "connected");
+                            should_auto_connect_agent(&env.id, env.installed, connected, &picks)
+                        }) else {
+                            break;
+                        };
+                        if !should {
+                            continue;
+                        }
+                        let key = harness_key(base_agent(&env.id));
+                        let Ok(task) = this.update(cx, |_, cx| {
+                            invoke::<RuntimeSnapshot>(cx, format!("connect_{key}"), json!({}))
+                        }) else {
+                            break;
+                        };
+                        if let Ok(snap) = task.await {
+                            let id = env.id.clone();
+                            let _ = this.update(cx, |this, cx| this.adopt_runtime(&id, snap, cx));
+                        }
+                    }
+                }
+            }
+
+            if let Some(comp_task) = comp_t {
+                if let Ok(cfg) = comp_task.await {
+                    if cfg.configured {
+                        let need = this
+                            .update(cx, |this, _| {
+                                this.runtimes
+                                    .get("albion-wsl")
+                                    .is_none_or(|r| r.connection != "connected")
+                            })
+                            .unwrap_or(false);
+                        if need {
+                            if let Ok(task) = this.update(cx, |_, cx| {
+                                invoke::<RuntimeSnapshot>(cx, "connect_albion", json!({}))
+                            }) {
+                                if let Ok(snap) = task.await {
+                                    let _ = this.update(cx, |this, cx| {
+                                        this.adopt_runtime("albion-wsl", snap, cx)
+                                    });
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            let _ = this.update_in(cx, |this, window, cx| {
+                this.refresh_service_inventory(cx);
+                if prefs::get(ONBOARDED_KEY).is_none() {
+                    prefs::set(ONBOARDED_KEY, "1");
+                    let any_connected = this
+                        .runtimes
+                        .values()
+                        .any(|r| r.connection == "connected");
+                    if !any_connected && this.conversations.is_empty() {
+                        this.enter_services(window, cx);
+                        this.toast("欢迎来到同席，先扫描并接入你本机的成员吧", false, cx);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     fn scan_agents_cmd(&mut self, show_toast: bool, cx: &mut Context<Self>) {
         if self.services.scanning {
             if show_toast {
@@ -373,9 +522,7 @@ impl Hub {
                     }
                     Err(err) => {
                         this.services.scan_error = Some(err.clone());
-                        if show_toast {
-                            this.toast(err, true, cx);
-                        }
+                        this.toast(err, true, cx);
                     }
                 }
                 cx.notify();
@@ -482,7 +629,8 @@ impl Hub {
             let _ = this.update(cx, |this, cx| {
                 if let Ok(agents) = a {
                     this.agents = agents;
-                    this.faces.retain(|k, _| k == "user" || k.starts_with("conversation:"));
+                    this.faces
+                        .retain(|k, _| k == "user" || k == "own" || k.starts_with("conversation:"));
                 }
                 if let Ok(leader) = l {
                     this.leader = leader;
@@ -495,25 +643,43 @@ impl Hub {
 
     fn connect_or_disconnect_service(&mut self, agent_id: String, connect: bool, cx: &mut Context<Self>) {
         let base = base_agent(&agent_id).to_string();
-        let key = harness_key(&base);
-        let cmd = if connect { format!("connect_{key}") } else { format!("disconnect_{key}") };
-        if let Some(snap) = self.runtimes.get_mut(&base) {
-            if connect {
-                snap.connection = "connecting".into();
-                cx.notify();
-            }
+        if !connect {
+            let key = harness_key(&base);
+            let task = invoke::<RuntimeSnapshot>(cx, format!("disconnect_{key}"), json!({}));
+            cx.spawn(async move |this, cx| {
+                let res = task.await;
+                let _ = this.update(cx, |this, cx| match res {
+                    Ok(snap) => {
+                        let name = this.global_name(&base);
+                        this.adopt_runtime(&base, snap, cx);
+                        remember_pick(&base, false);
+                        this.refresh_service_inventory(cx);
+                        this.toast(format!("{name} 已断开"), false, cx);
+                    }
+                    Err(err) => {
+                        this.toast(err, true, cx);
+                        cx.notify();
+                    }
+                });
+            })
+            .detach();
+            return;
         }
-        let task = invoke::<RuntimeSnapshot>(cx, cmd, json!({}));
+        if let Some(snap) = self.runtimes.get_mut(&base) {
+            snap.connection = "connecting".into();
+            cx.notify();
+        }
+        remember_pick(&base, true);
+        let key = harness_key(&base);
+        let task = invoke::<RuntimeSnapshot>(cx, format!("connect_{key}"), json!({}));
         cx.spawn(async move |this, cx| {
             let res = task.await;
             let _ = this.update(cx, |this, cx| match res {
                 Ok(snap) => {
                     let name = this.global_name(&base);
                     this.adopt_runtime(&base, snap, cx);
-                    remember_pick(&base, connect);
                     this.refresh_service_inventory(cx);
-                    let msg = if connect { format!("{name} 原生接口已连接") } else { format!("{name} 已断开") };
-                    this.toast(msg, false, cx);
+                    this.toast(format!("{name} 原生接口已连接"), false, cx);
                 }
                 Err(err) => {
                     if let Some(snap) = this.runtimes.get_mut(&base) {
@@ -645,7 +811,7 @@ impl Hub {
                     }
                     Err(err) => {
                         let msg = if is_desktop_only_error(&err) {
-                            "该更新操作将在连接进程内核心（S9）后可用".into()
+                            "该更新操作仅在桌面本地模式可用".into()
                         } else {
                             format!("{}：{err}", this.global_name(&agent_id))
                         };
@@ -726,6 +892,10 @@ impl Hub {
                                 let _ = this.update(cx, |this, cx| {
                                     this.own = own;
                                     this.faces.remove("user");
+                                    this.faces.remove("own");
+                                    if let Some(cid) = target.strip_prefix("conversation:") {
+                                        this.faces.remove(cid);
+                                    }
                                     cx.notify();
                                 });
                             }
@@ -761,12 +931,28 @@ impl Hub {
     }
 
     fn start_rename_agent(&mut self, agent_id: String, current_name: String, window: &mut Window, cx: &mut Context<Self>) {
-        let input = cx.new(|cx| InputState::new(window, cx).placeholder("成员名").default_value(current_name));
+        let input = cx.new(|cx| {
+            let s = InputState::new(window, cx)
+                .placeholder("成员名")
+                .default_value(current_name);
+            s.focus(window, cx);
+            s
+        });
+        window.on_next_frame(|window, cx| {
+            window.dispatch_action(Box::new(SelectAll), cx);
+        });
         let aid = agent_id.clone();
-        let sub = cx.subscribe_in(&input, window, move |this, _, ev: &InputEvent, _, cx| {
-            if matches!(ev, InputEvent::PressEnter { .. }) {
-                this.commit_rename_agent(aid.clone(), cx);
+        let inp_for_limit = input.clone();
+        let sub = cx.subscribe_in(&input, window, move |this, _, ev: &InputEvent, window, cx| match ev {
+            InputEvent::Change => {
+                let v = inp_for_limit.read(cx).value().to_string();
+                if v.chars().count() > AGENT_RENAME_MAX_CHARS {
+                    let capped: String = v.chars().take(AGENT_RENAME_MAX_CHARS).collect();
+                    inp_for_limit.update(cx, |s, cx| s.set_value(capped, window, cx));
+                }
             }
+            InputEvent::PressEnter { .. } | InputEvent::Blur => this.commit_rename_agent(aid.clone(), cx),
+            _ => {}
         });
         self.services.renaming_agent = Some(agent_id);
         self.services.rename_input = Some(input);
@@ -776,11 +962,17 @@ impl Hub {
 
     fn commit_rename_agent(&mut self, agent_id: String, cx: &mut Context<Self>) {
         let Some(input) = self.services.rename_input.clone() else { return };
-        let name = input.read(cx).value().trim().to_string();
+        let name: String = input
+            .read(cx)
+            .value()
+            .trim()
+            .chars()
+            .take(AGENT_RENAME_MAX_CHARS)
+            .collect();
         self.services.renaming_agent = None;
         self.services.rename_input = None;
         self.services.rename_sub = None;
-        if name == self.global_name(&agent_id) {
+        if name.is_empty() || name == self.global_name(&agent_id) {
             cx.notify();
             return;
         }
@@ -799,6 +991,11 @@ impl Hub {
     }
 
     fn pick_default_workspace(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.services.picking_workspace {
+            return;
+        }
+        self.services.picking_workspace = true;
+        cx.notify();
         let rx = cx.prompt_for_paths(PathPromptOptions {
             files: false,
             directories: true,
@@ -806,13 +1003,14 @@ impl Hub {
             prompt: Some("选择默认工作文件夹".into()),
         });
         cx.spawn_in(window, async move |this, cx| {
-            let Some(path) = rx.await.ok().and_then(|r| r.ok()).flatten().and_then(|v| v.into_iter().next()) else {
-                return;
-            };
+            let picked = rx.await.ok().and_then(|r| r.ok()).flatten().and_then(|v| v.into_iter().next());
             let _ = this.update_in(cx, |this, window, cx| {
-                let text = path.to_string_lossy().to_string();
-                if let Some(inp) = this.services.workspace_input.clone() {
-                    inp.update(cx, |s, cx| s.set_value(text, window, cx));
+                this.services.picking_workspace = false;
+                if let Some(path) = picked {
+                    let text = path.to_string_lossy().to_string();
+                    if let Some(inp) = this.services.workspace_input.clone() {
+                        inp.update(cx, |s, cx| s.set_value(text, window, cx));
+                    }
                 }
                 cx.notify();
             });
@@ -859,6 +1057,7 @@ impl Hub {
                     };
                     this.toast(msg, false, cx);
                     this.load_hermes_profiles(cx);
+                    this.refresh_service_inventory(cx);
                 }
                 Err(err) => this.toast(err, true, cx),
             });
@@ -880,7 +1079,7 @@ impl Hub {
                 match res {
                     Ok(path) => this.toast(format!("诊断已存到 {path}"), false, cx),
                     Err(err) if is_desktop_only_error(&err) => {
-                        this.toast("导出诊断将在连接进程内核心（S9）后可用", false, cx);
+                        this.toast("导出诊断仅在桌面本地模式可用", false, cx);
                     }
                     Err(err) => this.toast(err, true, cx),
                 }
@@ -936,7 +1135,7 @@ impl Hub {
                     m.busy = false;
                     if let Err(err) = res {
                         m.error = if is_desktop_only_error(&err) {
-                            "应用内自动替换将在连接进程内核心（S9）后可用".into()
+                            "应用内自动更新仅在桌面本地模式可用".into()
                         } else {
                             err
                         };
@@ -952,6 +1151,9 @@ impl Hub {
         if self.services.remote_busy {
             return;
         }
+        if !enabled {
+            self.services.remote_reset_armed = false;
+        }
         self.services.remote_busy = true;
         cx.notify();
         let task = invoke::<RemoteGatewayStatus>(cx, "set_remote_gateway", json!({ "enabled": enabled }));
@@ -966,7 +1168,7 @@ impl Hub {
                     }
                     Err(err) if is_desktop_only_error(&err) => {
                         this.services.remote_gateway_desktop_only = true;
-                        this.toast("远程访问网关开关将在连接进程内核心（S9）后可用", false, cx);
+                        this.toast("远程访问网关开关仅在桌面本地模式可用", false, cx);
                     }
                     Err(err) => this.toast(err, true, cx),
                 }
@@ -997,7 +1199,7 @@ impl Hub {
                     }
                     Err(err) if is_desktop_only_error(&err) => {
                         this.services.remote_gateway_desktop_only = true;
-                        this.toast("令牌重置将在连接进程内核心（S9）后可用", false, cx);
+                        this.toast("令牌重置仅在桌面本地模式可用", false, cx);
                     }
                     Err(err) => this.toast(err, true, cx),
                 }
@@ -1026,13 +1228,23 @@ impl Hub {
         cx.spawn(async move |this, cx| {
             let mut connected_count = 0usize;
             for id in ids {
-                let key = harness_key(&id);
+                let base = base_agent(&id).to_string();
+                let key = harness_key(&base);
                 let Ok(task) = this.update(cx, |_, cx| invoke::<RuntimeSnapshot>(cx, format!("connect_{key}"), json!({}))) else {
                     break;
                 };
-                if let Ok(snap) = task.await {
-                    connected_count += 1;
-                    let _ = this.update(cx, |this, cx| this.adopt_runtime(&id, snap, cx));
+                match task.await {
+                    Ok(snap) => {
+                        connected_count += 1;
+                        remember_pick(&base, true);
+                        let _ = this.update(cx, |this, cx| this.adopt_runtime(&id, snap, cx));
+                    }
+                    Err(err) => {
+                        let _ = this.update(cx, |this, cx| {
+                            let who = this.global_name(&id);
+                            this.toast(format!("{who}：{err}"), true, cx);
+                        });
+                    }
                 }
             }
             let _ = this.update(cx, |this, cx| {
@@ -1079,12 +1291,14 @@ impl Hub {
                     this.services.service_pending.remove(&id);
                     match res {
                         Ok(snap) => {
+                            let name = this.global_name(&id);
                             this.adopt_runtime(&id, snap, cx);
                             this.services.service_checks.remove(&id);
+                            this.toast(format!("{name} 已更新并接入"), false, cx);
                         }
                         Err(err) => {
                             let msg = if is_desktop_only_error(&err) {
-                                "批量更新将在连接进程内核心（S9）后可用".into()
+                                "批量更新仅在桌面本地模式可用".into()
                             } else {
                                 format!("{}：{err}", this.global_name(&id))
                             };
@@ -1113,6 +1327,42 @@ impl Hub {
                 Ok(cfg) => {
                     let sub_val = if cfg.subtitle == "待配置" { String::new() } else { cfg.subtitle.clone() };
                     let secret_ph = if cfg.has_secret { "已保存，留空表示不改" } else { "sk-…" };
+                    let name_input = cx.new(|cx| InputState::new(window, cx).placeholder("例如：阿尔比恩").default_value(cfg.name));
+                    let subtitle_input = cx.new(|cx| InputState::new(window, cx).placeholder("例如：WSL 本机服务").default_value(sub_val));
+                    let persona_input = cx.new(|cx| TextareaState::new(window, cx).placeholder("她是……说话的语气……你们的关系……").default_value(cfg.persona.unwrap_or_default()));
+                    let name_for_sub = name_input.clone();
+                    let sub_for_sub = subtitle_input.clone();
+                    let persona_for_sub = persona_input.clone();
+                    let subs = vec![
+                        cx.subscribe_in(&name_input, window, move |_, _, ev: &InputEvent, window, cx| {
+                            if matches!(ev, InputEvent::Change) {
+                                let v = name_for_sub.read(cx).value().to_string();
+                                if v.chars().count() > COMPANION_NAME_MAX_CHARS {
+                                    let capped: String = v.chars().take(COMPANION_NAME_MAX_CHARS).collect();
+                                    name_for_sub.update(cx, |s, cx| s.set_value(capped, window, cx));
+                                }
+                                cx.notify();
+                            }
+                        }),
+                        cx.subscribe_in(&subtitle_input, window, move |_, _, ev: &InputEvent, window, cx| {
+                            if matches!(ev, InputEvent::Change) {
+                                let v = sub_for_sub.read(cx).value().to_string();
+                                if v.chars().count() > COMPANION_SUBTITLE_MAX_CHARS {
+                                    let capped: String = v.chars().take(COMPANION_SUBTITLE_MAX_CHARS).collect();
+                                    sub_for_sub.update(cx, |s, cx| s.set_value(capped, window, cx));
+                                }
+                            }
+                        }),
+                        cx.subscribe_in(&persona_input, window, move |_, _, ev: &InputEvent, window, cx| {
+                            if matches!(ev, InputEvent::Change) {
+                                let v = persona_for_sub.read(cx).value().to_string();
+                                if v.chars().count() > COMPANION_PERSONA_MAX_CHARS {
+                                    let capped: String = v.chars().take(COMPANION_PERSONA_MAX_CHARS).collect();
+                                    persona_for_sub.update(cx, |s, cx| s.set_value(capped, window, cx));
+                                }
+                            }
+                        }),
+                    ];
                     let draft = CompanionDraft {
                         configured: cfg.configured,
                         avatar: cfg.avatar.clone(),
@@ -1125,16 +1375,17 @@ impl Hub {
                         test_message: String::new(),
                         test_models: Vec::new(),
                         error: String::new(),
-                        name_input: cx.new(|cx| InputState::new(window, cx).placeholder("例如：阿尔比恩").default_value(cfg.name)),
-                        subtitle_input: cx.new(|cx| InputState::new(window, cx).placeholder("例如：WSL 本机服务").default_value(sub_val)),
+                        name_input,
+                        subtitle_input,
                         endpoint_input: cx.new(|cx| InputState::new(window, cx).placeholder("http://127.0.0.1:11434/v1").default_value(cfg.endpoint)),
                         secret_input: cx.new(|cx| InputState::new(window, cx).placeholder(secret_ph).masked(true)),
                         key_env_input: cx.new(|cx| InputState::new(window, cx).placeholder("DEEPSEEK_API_KEY").default_value(cfg.key_env.unwrap_or_default())),
                         key_file_input: cx.new(|cx| InputState::new(window, cx).placeholder(r"C:\Users\你\companion\.env").default_value(cfg.key_file.unwrap_or_default())),
                         key_name_input: cx.new(|cx| InputState::new(window, cx).placeholder("API_KEY").default_value(cfg.key_name.unwrap_or_default())),
                         model_input: cx.new(|cx| InputState::new(window, cx).placeholder("deepseek-chat").default_value(cfg.model.unwrap_or_default())),
-                        persona_input: cx.new(|cx| TextareaState::new(window, cx).placeholder("她是……说话的语气……你们的关系……").default_value(cfg.persona.unwrap_or_default())),
+                        persona_input,
                         key_dropdown_open: false,
+                        subs,
                     };
                     this.services.companion_modal = Some(draft);
                     cx.notify();
@@ -1175,6 +1426,19 @@ impl Hub {
 
     fn test_companion_cmd(&mut self, cx: &mut Context<Self>) {
         let Some(input) = self.build_companion_input(cx) else { return };
+        if let Err(err) = validate_companion_fields(
+            &input.name,
+            input.subtitle.as_deref(),
+            &input.endpoint,
+            input.persona.as_deref(),
+        ) {
+            if let Some(d) = self.services.companion_modal.as_mut() {
+                d.test_ok = Some(false);
+                d.test_message = err;
+            }
+            cx.notify();
+            return;
+        }
         if let Some(d) = self.services.companion_modal.as_mut() {
             d.testing = true;
             d.test_ok = None;
@@ -1209,6 +1473,18 @@ impl Hub {
 
     fn save_companion_cmd(&mut self, cx: &mut Context<Self>) {
         let Some(input) = self.build_companion_input(cx) else { return };
+        if let Err(err) = validate_companion_fields(
+            &input.name,
+            input.subtitle.as_deref(),
+            &input.endpoint,
+            input.persona.as_deref(),
+        ) {
+            if let Some(d) = self.services.companion_modal.as_mut() {
+                d.error = err;
+            }
+            cx.notify();
+            return;
+        }
         if let Some(d) = self.services.companion_modal.as_mut() {
             if d.saving {
                 return;
@@ -1364,20 +1640,19 @@ impl Hub {
         let env = self.services.envs.iter().find(|e| e.id == id).cloned();
         let info = self.services.inventory.get(&id).cloned();
         let snapshot = self.runtimes.get(base_agent(&id)).cloned();
-        let connection = info
+        let connection = snapshot
             .as_ref()
-            .map(|i| i.connection.as_str())
-            .or_else(|| snapshot.as_ref().map(|s| s.connection.as_str()))
+            .map(|s| s.connection.as_str())
+            .or_else(|| info.as_ref().map(|i| i.connection.as_str()))
             .unwrap_or("disconnected");
-        let busy = info
+        let busy = snapshot
             .as_ref()
-            .map(|i| i.busy)
-            .unwrap_or_else(|| {
-                connection == "connecting"
-                    || snapshot.as_ref().is_some_and(|s| {
-                        s.runs.iter().any(|r| matches!(r.record.status.as_str(), "starting" | "running" | "cancelling"))
-                    })
-            });
+            .is_some_and(|s| {
+                s.connection == "connecting"
+                    || s.runs.iter().any(|r| matches!(r.record.status.as_str(), "starting" | "running" | "cancelling"))
+            })
+            || info.as_ref().is_some_and(|i| i.busy);
+        let pulse = self.motion.pulse_01(motion::PULSE_MEMBER_MS);
         let pending_action = self.services.service_pending.get(&id).cloned();
         let locked = pending_action.is_some();
 
@@ -1401,7 +1676,11 @@ impl Hub {
                     .child(
                         div()
                             .id(SharedString::from(format!("av-btn-{id}")))
+                            .relative()
+                            .rounded(px(13.))
                             .cursor_pointer()
+                            .hover(|d| d.shadow(vec![ui::ring(btn.opacity(0.65), 2.0)]))
+                            .tooltip(ui::hover_tip("点击更换头像"))
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 cx.stop_propagation();
                                 this.services.open_menu_agent = None;
@@ -1413,7 +1692,22 @@ impl Hub {
                                 };
                                 cx.notify();
                             }))
-                            .child(ui::face(&face, 45., 13., 1.5)),
+                            .child(ui::face(&face, 45., 13., 1.5))
+                            .child(
+                                div()
+                                    .absolute()
+                                    .right(px(-3.))
+                                    .bottom(px(-3.))
+                                    .size(px(18.))
+                                    .rounded_full()
+                                    .bg(white())
+                                    .border_1()
+                                    .border_color(rgba(LINE))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .child(icon("camera", 10., rgb(0x5d6788))),
+                            ),
                     )
                     .when(av_open, |d| {
                         d.child(deferred(div().absolute().top(px(52.)).left_0().child(self.render_avatar_picker_pop(&av_target, cx))).with_priority(1))
@@ -1427,27 +1721,29 @@ impl Hub {
                     .flex_col()
                     .gap(px(3.))
                     .child(if renaming {
-                        let aid_commit = id.clone();
                         div()
+                            .id(SharedString::from(format!("agent-rename-{id}")))
+                            .h(px(28.))
+                            .px(px(6.))
+                            .rounded(px(6.))
+                            .bg(rgba(0xffffffe6))
+                            .border_1()
+                            .border_color(btn)
                             .flex()
                             .items_center()
-                            .gap(px(6.))
+                            .on_click(|_, _, cx| cx.stop_propagation())
+                            .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| {
+                                if ev.keystroke.key.as_str().eq_ignore_ascii_case("escape") {
+                                    this.services.renaming_agent = None;
+                                    this.services.rename_input = None;
+                                    this.services.rename_sub = None;
+                                    cx.stop_propagation();
+                                    cx.notify();
+                                }
+                            }))
                             .when_some(self.services.rename_input.as_ref(), |d, inp| {
-                                d.child(div().flex_1().min_w_0().child(Input::new(inp).text_size(px(14.))))
+                                d.child(div().flex_1().min_w_0().child(Input::new(inp).appearance(false).text_size(px(14.))))
                             })
-                            .child(
-                                text_button(SharedString::from(format!("rename-ok-{id}")), "保存")
-                                    .on_click(cx.listener(move |this, _, _, cx| this.commit_rename_agent(aid_commit.clone(), cx))),
-                            )
-                            .child(
-                                text_button(SharedString::from(format!("rename-cancel-{id}")), "取消")
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.services.renaming_agent = None;
-                                        this.services.rename_input = None;
-                                        this.services.rename_sub = None;
-                                        cx.notify();
-                                    })),
-                            )
                             .into_any_element()
                     } else {
                         div()
@@ -1478,6 +1774,7 @@ impl Hub {
                                     .group_hover(card_group.clone(), |d| d.opacity(1.))
                                     .cursor_pointer()
                                     .hover(|d| d.opacity(1.).bg(rgba(0xffffffcc)).text_color(rgb(0x6c62a8)))
+                                    .tooltip(ui::hover_tip("重命名成员"))
                                     .on_click(cx.listener(move |this, _, window, cx| {
                                         this.start_rename_agent(aid_rename.clone(), aname.clone(), window, cx);
                                     }))
@@ -1541,6 +1838,13 @@ impl Hub {
             .map(|c| c.badge.clone())
             .unwrap_or_else(|| update_state_label(info.as_ref().map(|i| i.update_state.as_str()).unwrap_or("unchecked")).to_string());
 
+        let exec_tip = env
+            .as_ref()
+            .and_then(|e| e.executable.clone())
+            .or_else(|| info.as_ref().and_then(|i| i.executable.clone()))
+            .or_else(|| snapshot.as_ref().and_then(|s| s.executable.clone()));
+        let check_tip = check_saved.as_ref().map(|c| c.tip.clone()).filter(|s| !s.is_empty());
+
         // theme.css 478 / 1087: 去掉卡中卡白框，无背景、无边框、无水平内边距。
         let facts = div()
             .py(px(4.))
@@ -1549,9 +1853,11 @@ impl Hub {
             .gap(px(6.))
             .child(
                 div()
+                    .id(SharedString::from(format!("svc-inst-row-{id}")))
                     .flex()
                     .items_center()
                     .gap(px(8.))
+                    .when_some(exec_tip, |d, tip| d.tooltip(ui::hover_tip(tip)))
                     .child(div().w(px(30.)).flex_none().text_size(px(12.)).text_color(rgb(0x7f86a3)).child(install_label))
                     .child(
                         div()
@@ -1575,6 +1881,7 @@ impl Hub {
                             .flex_none()
                             .rounded_full()
                             .bg(if connection == "connected" { rgb(0x4a9f7b) } else { rgb(0xc6c9d8) })
+                            .when(busy, |d| d.opacity(0.55 + 0.45 * pulse))
                             .when(connection == "connected", |d| d.shadow(vec![ui::ring(rgba(0x4a9f7b24).into(), 3.0)])),
                     )
                     .child(div().flex_none().text_size(px(12.)).text_color(rgb(0x4b5373)).child(conn_detail))
@@ -1595,9 +1902,11 @@ impl Hub {
             )
             .child(
                 div()
+                    .id(SharedString::from(format!("svc-upd-row-{id}")))
                     .flex()
                     .items_center()
                     .gap(px(8.))
+                    .when_some(check_tip, |d, tip| d.tooltip(ui::hover_tip(tip)))
                     .child(div().w(px(30.)).flex_none().text_size(px(12.)).text_color(rgb(0x7f86a3)).child("更新"))
                     .child(div().flex_1().min_w_0().truncate().text_size(px(12.)).text_color(rgb(0x4b5373)).child(update_badge)),
             );
@@ -1654,53 +1963,32 @@ impl Hub {
                             if !current_sel.is_empty() && !items.contains(&current_sel) {
                                 items.push(current_sel.clone());
                             }
-                            d.child(
-                                deferred(
+                            let list_el = div()
+                                .flex()
+                                .flex_col()
+                                .gap(px(2.))
+                                .children(items.into_iter().map(|opt| {
+                                    let label = if opt.is_empty() { "Hermes 默认".into() } else { opt.clone() };
+                                    let selected = opt == current_sel;
                                     div()
-                                        .id("hermes-profile-menu")
-                                        .absolute()
-                                        .top(px(36.))
-                                        .left_0()
-                                        .right_0()
-                                        .max_h(px(200.))
-                                        .overflow_y_scroll()
-                                        .p(px(4.))
-                                        .rounded(px(10.))
-                                        .bg(rgba(0xfbfbfffa))
-                                        .border_1()
-                                        .border_color(rgba(0xffffffeb))
-                                        .shadow(vec![BoxShadow {
-                                            color: rgba(0x464a8233).into(),
-                                            offset: point(px(0.), px(12.)),
-                                            blur_radius: px(28.),
-                                            spread_radius: px(0.),
-                                            inset: false,
-                                        }])
-                                        .on_click(|_, _, cx| cx.stop_propagation())
-                                        .children(items.into_iter().map(|opt| {
-                                            let label = if opt.is_empty() { "Hermes 默认".into() } else { opt.clone() };
-                                            let selected = opt == current_sel;
-                                            div()
-                                                .id(SharedString::from(format!("hp-{label}")))
-                                                .px(px(8.))
-                                                .py(px(6.))
-                                                .rounded(px(6.))
-                                                .text_size(px(12.))
-                                                .text_color(if selected { rgba(INK) } else { rgb(0x4b5373) })
-                                                .when(selected, |d| d.bg(btn.opacity(0.14)))
-                                                .cursor_pointer()
-                                                .hover(|d| d.bg(rgba(0xa598d81f)))
-                                                .on_click(cx.listener(move |this, _, _, cx| {
-                                                    cx.stop_propagation();
-                                                    this.services.hermes_selected = opt.clone();
-                                                    this.services.hermes_dropdown_open = false;
-                                                    cx.notify();
-                                                }))
-                                                .child(label)
-                                        })),
-                                )
-                                .with_priority(1),
-                            )
+                                        .id(SharedString::from(format!("hp-{label}")))
+                                        .px(px(8.))
+                                        .py(px(6.))
+                                        .rounded(px(6.))
+                                        .text_size(px(12.))
+                                        .text_color(if selected { rgba(INK) } else { rgb(0x4b5373) })
+                                        .when(selected, |d| d.bg(btn.opacity(0.14)))
+                                        .cursor_pointer()
+                                        .hover(|d| d.bg(rgba(0xa598d81f)))
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            cx.stop_propagation();
+                                            this.services.hermes_selected = opt.clone();
+                                            this.services.hermes_dropdown_open = false;
+                                            cx.notify();
+                                        }))
+                                        .child(label)
+                                }));
+                            d.child(ui::dropdown_overlay("hermes-profile-menu", 36.0, 180.0, 200.0, list_el.into_any_element()))
                         }),
                 )
                 .child(flat_btn("hermes-profile-apply", "切换", false).on_click(cx.listener(|this, _, _, cx| this.save_hermes_profile(cx))))
@@ -1762,7 +2050,11 @@ impl Hub {
         let rollback_avail = self.services.service_updates.get(&id).is_some_and(|s| s.rollback_available);
         let rollback_label = if pending_action.as_deref() == Some("rollback") { "回退中…" } else { "回退上一版" };
         let env_installed = env.as_ref().is_some_and(|e| e.installed) || install_ok;
-        let docs_url = env.as_ref().map(|e| e.docs.clone()).unwrap_or_default();
+        let docs_url = env
+            .as_ref()
+            .map(|e| e.docs.clone())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| fallback_docs_url(&id).to_string());
 
         let menu_item = |mid: String, label: &str, disabled: bool| {
             div()
@@ -1928,7 +2220,15 @@ impl Hub {
             .rounded(px(18.))
             .bg(rgba(0xffffff4d))
             .child(head)
-            .child(div().text_size(px(12.)).line_height(px(20.4)).text_color(rgb(0x8a90a8)).child(agent.role.clone()))
+            .child(
+                div()
+                    .max_h(px(41.))
+                    .overflow_hidden()
+                    .text_size(px(12.))
+                    .line_height(px(20.4))
+                    .text_color(rgb(0x8a90a8))
+                    .child(agent.role.clone()),
+            )
             .child(facts)
             .children(hermes_profile_row)
             .when_some(managed_lines, |d, lines| {
@@ -1971,6 +2271,7 @@ impl Hub {
                 .gap(px(8.))
                 .child(
                     header_button("update-all-btn", if self.services.updating_all { "更新中…" } else { "全部更新" })
+                        .tooltip(ui::hover_tip("检查并更新所有已安装成员"))
                         .when(!self.services.updating_all, |d| {
                             d.on_click(cx.listener(|this, _, _, cx| this.update_all_installed(cx)))
                         }),
@@ -1978,6 +2279,7 @@ impl Hub {
                 .when(is_desktop, |d| {
                     d.child(
                         header_button("export-diag-btn", if self.services.exporting_diag { "导出中…" } else { "导出诊断" })
+                            .tooltip(ui::hover_tip("导出本机运行与连接诊断包"))
                             .when(!self.services.exporting_diag, |d| {
                                 d.on_click(cx.listener(|this, _, _, cx| this.export_diagnostics_cmd(cx)))
                             }),
@@ -1996,11 +2298,12 @@ impl Hub {
                         .text_color(rgb(0x5d6788))
                         .cursor_pointer()
                         .hover(|d| d.bg(rgba(0xffffff8c)))
+                        .tooltip(ui::hover_tip("返回对话页面"))
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.screen = Screen::Chat;
                             cx.notify();
                         }))
-                        .child(icon("chat", 14., rgb(0x5d6788)))
+                        .child(icon("back", 14., rgb(0x5d6788)))
                         .child("返回会话"),
                 ),
         );
@@ -2053,25 +2356,17 @@ impl Hub {
                             .text_size(px(12.))
                             .text_color(rgb(0x4b5373))
                             .cursor_pointer()
+                            .tooltip(ui::hover_tip("打开同席时自动连接已安装且记得的成员"))
                             .on_click(cx.listener(|_, _, _, cx| {
                                 set_auto_connect(!auto_connect_enabled());
                                 cx.notify();
                             }))
-                            .child(
-                                div()
-                                    .size(px(16.))
-                                    .rounded(px(5.))
-                                    .when(auto_on, |d| d.bg(btn))
-                                    .when(!auto_on, |d| d.bg(rgba(0xffffffb3)).border_1().border_color(rgba(0xa598d899)))
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .when(auto_on, |d| d.child(icon("check", 11., white()))),
-                            )
+                            .child(ui::checkbox("auto-connect-box", auto_on, btn, false))
                             .child("启动时自动接入"),
                     )
                     .child(
                         flat_btn("setup-rescan", if self.services.scanning { "扫描中…" } else { "重新扫描" }, self.services.scanning)
+                            .tooltip(ui::hover_tip("重新检测本机可连接的成员"))
                             .when(!self.services.scanning, |d| {
                                 d.on_click(cx.listener(|this, _, _, cx| this.scan_agents_cmd(true, cx)))
                             }),
@@ -2085,6 +2380,7 @@ impl Hub {
                         )
                         .h(px(34.))
                         .rounded(px(8.))
+                        .tooltip(ui::hover_tip("一键连接所有已安装的成员"))
                         .when(ready > 0 && !self.services.connecting_all, |d| {
                             d.on_click(cx.listener(|this, _, _, cx| this.connect_all_installed(cx)))
                         }),
@@ -2110,7 +2406,11 @@ impl Hub {
                     .child(
                         div()
                             .id("user-avatar-btn")
+                            .relative()
+                            .rounded(px(13.))
                             .cursor_pointer()
+                            .hover(|d| d.shadow(vec![ui::ring(btn.opacity(0.65), 2.0)]))
+                            .tooltip(ui::hover_tip("点击更换你的头像"))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 cx.stop_propagation();
                                 this.services.open_menu_agent = None;
@@ -2122,7 +2422,22 @@ impl Hub {
                                 };
                                 cx.notify();
                             }))
-                            .child(ui::face(&user_face, 45., 13., 1.5)),
+                            .child(ui::face(&user_face, 45., 13., 1.5))
+                            .child(
+                                div()
+                                    .absolute()
+                                    .right(px(-3.))
+                                    .bottom(px(-3.))
+                                    .size(px(18.))
+                                    .rounded_full()
+                                    .bg(white())
+                                    .border_1()
+                                    .border_color(rgba(LINE))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .child(icon("camera", 10., rgb(0x5d6788))),
+                            ),
                     )
                     .when(user_av_open, |d| {
                         d.child(deferred(div().absolute().top(px(52.)).left_0().child(self.render_avatar_picker_pop("user", cx))).with_priority(1))
@@ -2163,7 +2478,7 @@ impl Hub {
             .when_some(self.services.workspace_input.as_ref(), |d, inp| {
                 d.child(
                     div()
-                        .w(px(220.))
+                        .w(px(260.))
                         .h(px(36.))
                         .px(px(10.))
                         .rounded(px(8.))
@@ -2176,7 +2491,11 @@ impl Hub {
                 )
             })
             .when(is_desktop, |d| {
-                d.child(flat_btn("workspace-pick-btn", "选择…", false).on_click(cx.listener(|this, _, window, cx| this.pick_default_workspace(window, cx))))
+                let picking = self.services.picking_workspace;
+                d.child(
+                    flat_btn("workspace-pick-btn", if picking { "选择中…" } else { "选择…" }, picking)
+                        .when(!picking, |b| b.on_click(cx.listener(|this, _, window, cx| this.pick_default_workspace(window, cx)))),
+                )
             })
             .child(flat_btn("workspace-save-btn", "保存", false).on_click(cx.listener(|this, _, _, cx| this.save_default_workspace(cx))));
 
@@ -2220,7 +2539,7 @@ impl Hub {
         let storage_card = div()
             .mt(px(24.))
             .p(px(19.))
-            .rounded(px(18.))
+            .rounded(px(10.))
             .bg(rgba(0xffffff4d))
             .flex()
             .flex_col()
@@ -2254,8 +2573,10 @@ impl Hub {
                     .on_click(cx.listener(|this, _, _, cx| {
                         let changed = this.services.open_menu_agent.take().is_some()
                             || this.services.open_avatar_target.take().is_some()
-                            || this.services.hermes_dropdown_open;
+                            || this.services.hermes_dropdown_open
+                            || this.services.remote_reset_armed;
                         this.services.hermes_dropdown_open = false;
+                        this.services.remote_reset_armed = false;
                         if changed {
                             cx.notify();
                         }
@@ -2273,8 +2594,6 @@ impl Hub {
                             .child(
                                 div()
                                     .w_full()
-                                    .max_w(px(1080.))
-                                    .mx_auto()
                                     .flex()
                                     .flex_col()
                                     .child(setup_banner)
@@ -2321,7 +2640,7 @@ impl Hub {
         div()
             .mt(px(24.))
             .p(px(19.))
-            .rounded(px(18.))
+            .rounded(px(10.))
             .bg(rgba(0xffffff4d))
             .flex()
             .flex_col()
@@ -2348,22 +2667,13 @@ impl Hub {
                                     this.toggle_remote_gateway(!enabled, cx);
                                 }))
                             })
-                            .child(
-                                div()
-                                    .size(px(16.))
-                                    .rounded(px(5.))
-                                    .when(enabled, |d| d.bg(btn))
-                                    .when(!enabled, |d| d.bg(rgba(0xffffffb3)).border_1().border_color(rgba(0xa598d899)))
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .when(enabled, |d| d.child(icon("check", 11., white()))),
-                            )
+                            .child(ui::checkbox("remote-toggle-box", enabled, btn, toggle_disabled))
                             .child("允许手机访问"),
                     ),
             )
             .child(
                 div()
+                    .font_family(MONO)
                     .text_size(px(12.))
                     .text_color(if is_error { rgb(0xa56c5c) } else { rgb(0x666d8c) })
                     .child(status_text),
@@ -2377,25 +2687,41 @@ impl Hub {
                         .flex()
                         .items_center()
                         .gap(px(8.))
-                        .child(flat_btn("remote-copy-btn", "复制访问地址", false).on_click(cx.listener(move |this, _, _, cx| {
-                            if let Some(u) = &url {
-                                cx.write_to_clipboard(ClipboardItem::new_string(u.clone()));
-                                this.toast("访问地址已复制，发到手机浏览器打开", false, cx);
-                            } else {
-                                this.toast("还没有可复制的地址", true, cx);
-                            }
-                        })))
+                        .child(
+                            flat_btn("remote-copy-btn", "复制访问地址", false)
+                                .tooltip(ui::hover_tip("复制手机远程访问完整地址"))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    if let Some(u) = &url {
+                                        cx.write_to_clipboard(ClipboardItem::new_string(u.clone()));
+                                        this.toast("访问地址已复制，发到手机浏览器打开", false, cx);
+                                    } else {
+                                        this.toast("还没有可复制的地址", true, cx);
+                                    }
+                                })),
+                        )
                         .child(
                             flat_btn(
                                 "remote-reset-btn",
                                 if reset_armed { "确认重置令牌？" } else { "重置令牌" },
                                 busy,
                             )
+                            .tooltip(ui::hover_tip("生成新的远程访问令牌"))
                             .when(!busy, |d| {
-                                d.on_click(cx.listener(|this, _, _, cx| this.reset_remote_gateway_token_cmd(cx)))
+                                d.on_click(cx.listener(|this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.reset_remote_gateway_token_cmd(cx);
+                                }))
                             }),
                         ),
                 )
+                .when(reset_armed, |d| {
+                    d.child(
+                        div()
+                            .text_size(px(11.5))
+                            .text_color(rgb(0xb5873a))
+                            .child("再点一次确认重置：旧访问链接会立刻失效，已打开的手机页面需要重开新地址。"),
+                    )
+                })
             })
             .child(
                 div()
@@ -2419,150 +2745,139 @@ impl Hub {
         if self.services.app_update_modal.is_some() {
             return self.render_app_update_modal(cx);
         }
+        if let Some(target) = self
+            .services
+            .open_avatar_target
+            .as_ref()
+            .filter(|t| t.starts_with("conversation:"))
+            .cloned()
+        {
+            self.motion.open_overlay("avatar-modal", OverlayKind::Modal);
+            let frame = self.motion.overlay_frame("avatar-modal");
+            let pop = self.render_avatar_picker_pop(&target, cx);
+            let el = ui::modal_shell(
+                "conv-avatar-modal",
+                268.0,
+                "更换群头像",
+                "",
+                frame.backdrop_alpha,
+                self.services.modal_guard.clone(),
+                div().flex().justify_center().child(pop).into_any_element(),
+                cx.listener(|this, _, _, cx| {
+                    this.services.open_avatar_target = None;
+                    this.motion.close_overlay("avatar-modal");
+                    cx.notify();
+                }),
+            );
+            return Some(self.motion.apply_modal_in("avatar-modal", el).into_any_element());
+        }
         None
     }
 
-    fn render_install_modal(&self, agent_id: &str, cx: &mut Context<Self>) -> Option<AnyElement> {
+    fn render_install_modal(&mut self, agent_id: &str, cx: &mut Context<Self>) -> Option<AnyElement> {
         let env = self.services.envs.iter().find(|e| e.id == agent_id)?.clone();
+        self.motion.open_overlay("install-modal", OverlayKind::Modal);
+        let frame = self.motion.overlay_frame("install-modal");
         let btn = self.btn;
         let busy = self.services.install_busy;
         let aid = agent_id.to_string();
         let docs = env.docs.clone();
-
-        Some(
-            div()
-                .id("install-modal-backdrop")
-                .absolute()
-                .inset_0()
-                .bg(rgba(0x403e6433))
-                .flex()
-                .items_center()
-                .justify_center()
-                .p(px(24.))
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.services.install_confirm_agent = None;
-                    cx.notify();
-                }))
-                .child(
-                    div()
-                        .id("install-modal-card")
-                        .w_full()
-                        .max_w(px(520.))
-                        .rounded(px(18.))
-                        .bg(rgba(0xfbfbffeb))
-                        .border_1()
-                        .border_color(rgba(0xffffffeb))
-                        .shadow(vec![BoxShadow {
-                            color: rgba(0x464a8238).into(),
-                            offset: point(px(0.), px(24.)),
-                            blur_radius: px(80.),
-                            spread_radius: px(0.),
-                            inset: false,
-                        }])
-                        .p(px(26.))
-                        .flex()
-                        .flex_col()
-                        .gap(px(12.))
-                        .on_click(|_, _, cx| cx.stop_propagation())
-                        .child(
-                            div()
-                                .flex()
-                                .items_start()
-                                .justify_between()
-                                .child(
-                                    div()
-                                        .flex()
-                                        .flex_col()
-                                        .gap(px(6.))
-                                        .child(div().text_size(px(18.)).font_weight(FontWeight::SEMIBOLD).text_color(rgba(INK)).child(format!("安装 {}", env.name)))
-                                        .child(div().text_size(px(12.)).text_color(rgb(0x666d8c)).child("会打开一个终端窗口，按官方方式安装；装好后接着进入初次登录/配置。整个过程都在终端里，你能看到每一步。")),
-                                )
-                                .child(
-                                    div()
-                                        .id("install-modal-x")
-                                        .size(px(30.))
-                                        .rounded(px(8.))
-                                        .flex()
-                                        .items_center()
-                                        .justify_center()
-                                        .text_size(px(16.))
-                                        .text_color(rgb(0x666d8c))
-                                        .cursor_pointer()
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.services.install_confirm_agent = None;
-                                            cx.notify();
-                                        }))
-                                        .child("×"),
-                                ),
-                        )
-                        .child(div().text_size(px(11.5)).text_color(rgb(0x778190)).child("将执行"))
-                        .child(div().p(px(10.)).rounded(px(8.)).bg(rgba(0x282c42e6)).font_family(MONO).text_size(px(12.)).text_color(rgb(0xe8e6ff)).child(env.install_command))
-                        .when_some(env.missing, |d, m| d.child(div().text_size(px(12.)).text_color(rgb(0xa06a5a)).child(m)))
-                        .child(div().text_size(px(11.5)).text_color(rgb(0x778190)).child("装好后"))
-                        .child(div().p(px(10.)).rounded(px(8.)).bg(rgba(0x282c42e6)).font_family(MONO).text_size(px(12.)).text_color(rgb(0xe8e6ff)).child(env.setup_command))
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap(px(6.))
-                                .text_size(px(12.))
-                                .text_color(rgb(0x666d8c))
-                                .child("安装来自官方源：")
-                                .child(
-                                    div()
-                                        .id("install-docs-link")
-                                        .text_color(rgba(ACCENT2))
-                                        .cursor_pointer()
-                                        .on_click(cx.listener(move |_, _, _, cx| cx.open_url(&docs)))
-                                        .child(env.docs),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .mt(px(8.))
-                                .flex()
-                                .items_center()
-                                .justify_end()
-                                .gap(px(10.))
-                                .child(chip_btn("install-cancel-btn", "取消", false).on_click(cx.listener(|this, _, _, cx| {
-                                    this.services.install_confirm_agent = None;
+        let body = div()
+            .flex()
+            .flex_col()
+            .gap(px(10.))
+            .child(div().text_size(px(11.5)).text_color(rgb(0x778190)).child("将执行"))
+            .child(div().p(px(10.)).rounded(px(8.)).bg(rgba(0x282c42e6)).font_family(MONO).text_size(px(12.)).text_color(rgb(0xe8e6ff)).child(env.install_command))
+            .when_some(env.missing, |d, m| d.child(div().text_size(px(12.)).text_color(rgb(0xa06a5a)).child(m)))
+            .child(div().text_size(px(11.5)).text_color(rgb(0x778190)).child("装好后"))
+            .child(div().p(px(10.)).rounded(px(8.)).bg(rgba(0x282c42e6)).font_family(MONO).text_size(px(12.)).text_color(rgb(0xe8e6ff)).child(env.setup_command))
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(px(4.))
+                    .text_size(px(12.))
+                    .text_color(rgb(0x666d8c))
+                    .child("安装来自官方源（")
+                    .child(
+                        div()
+                            .id("install-docs-link")
+                            .text_color(rgba(ACCENT2))
+                            .cursor_pointer()
+                            .on_click(cx.listener(move |_, _, _, cx| cx.open_url(&docs)))
+                            .child(env.docs),
+                    )
+                    .child("）。完成后回到这里点「重新扫描」，同席会自动接上。"),
+            )
+            .child(
+                div()
+                    .mt(px(8.))
+                    .flex()
+                    .items_center()
+                    .justify_end()
+                    .gap(px(10.))
+                    .child(chip_btn("install-cancel-btn", "取消", false).on_click(cx.listener(|this, _, _, cx| {
+                        this.services.install_confirm_agent = None;
+                        this.motion.close_overlay("install-modal");
+                        cx.notify();
+                    })))
+                    .child(
+                        primary_button("install-go-btn", btn, if busy { "打开中…" } else { "打开终端安装" }, busy)
+                            .h(px(34.))
+                            .rounded(px(8.))
+                            .when(!busy, |d| {
+                                d.on_click(cx.listener(move |this, _, _, cx| {
+                                    this.services.install_busy = true;
                                     cx.notify();
-                                })))
-                                .child(
-                                    primary_button("install-go-btn", btn, if busy { "打开中…" } else { "打开终端安装" }, busy)
-                                        .h(px(34.))
-                                        .rounded(px(8.))
-                                        .when(!busy, |d| {
-                                            d.on_click(cx.listener(move |this, _, _, cx| {
-                                                this.services.install_busy = true;
-                                                cx.notify();
-                                                let task = invoke::<String>(cx, "install_agent", json!({ "agentId": aid }));
-                                                cx.spawn(async move |this, cx| {
-                                                    let res = task.await;
-                                                    let _ = this.update(cx, |this, cx| {
-                                                        this.services.install_busy = false;
-                                                        match res {
-                                                            Ok(msg) => {
-                                                                this.services.install_confirm_agent = None;
-                                                                this.toast(msg, false, cx);
-                                                            }
-                                                            Err(err) => this.toast(err, true, cx),
-                                                        }
-                                                        cx.notify();
-                                                    });
-                                                })
-                                                .detach();
-                                            }))
-                                        }),
-                                ),
-                        ),
-                )
-                .into_any_element(),
-        )
+                                    let task = invoke::<String>(cx, "install_agent", json!({ "agentId": aid }));
+                                    cx.spawn(async move |this, cx| {
+                                        let res = task.await;
+                                        let _ = this.update(cx, |this, cx| {
+                                            this.services.install_busy = false;
+                                            match res {
+                                                Ok(msg) => {
+                                                    this.services.install_confirm_agent = None;
+                                                    this.motion.close_overlay("install-modal");
+                                                    let notice = if msg.trim().is_empty() {
+                                                        "已打开终端安装，完成后点「重新扫描」即可接入".to_string()
+                                                    } else {
+                                                        format!("{msg}；装完后点「重新扫描」")
+                                                    };
+                                                    this.toast(notice, false, cx);
+                                                }
+                                                Err(err) => this.toast(err, true, cx),
+                                            }
+                                            cx.notify();
+                                        });
+                                    })
+                                    .detach();
+                                }))
+                            }),
+                    ),
+            )
+            .into_any_element();
+        let modal = ui::modal_shell(
+            "install-modal",
+            520.0,
+            format!("安装 {}", env.name),
+            "会打开一个终端窗口，按官方方式安装；装好后接着进入初次登录/配置。整个过程都在终端里，你能看到每一步。",
+            frame.backdrop_alpha,
+            self.services.modal_guard.clone(),
+            body,
+            cx.listener(|this, _, _, cx| {
+                this.services.install_confirm_agent = None;
+                this.motion.close_overlay("install-modal");
+                cx.notify();
+            }),
+        );
+        Some(self.motion.apply_modal_in("install-modal", modal).into_any_element())
     }
 
     fn render_companion_modal(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let d = self.services.companion_modal.as_ref()?;
+        self.motion.open_overlay("companion-modal", OverlayKind::Modal);
+        let frame = self.motion.overlay_frame("companion-modal");
         let btn = self.btn;
         let name_text = d.name_input.read(cx).value().to_string();
         let fallback_letter = name_text.trim().chars().next().unwrap_or('伴').to_string();
@@ -2587,483 +2902,398 @@ impl Hub {
         let model_inp = d.model_input.clone();
         let persona_inp = d.persona_input.clone();
 
-        Some(
-            div()
-                .id("companion-modal-backdrop")
-                .absolute()
-                .inset_0()
-                .bg(rgba(0x403e6433))
-                .flex()
-                .items_center()
-                .justify_center()
-                .p(px(24.))
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.services.companion_modal = None;
-                    cx.notify();
-                }))
-                .child(
-                    div()
-                        .id("companion-modal-card")
-                        .w_full()
-                        .max_w(px(620.))
-                        .max_h(px(680.))
-                        .overflow_y_scroll()
-                        .rounded(px(18.))
-                        .bg(rgba(0xfbfbffeb))
-                        .border_1()
-                        .border_color(rgba(0xffffffeb))
-                        .shadow(vec![BoxShadow {
-                            color: rgba(0x464a8238).into(),
-                            offset: point(px(0.), px(24.)),
-                            blur_radius: px(80.),
-                            spread_radius: px(0.),
-                            inset: false,
-                        }])
-                        .p(px(26.))
-                        .flex()
-                        .flex_col()
-                        .gap(px(12.))
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            cx.stop_propagation();
-                            if let Some(m) = this.services.companion_modal.as_mut() {
-                                if m.key_dropdown_open {
-                                    m.key_dropdown_open = false;
+        let body = div()
+            .id("companion-modal-body-scroll")
+            .max_h(px(540.))
+            .overflow_y_scroll()
+            .flex()
+            .flex_col()
+            .gap(px(12.))
+            .on_click(cx.listener(|this, _, _, cx| {
+                cx.stop_propagation();
+                if let Some(m) = this.services.companion_modal.as_mut() {
+                    if m.key_dropdown_open {
+                        m.key_dropdown_open = false;
+                        cx.notify();
+                    }
+                }
+            }))
+            // 怎么接入引导
+            .child(
+                div()
+                    .p(px(12.))
+                    .rounded(px(12.))
+                    .bg(rgba(0xffffff8c))
+                    .border_1()
+                    .border_color(rgba(0xffffffe6))
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.))
+                    .child(
+                        div()
+                            .id("comp-guide-toggle")
+                            .flex()
+                            .items_center()
+                            .gap(px(8.))
+                            .text_size(px(12.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(0x4b5373))
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                if let Some(m) = this.services.companion_modal.as_mut() {
+                                    m.guide_open = !m.guide_open;
                                     cx.notify();
                                 }
-                            }
-                        }))
-                        .child(
+                            }))
+                            .child(if guide_open { "▾" } else { "▸" })
+                            .child("怎么接入？"),
+                    )
+                    .when(guide_open, |d| {
+                        d.child(
                             div()
-                                .flex()
-                                .items_start()
-                                .justify_between()
-                                .child(
-                                    div()
-                                        .flex()
-                                        .flex_col()
-                                        .gap(px(6.))
-                                        .child(div().text_size(px(18.)).font_weight(FontWeight::SEMIBOLD).text_color(rgba(INK)).child("配置陪伴"))
-                                        .child(div().text_size(px(12.)).text_color(rgb(0x666d8c)).child("每个人可以接入自己的情感陪伴。同席只当客户端：人格、记忆在你的服务里，或者写在下面的人设里。")),
-                                )
-                                .child(
-                                    div()
-                                        .id("companion-modal-x")
-                                        .size(px(30.))
-                                        .rounded(px(8.))
-                                        .flex()
-                                        .items_center()
-                                        .justify_center()
-                                        .text_size(px(16.))
-                                        .text_color(rgb(0x666d8c))
-                                        .cursor_pointer()
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.services.companion_modal = None;
-                                            cx.notify();
-                                        }))
-                                        .child("×"),
-                                ),
-                        )
-                        // 怎么接入引导
-                        .child(
-                            div()
-                                .p(px(12.))
-                                .rounded(px(12.))
-                                .bg(rgba(0xffffff8c))
-                                .border_1()
-                                .border_color(rgba(0xffffffe6))
-                                .flex()
-                                .flex_col()
-                                .gap(px(6.))
-                                .child(
-                                    div()
-                                        .id("comp-guide-toggle")
-                                        .flex()
-                                        .items_center()
-                                        .gap(px(8.))
-                                        .text_size(px(12.))
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(rgb(0x4b5373))
-                                        .cursor_pointer()
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            if let Some(m) = this.services.companion_modal.as_mut() {
-                                                m.guide_open = !m.guide_open;
-                                                cx.notify();
-                                            }
-                                        }))
-                                        .child(if guide_open { "▾" } else { "▸" })
-                                        .child("怎么接入？"),
-                                )
-                                .when(guide_open, |d| {
-                                    d.child(
-                                        div()
-                                            .text_size(px(12.))
-                                            .line_height(px(20.))
-                                            .text_color(rgb(0x55607d))
-                                            .flex()
-                                            .flex_col()
-                                            .gap(px(4.))
-                                            .child("只要提供 OpenAI 兼容接口（/v1/models 和流式 /v1/chat/completions），就能接进来：")
-                                            .child("• 自建陪伴服务：填服务地址（如 http://127.0.0.1:8650），Key 按服务要求填，人设留空。")
-                                            .child("• 本机模型：Ollama 填 http://127.0.0.1:11434/v1，LM Studio 填 http://127.0.0.1:1234/v1，Key 选「不需要」。")
-                                            .child("• 云端模型：DeepSeek / OpenAI 等兼容服务同理，Key 可加密保存或读环境变量/.env。"),
-                                    )
-                                }),
-                        )
-                        // 头像 + 名字/简介
-                        .child(
-                            div()
-                                .flex()
-                                .items_start()
-                                .gap(px(16.))
-                                .child(
-                                    div()
-                                        .id("comp-avatar-pick")
-                                        .pt(px(18.))
-                                        .flex()
-                                        .flex_col()
-                                        .items_center()
-                                        .gap(px(6.))
-                                        .cursor_pointer()
-                                        .on_click(cx.listener(|this, _, _, cx| this.upload_companion_avatar(cx)))
-                                        .child(ui::face(&comp_face, 64., 32., 1.5))
-                                        .child(div().text_size(px(11.)).text_color(rgb(0x7f86a3)).child("换头像")),
-                                )
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .flex()
-                                        .flex_col()
-                                        .gap(px(10.))
-                                        .child(
-                                            div()
-                                                .flex()
-                                                .flex_col()
-                                                .gap(px(4.))
-                                                .child(div().text_size(px(11.5)).text_color(rgb(0x727c8b)).child("名字"))
-                                                .child(Input::new(&name_inp).text_size(px(12.5))),
-                                        )
-                                        .child(
-                                            div()
-                                                .flex()
-                                                .flex_col()
-                                                .gap(px(4.))
-                                                .child(div().text_size(px(11.5)).text_color(rgb(0x727c8b)).child("一句话介绍"))
-                                                .child(Input::new(&sub_inp).text_size(px(12.5))),
-                                        ),
-                                ),
-                        )
-                        // 接口地址
-                        .child(
-                            div()
+                                .text_size(px(12.))
+                                .line_height(px(20.))
+                                .text_color(rgb(0x55607d))
                                 .flex()
                                 .flex_col()
                                 .gap(px(4.))
-                                .child(div().text_size(px(11.5)).text_color(rgb(0x727c8b)).child("接口地址"))
-                                .child(Input::new(&end_inp).text_size(px(12.5))),
+                                .child("只要提供 OpenAI 兼容接口（/v1/models 和流式 /v1/chat/completions），就能接进来：")
+                                .child("• 自建陪伴服务：填服务地址（如 http://127.0.0.1:8650），Key 按服务要求填，人设留空。")
+                                .child("• 本机模型：Ollama 填 http://127.0.0.1:11434/v1，LM Studio 填 http://127.0.0.1:1234/v1，Key 选「不需要」。")
+                                .child("• 云端模型：DeepSeek 填 https://api.deepseek.com，OpenAI 填 https://api.openai.com/v1；Key 可加密保存或读环境变量/.env。"),
                         )
-                        // Key 来源
-                        .child(
-                            div()
-                                .relative()
-                                .flex()
-                                .flex_col()
-                                .gap(px(4.))
-                                .child(div().text_size(px(11.5)).text_color(rgb(0x727c8b)).child("Key"))
-                                .child(
-                                    div()
-                                        .id("comp-key-source-btn")
-                                        .h(px(34.))
-                                        .px(px(10.))
-                                        .rounded(px(8.))
-                                        .bg(rgba(0xffffffd9))
-                                        .border_1()
-                                        .border_color(rgba(0xcdcde4cc))
-                                        .flex()
-                                        .items_center()
-                                        .justify_between()
-                                        .text_size(px(12.5))
-                                        .text_color(rgb(0x4b5373))
-                                        .cursor_pointer()
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            cx.stop_propagation();
-                                            if let Some(m) = this.services.companion_modal.as_mut() {
-                                                m.key_dropdown_open = !m.key_dropdown_open;
-                                                cx.notify();
-                                            }
-                                        }))
-                                        .child(key_source_label(&key_source))
-                                        .child(div().text_color(rgba(ACCENT2)).child("⌄")),
-                                )
-                                .when(key_dropdown_open, |d| {
-                                    d.child(
-                                        div()
-                                            .id("comp-key-source-menu")
-                                            .mt(px(4.))
-                                            .p(px(4.))
-                                            .rounded(px(10.))
-                                            .bg(white())
-                                            .border_1()
-                                            .border_color(rgba(0xcdcde4cc))
-                                            .flex()
-                                            .flex_col()
-                                            .gap(px(2.))
-                                            .on_click(|_, _, cx| cx.stop_propagation())
-                                            .children(["none", "inline", "env", "file"].into_iter().map(|ks| {
-                                                let selected = ks == key_source;
-                                                div()
-                                                    .id(SharedString::from(format!("cks-{ks}")))
-                                                    .px(px(10.))
-                                                    .py(px(6.))
-                                                    .rounded(px(6.))
-                                                    .text_size(px(12.))
-                                                    .when(selected, |d| d.bg(rgba(0xa598d82e)))
-                                                    .cursor_pointer()
-                                                    .hover(|d| d.bg(rgba(0xa598d81f)))
-                                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                                        cx.stop_propagation();
-                                                        if let Some(m) = this.services.companion_modal.as_mut() {
-                                                            m.key_source = ks.to_string();
-                                                            m.key_dropdown_open = false;
-                                                            cx.notify();
-                                                        }
-                                                    }))
-                                                    .child(key_source_label(ks))
-                                            })),
-                                    )
-                                }),
-                        )
-                        .when(key_source == "inline", |d| {
-                            d.child(
+                    }),
+            )
+            // 头像 + 名字/简介
+            .child(
+                div()
+                    .flex()
+                    .items_start()
+                    .gap(px(16.))
+                    .child(
+                        div()
+                            .id("comp-avatar-pick")
+                            .pt(px(18.))
+                            .flex()
+                            .flex_col()
+                            .items_center()
+                            .gap(px(6.))
+                            .cursor_pointer()
+                            .tooltip(ui::hover_tip("点击更换陪伴头像"))
+                            .on_click(cx.listener(|this, _, _, cx| this.upload_companion_avatar(cx)))
+                            .child(ui::face(&comp_face, 64., 32., 1.5))
+                            .child(div().text_size(px(11.)).text_color(rgb(0x7f86a3)).child("换头像")),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .gap(px(10.))
+                            .child(
                                 div()
                                     .flex()
                                     .flex_col()
                                     .gap(px(4.))
-                                    .child(div().text_size(px(11.5)).text_color(rgb(0x727c8b)).child("Key"))
-                                    .child(Input::new(&sec_inp).text_size(px(12.5))),
+                                    .child(div().text_size(px(11.5)).text_color(rgb(0x727c8b)).child("名字"))
+                                    .child(Input::new(&name_inp).text_size(px(12.5))),
                             )
-                        })
-                        .when(key_source == "env", |d| {
-                            d.child(
+                            .child(
                                 div()
                                     .flex()
                                     .flex_col()
                                     .gap(px(4.))
-                                    .child(div().text_size(px(11.5)).text_color(rgb(0x727c8b)).child("环境变量名"))
-                                    .child(Input::new(&env_inp).text_size(px(12.5))),
-                            )
-                        })
-                        .when(key_source == "file", |d| {
-                            d.child(
+                                    .child(div().text_size(px(11.5)).text_color(rgb(0x727c8b)).child("一句话介绍"))
+                                    .child(Input::new(&sub_inp).text_size(px(12.5))),
+                            ),
+                    ),
+            )
+            // 接口地址
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.))
+                    .child(div().text_size(px(11.5)).text_color(rgb(0x727c8b)).child("接口地址"))
+                    .child(Input::new(&end_inp).text_size(px(12.5))),
+            )
+            // Key 来源（dropdown_overlay，G-051）
+            .child(
+                div()
+                    .relative()
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.))
+                    .child(div().text_size(px(11.5)).text_color(rgb(0x727c8b)).child("Key"))
+                    .child(
+                        div()
+                            .id("comp-key-source-btn")
+                            .h(px(34.))
+                            .px(px(10.))
+                            .rounded(px(8.))
+                            .bg(rgba(0xffffffd9))
+                            .border_1()
+                            .border_color(rgba(0xcdcde4cc))
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .text_size(px(12.5))
+                            .text_color(rgb(0x4b5373))
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                cx.stop_propagation();
+                                if let Some(m) = this.services.companion_modal.as_mut() {
+                                    m.key_dropdown_open = !m.key_dropdown_open;
+                                    cx.notify();
+                                }
+                            }))
+                            .child(key_source_label(&key_source))
+                            .child(div().text_color(rgba(ACCENT2)).child("⌄")),
+                    )
+                    .when(key_dropdown_open, |d| {
+                        let opts = div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.))
+                            .children(["none", "inline", "env", "file"].into_iter().map(|ks| {
+                                let selected = ks == key_source;
                                 div()
-                                    .flex()
-                                    .gap(px(10.))
-                                    .child(
-                                        div()
-                                            .flex_1()
-                                            .flex()
-                                            .flex_col()
-                                            .gap(px(4.))
-                                            .child(div().text_size(px(11.5)).text_color(rgb(0x727c8b)).child(".env 文件位置"))
-                                            .child(Input::new(&file_inp).text_size(px(12.5))),
-                                    )
-                                    .child(
-                                        div()
-                                            .w(px(180.))
-                                            .flex()
-                                            .flex_col()
-                                            .gap(px(4.))
-                                            .child(div().text_size(px(11.5)).text_color(rgb(0x727c8b)).child("变量名"))
-                                            .child(Input::new(&kname_inp).text_size(px(12.5))),
-                                    ),
-                            )
-                        })
-                        .child(
-                            div()
-                                .flex()
-                                .flex_col()
-                                .gap(px(4.))
-                                .child(div().text_size(px(11.5)).text_color(rgb(0x727c8b)).child("模型（可选，留空用服务的第一个）"))
-                                .child(Input::new(&model_inp).text_size(px(12.5)))
-                                .when(!test_models.is_empty(), |d| {
-                                    d.child(
-                                        div().flex().flex_wrap().gap(px(6.)).mt(px(4.)).children(
-                                            test_models.into_iter().take(8).map(|m| {
-                                                let minp = model_inp.clone();
-                                                let m2 = m.clone();
-                                                div()
-                                                    .id(SharedString::from(format!("comp-m-{m}")))
-                                                    .px(px(8.))
-                                                    .py(px(2.))
-                                                    .rounded_full()
-                                                    .bg(rgba(0xa598d824))
-                                                    .text_size(px(11.))
-                                                    .text_color(rgb(0x4b5373))
-                                                    .cursor_pointer()
-                                                    .hover(|d| d.bg(rgba(0xa598d840)))
-                                                    .on_click(cx.listener(move |_, _, window, cx| {
-                                                        minp.update(cx, |s, cx| s.set_value(m2.clone(), window, cx));
-                                                    }))
-                                                    .child(m)
-                                            }),
-                                        ),
-                                    )
-                                }),
-                        )
-                        .child(
-                            div()
-                                .flex()
-                                .flex_col()
-                                .gap(px(4.))
-                                .child(div().text_size(px(11.5)).text_color(rgb(0x727c8b)).child("人设（可选，作为 system 消息发送）"))
-                                .child(div().h(px(90.)).child(Textarea::new(&persona_inp).text_size(px(12.5)))),
-                        )
-                        .when(!test_msg.is_empty(), |d| {
-                            d.child(
-                                div()
+                                    .id(SharedString::from(format!("cks-{ks}")))
+                                    .px(px(10.))
+                                    .py(px(6.))
+                                    .rounded(px(6.))
                                     .text_size(px(12.))
-                                    .text_color(match test_ok {
-                                        Some(true) => rgb(0x4f8a6c),
-                                        Some(false) => rgb(0xad6659),
-                                        None => rgb(0x666d8c),
-                                    })
-                                    .child(test_msg),
-                            )
-                        })
-                        .when(!form_err.is_empty(), |d| {
-                            d.child(div().text_size(px(12.)).text_color(rgb(0xad6659)).child(form_err))
-                        })
+                                    .when(selected, |d| d.bg(rgba(0xa598d82e)))
+                                    .cursor_pointer()
+                                    .hover(|d| d.bg(rgba(0xa598d81f)))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        if let Some(m) = this.services.companion_modal.as_mut() {
+                                            m.key_source = ks.to_string();
+                                            m.key_dropdown_open = false;
+                                            cx.notify();
+                                        }
+                                    }))
+                                    .child(key_source_label(ks))
+                            }));
+                        d.child(ui::dropdown_overlay("comp-key-source-menu", 58.0, 260.0, 200.0, opts.into_any_element()))
+                    }),
+            )
+            .when(key_source == "inline", |d| {
+                d.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(4.))
+                        .child(div().text_size(px(11.5)).text_color(rgb(0x727c8b)).child("Key"))
+                        .child(Input::new(&sec_inp).text_size(px(12.5))),
+                )
+            })
+            .when(key_source == "env", |d| {
+                d.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(4.))
+                        .child(div().text_size(px(11.5)).text_color(rgb(0x727c8b)).child("环境变量名"))
+                        .child(Input::new(&env_inp).text_size(px(12.5))),
+                )
+            })
+            .when(key_source == "file", |d| {
+                d.child(
+                    div()
+                        .flex()
+                        .gap(px(10.))
                         .child(
                             div()
-                                .mt(px(6.))
+                                .flex_1()
                                 .flex()
-                                .items_center()
-                                .justify_end()
-                                .gap(px(10.))
-                                .child(
-                                    chip_btn("comp-test-btn", if testing { "测试中…" } else { "测试连接" }, testing)
-                                        .when(!testing, |d| d.on_click(cx.listener(|this, _, _, cx| this.test_companion_cmd(cx)))),
-                                )
-                                .child(
-                                    primary_button("comp-save-btn", btn, if saving { "保存中…" } else { "保存" }, saving)
-                                        .h(px(34.))
-                                        .rounded(px(8.))
-                                        .when(!saving, |d| d.on_click(cx.listener(|this, _, _, cx| this.save_companion_cmd(cx)))),
-                                ),
+                                .flex_col()
+                                .gap(px(4.))
+                                .child(div().text_size(px(11.5)).text_color(rgb(0x727c8b)).child(".env 文件位置"))
+                                .child(Input::new(&file_inp).text_size(px(12.5))),
+                        )
+                        .child(
+                            div()
+                                .w(px(180.))
+                                .flex()
+                                .flex_col()
+                                .gap(px(4.))
+                                .child(div().text_size(px(11.5)).text_color(rgb(0x727c8b)).child("变量名"))
+                                .child(Input::new(&kname_inp).text_size(px(12.5))),
                         ),
                 )
-                .into_any_element(),
-        )
+            })
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.))
+                    .child(div().text_size(px(11.5)).text_color(rgb(0x727c8b)).child("模型（可选，留空用服务的第一个）"))
+                    .child(Input::new(&model_inp).text_size(px(12.5)))
+                    .when(!test_models.is_empty(), |d| {
+                        // 全量显示候选模型（支持滚动，不再硬截 8 个，G-058）
+                        d.child(
+                            div()
+                                .id("comp-models-scroll")
+                                .max_h(px(120.))
+                                .overflow_y_scroll()
+                                .mt(px(4.))
+                                .flex()
+                                .flex_wrap()
+                                .gap(px(6.))
+                                .children(test_models.into_iter().map(|m| {
+                                    let minp = model_inp.clone();
+                                    let m2 = m.clone();
+                                    div()
+                                        .id(SharedString::from(format!("comp-m-{m}")))
+                                        .px(px(8.))
+                                        .py(px(2.))
+                                        .rounded_full()
+                                        .bg(rgba(0xa598d824))
+                                        .text_size(px(11.))
+                                        .text_color(rgb(0x4b5373))
+                                        .cursor_pointer()
+                                        .hover(|d| d.bg(rgba(0xa598d840)))
+                                        .on_click(cx.listener(move |_, _, window, cx| {
+                                            minp.update(cx, |s, cx| s.set_value(m2.clone(), window, cx));
+                                        }))
+                                        .child(m)
+                                })),
+                        )
+                    }),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.))
+                    .child(div().text_size(px(11.5)).text_color(rgb(0x727c8b)).child("人设（可选，作为 system 消息发送）"))
+                    .child(div().h(px(90.)).child(Textarea::new(&persona_inp).text_size(px(12.5)))),
+            )
+            .when(!test_msg.is_empty(), |d| {
+                d.child(
+                    div()
+                        .text_size(px(12.))
+                        .text_color(match test_ok {
+                            Some(true) => rgb(0x4f8a6c),
+                            Some(false) => rgb(0xad6659),
+                            None => rgb(0x666d8c),
+                        })
+                        .child(test_msg),
+                )
+            })
+            .when(!form_err.is_empty(), |d| {
+                d.child(div().text_size(px(12.)).text_color(rgb(0xad6659)).child(form_err))
+            })
+            .child(
+                div()
+                    .mt(px(6.))
+                    .flex()
+                    .items_center()
+                    .justify_end()
+                    .gap(px(10.))
+                    .child(
+                        chip_btn("comp-test-btn", if testing { "测试中…" } else { "测试连接" }, testing)
+                            .when(!testing, |d| d.on_click(cx.listener(|this, _, _, cx| this.test_companion_cmd(cx)))),
+                    )
+                    .child(
+                        primary_button("comp-save-btn", btn, if saving { "保存中…" } else { "保存" }, saving)
+                            .h(px(34.))
+                            .rounded(px(8.))
+                            .when(!saving, |d| d.on_click(cx.listener(|this, _, _, cx| this.save_companion_cmd(cx)))),
+                    ),
+            )
+            .into_any_element();
+
+        let modal = ui::modal_shell(
+            "companion-modal",
+            620.0,
+            "配置陪伴",
+            "每个人可以接入自己的情感陪伴。同席只当客户端：人格、记忆在你的服务里，或者写在下面的人设里。",
+            frame.backdrop_alpha,
+            self.services.modal_guard.clone(),
+            body,
+            cx.listener(|this, _, _, cx| {
+                this.services.companion_modal = None;
+                this.motion.close_overlay("companion-modal");
+                cx.notify();
+            }),
+        );
+        Some(self.motion.apply_modal_in("companion-modal", modal).into_any_element())
     }
 
-    fn render_app_update_modal(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+    fn render_app_update_modal(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let m = self.services.app_update_modal.as_ref()?;
+        self.motion.open_overlay("app-update-modal", OverlayKind::Modal);
+        let frame = self.motion.overlay_frame("app-update-modal");
         let btn = self.btn;
+        let version = m.update.version.clone();
+        let current = m.update.current.clone();
+        let busy = m.busy;
+        let error = m.error.clone();
         let notes = if m.update.notes.is_empty() {
             "这一版没有写更新说明。".into()
         } else {
             m.update.notes.clone()
         };
-        Some(
-            div()
-                .id("app-update-modal-backdrop")
-                .absolute()
-                .inset_0()
-                .bg(rgba(0x403e6433))
-                .flex()
-                .items_center()
-                .justify_center()
-                .p(px(24.))
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.services.app_update_modal = None;
-                    cx.notify();
-                }))
-                .child(
-                    div()
-                        .id("app-update-modal-card")
-                        .w_full()
-                        .max_w(px(520.))
-                        .rounded(px(18.))
-                        .bg(rgba(0xfbfbffeb))
-                        .border_1()
-                        .border_color(rgba(0xffffffeb))
-                        .shadow(vec![BoxShadow {
-                            color: rgba(0x464a8238).into(),
-                            offset: point(px(0.), px(24.)),
-                            blur_radius: px(80.),
-                            spread_radius: px(0.),
-                            inset: false,
-                        }])
-                        .p(px(26.))
-                        .flex()
-                        .flex_col()
-                        .gap(px(12.))
-                        .on_click(|_, _, cx| cx.stop_propagation())
-                        .child(
-                            div()
-                                .flex()
-                                .items_start()
-                                .justify_between()
-                                .child(
-                                    div()
-                                        .flex()
-                                        .flex_col()
-                                        .gap(px(6.))
-                                        .child(div().text_size(px(18.)).font_weight(FontWeight::SEMIBOLD).text_color(rgba(INK)).child(format!("更新到 v{}", m.update.version)))
-                                        .child(div().text_size(px(12.)).text_color(rgb(0x666d8c)).child(format!("当前 v{}。下载新版、核对校验值后替换并重启同席。", m.update.current))),
-                                )
-                                .child(
-                                    div()
-                                        .id("app-update-x")
-                                        .size(px(30.))
-                                        .rounded(px(8.))
-                                        .flex()
-                                        .items_center()
-                                        .justify_center()
-                                        .text_size(px(16.))
-                                        .text_color(rgb(0x666d8c))
-                                        .cursor_pointer()
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.services.app_update_modal = None;
-                                            cx.notify();
-                                        }))
-                                        .child("×"),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .id("app-update-notes")
-                                .max_h(px(220.))
-                                .overflow_y_scroll()
-                                .p(px(12.))
-                                .rounded(px(10.))
-                                .bg(rgba(0xf6f5fccc))
-                                .text_size(px(12.5))
-                                .line_height(px(20.))
-                                .text_color(rgb(0x4a526e))
-                                .child(notes),
-                        )
-                        .when(!m.error.is_empty(), |d| {
-                            d.child(div().text_size(px(12.)).text_color(rgb(0xad6659)).child(m.error.clone()))
-                        })
-                        .child(
-                            div()
-                                .mt(px(6.))
-                                .flex()
-                                .items_center()
-                                .justify_between()
-                                .gap(px(12.))
-                                .child(div().text_size(px(11.5)).text_color(rgb(0x7f86a3)).child(format!("有成员在回复或{}的活没结束时不会更新", ld(&self.leader, true, true))))
-                                .child(
-                                    primary_button("apply-app-update-btn", btn, if m.busy { "正在下载…" } else { "下载并重启" }, m.busy)
-                                        .h(px(34.))
-                                        .rounded(px(8.))
-                                        .when(!m.busy, |d| d.on_click(cx.listener(|this, _, _, cx| this.apply_app_update_cmd(cx)))),
-                                ),
-                        ),
-                )
-                .into_any_element(),
-        )
+        let body = div()
+            .flex()
+            .flex_col()
+            .gap(px(12.))
+            .child(
+                div()
+                    .id("app-update-notes")
+                    .max_h(px(220.))
+                    .overflow_y_scroll()
+                    .p(px(12.))
+                    .rounded(px(10.))
+                    .bg(rgba(0xf6f5fccc))
+                    .text_size(px(12.5))
+                    .line_height(px(20.))
+                    .text_color(rgb(0x4a526e))
+                    .child(notes),
+            )
+            .when(!error.is_empty(), |d| {
+                d.child(div().text_size(px(12.)).text_color(rgb(0xad6659)).child(error))
+            })
+            .child(
+                div()
+                    .mt(px(6.))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(12.))
+                    .child(
+                        div()
+                            .text_size(px(11.5))
+                            .text_color(rgb(0x7f86a3))
+                            .child(format!("有成员在回复或{}的活没结束时不会更新", ld(&self.leader, true, true))),
+                    )
+                    .child(
+                        primary_button("apply-app-update-btn", btn, if busy { "正在下载…" } else { "下载并重启" }, busy)
+                            .h(px(34.))
+                            .rounded(px(8.))
+                            .when(!busy, |d| d.on_click(cx.listener(|this, _, _, cx| this.apply_app_update_cmd(cx)))),
+                    ),
+            )
+            .into_any_element();
+        let modal = ui::modal_shell(
+            "app-update-modal",
+            520.0,
+            format!("更新到 v{version}"),
+            format!("当前 v{current}。下载新版、核对校验值后替换并重启同席。"),
+            frame.backdrop_alpha,
+            self.services.modal_guard.clone(),
+            body,
+            cx.listener(|this, _, _, cx| {
+                this.services.app_update_modal = None;
+                this.motion.close_overlay("app-update-modal");
+                cx.notify();
+            }),
+        );
+        Some(self.motion.apply_modal_in("app-update-modal", modal).into_any_element())
     }
 }
 
@@ -3126,5 +3356,28 @@ mod tests {
         )
         .unwrap();
         assert_eq!(upd.version, "0.2.0");
+    }
+
+    #[test]
+    fn auto_connect_and_companion_validation_match_ts() {
+        use std::collections::HashMap;
+        use super::{should_auto_connect_agent, validate_companion_fields};
+
+        let mut picks = HashMap::new();
+        assert!(should_auto_connect_agent("codex-win", true, false, &picks));
+        assert!(!should_auto_connect_agent("opencode-win", true, false, &picks));
+        assert!(!should_auto_connect_agent("antigravity-win", true, false, &picks));
+
+        picks.insert("opencode-win".into(), true);
+        picks.insert("codex-win".into(), false);
+        assert!(should_auto_connect_agent("opencode-win", true, false, &picks));
+        assert!(!should_auto_connect_agent("codex-win", true, false, &picks));
+        assert!(!should_auto_connect_agent("opencode-win", true, true, &picks));
+
+        assert!(validate_companion_fields("阿尔比恩", Some("WSL 服务"), "http://127.0.0.1:8650", None).is_ok());
+        assert!(validate_companion_fields("", None, "http://127.0.0.1:8650", None).is_err());
+        assert!(validate_companion_fields("陪伴", None, "", None).is_err());
+        let long_name = "名".repeat(21);
+        assert!(validate_companion_fields(&long_name, None, "http://127.0.0.1", None).is_err());
     }
 }
