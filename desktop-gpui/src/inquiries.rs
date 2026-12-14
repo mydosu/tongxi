@@ -3,6 +3,7 @@
 
 use std::{collections::{HashMap, HashSet}, time::Duration};
 
+use gpui::DispatchPhase;
 use gpui_kit::{
     component::input::{InputEvent, Textarea, TextareaState},
     prelude::FluentBuilder as _,
@@ -21,6 +22,13 @@ use crate::{
 /// 忽略也是一种回答：主脑收到后不再等、不再问，按自己的判断处理（project_inquiries.ts IGNORED_ANSWER）。
 pub const IGNORED_ANSWER: &str = "（用户选择忽略这个问题：不必等回答，也不要再问，按你自己的判断处理。）";
 
+#[derive(Clone, Debug)]
+pub struct InquiryResizeDrag {
+    pub id: String,
+    pub start_y: f32,
+    pub start_h: f32,
+}
+
 #[derive(Default)]
 pub struct InquiriesState {
     pub group: String,
@@ -28,6 +36,8 @@ pub struct InquiriesState {
     pub loading: bool,
     pub load_error: Option<String>,
     pub inputs: HashMap<String, Entity<TextareaState>>,
+    pub heights: HashMap<String, f32>,
+    pub drag: Option<InquiryResizeDrag>,
     pub submitting: HashSet<String>,
     pub card_errors: HashMap<String, String>,
     pub background_open: HashSet<String>,
@@ -358,7 +368,6 @@ impl Hub {
         let bg_open = self.inquiries.background_open.contains(&id);
         let submitting = self.inquiries.submitting.contains(&id);
         let current_val = input.read(cx).value().trim().to_string();
-        let can_submit = !submitting && !current_val.is_empty();
         let card_error = self.inquiries.card_errors.get(&id).cloned();
         let focused = self.inquiries.focused_input.as_deref() == Some(&id);
 
@@ -478,16 +487,16 @@ impl Hub {
         let group_submit = group.to_string();
         let id_submit = id.clone();
         let input_submit = input.clone();
-        let group_attach = group.to_string();
-        let input_attach = input.clone();
         let group_paste = group.to_string();
         let input_paste = input.clone();
         let hub_paste = cx.weak_entity();
+        let box_h = self.inquiries.heights.get(&id).copied().unwrap_or(42.0).clamp(40.0, 260.0);
+        let resize_active = self.inquiries.drag.as_ref().is_some_and(|d| d.id == id);
 
         let answer_textarea = Textarea::new(&input)
             .appearance(false)
-            .min_h(px(26.))
-            .max_h(px(160.))
+            .min_h(px((box_h - 12.0).max(26.0)))
+            .max_h(px((box_h - 12.0).max(160.0)))
             .on_paste(move |clipboard, window, cx| {
                 let Some(hub) = hub_paste.upgrade() else {
                     return false;
@@ -507,6 +516,71 @@ impl Hub {
 
         let group_drop = group.to_string();
         let input_drop = input.clone();
+        let id_resize = id.clone();
+        let hub_resize = cx.weak_entity();
+
+        let resize_grip = div()
+            .id(SharedString::from(format!("inq-resize-{id}")))
+            .absolute()
+            .right(px(3.))
+            .bottom(px(3.))
+            .size(px(12.))
+            .cursor_ns_resize()
+            .on_mouse_down(MouseButton::Left, cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                cx.stop_propagation();
+                this.inquiries.drag = Some(InquiryResizeDrag {
+                    id: id_resize.clone(),
+                    start_y: f32::from(ev.position.y),
+                    start_h: box_h,
+                });
+                cx.notify();
+            }))
+            .child(
+                canvas(
+                    |_, _, _| {},
+                    move |bounds, _, window, _| {
+                        if resize_active {
+                            let hm = hub_resize.clone();
+                            let hu = hub_resize.clone();
+                            window.on_mouse_event(move |ev: &MouseMoveEvent, phase, window, cx| {
+                                if phase == DispatchPhase::Capture {
+                                    let _ = hm.update(cx, |this, cx| {
+                                        if let Some(drag) = this.inquiries.drag.as_ref() {
+                                            let next_h = (drag.start_h + f32::from(ev.position.y) - drag.start_y).clamp(40.0, 260.0);
+                                            this.inquiries.heights.insert(drag.id.clone(), next_h);
+                                            cx.notify();
+                                        }
+                                    });
+                                    window.refresh();
+                                }
+                            });
+                            window.on_mouse_event(move |_: &MouseUpEvent, phase, window, cx| {
+                                if phase == DispatchPhase::Capture {
+                                    let _ = hu.update(cx, |this, cx| {
+                                        if this.inquiries.drag.take().is_some() {
+                                            cx.notify();
+                                        }
+                                    });
+                                    window.refresh();
+                                }
+                            });
+                        }
+                        // 两条斜线构成 resize: vertical 右下角拖拽把手（对齐 Chromium 浏览器默认样式）
+                        let x1 = f32::from(bounds.origin.x + bounds.size.width) - 1.5;
+                        let y1 = f32::from(bounds.origin.y + bounds.size.height) - 1.5;
+                        let stroke = rgb(0x8e95ae);
+                        for offset in [4.0f32, 8.0] {
+                            let mut pb = PathBuilder::stroke(px(1.1));
+                            pb.move_to(point(px(x1 - offset), px(y1)));
+                            pb.line_to(point(px(x1), px(y1 - offset)));
+                            if let Ok(path) = pb.build() {
+                                window.paint_path(path, stroke);
+                            }
+                        }
+                    },
+                )
+                .size_full(),
+            );
 
         let answer_row = div()
             .id(SharedString::from(format!("inq-form-{id}")))
@@ -533,18 +607,21 @@ impl Hub {
             }))
             .child(
                 div()
+                    .relative()
                     .flex_1()
                     .min_w_0()
-                    .min_h(px(40.))
-                    .px(px(10.))
+                    .min_h(px(box_h))
+                    .pl(px(10.))
+                    .pr(px(16.))
                     .py(px(6.))
-                    .rounded(px(8.))
-                    .bg(rgba(0xffffff73))
+                    .rounded(px(11.))
+                    .bg(rgba(0xffffffd1))
                     .border_1()
                     .border_color(if focused { btn } else { rgba(LINE).into() })
                     .text_size(px(13.))
                     .text_color(rgb(0x444c66))
-                    .child(answer_textarea),
+                    .child(answer_textarea)
+                    .child(resize_grip),
             )
             .child(
                 div()
@@ -552,21 +629,6 @@ impl Hub {
                     .items_center()
                     .justify_end()
                     .gap(px(8.))
-                    .child(
-                        crate::attachments::attach_button(SharedString::from(format!("inq-attach-{id}")))
-                            .tooltip(ui::hover_tip("添加图片或附件"))
-                            .when(submitting, |d| d.opacity(0.55))
-                            .when(!submitting, |d| {
-                                d.on_click(cx.listener(move |this, _, window, cx| {
-                                    this.pick_answer_attachments(
-                                        group_attach.clone(),
-                                        input_attach.clone(),
-                                        window,
-                                        cx,
-                                    );
-                                }))
-                            }),
-                    )
                     .child(
                         text_button(SharedString::from(format!("inq-ignore-{id}")), "忽略")
                             .when(submitting, |d| d.opacity(0.55))
@@ -581,12 +643,16 @@ impl Hub {
                             SharedString::from(format!("inq-submit-{id}")),
                             btn,
                             if submitting { "提交中…" } else { "回答" },
-                            !can_submit,
+                            submitting,
                         )
                         .px(px(18.))
-                        .when(can_submit, |d| {
+                        .when(!submitting, |d| {
                             d.on_click(cx.listener(move |this, _, window, cx| {
                                 let text = input_submit.read(cx).value().to_string();
+                                if text.trim().is_empty() {
+                                    input_submit.update(cx, |s, cx| s.focus(window, cx));
+                                    return;
+                                }
                                 this.submit_inquiry_answer(group_submit.clone(), id_submit.clone(), text, window, cx);
                             }))
                         }),

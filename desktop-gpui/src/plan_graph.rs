@@ -219,7 +219,24 @@ fn rounded_segments(points: &[(f32, f32)]) -> Vec<PathSeg> {
     segs
 }
 
-/// 分层拓扑布局 + 正交总线/轨道走线（对应 src/plan_layout.ts layoutPlan）。
+/// 偏移一条走线的所有纵坐标（多连通分量纵向堆叠时使用）。
+fn offset_edge(edge: &mut RoutedEdge, dy: f32) {
+    if dy == 0.0 {
+        return;
+    }
+    edge.end_y += dy;
+    for seg in &mut edge.segments {
+        match seg {
+            PathSeg::MoveTo(_, y) | PathSeg::LineTo(_, y) => *y += dy,
+            PathSeg::QuadTo(_, cy, _, y) => {
+                *cy += dy;
+                *y += dy;
+            }
+        }
+    }
+}
+
+/// 分层拓扑布局 + 正交总线/轨道走线（对应 src/plan_layout.ts layoutPlan + dagre 多泳道分块排版）。
 pub fn layout_plan(nodes: &[LayoutNode], edges: &[(String, String)], gap_node: f32, gap_rank: f32) -> PlanLayout {
     let n = nodes.len();
     if n == 0 {
@@ -240,9 +257,100 @@ pub fn layout_plan(nodes: &[LayoutNode], edges: &[(String, String)], gap_node: f
         raw_edges.push((u, v));
     }
 
+    // 照 dagre 做法按无向连通分量拆泳道，各泳道独立分层与对齐，再紧凑竖排（避免多泳道在全局松弛里互相拉扯撑出巨型空白）。
+    let mut undir: Vec<Vec<usize>> = vec![Vec::new(); n];
+    for &(u, v) in &raw_edges {
+        undir[u].push(v);
+        undir[v].push(u);
+    }
+    let mut visited = vec![false; n];
+    let mut components: Vec<Vec<usize>> = Vec::new();
+    for start in 0..n {
+        if visited[start] {
+            continue;
+        }
+        visited[start] = true;
+        let mut queue = vec![start];
+        let mut comp = Vec::new();
+        let mut head = 0;
+        while head < queue.len() {
+            let u = queue[head];
+            head += 1;
+            comp.push(u);
+            for &v in &undir[u] {
+                if !visited[v] {
+                    visited[v] = true;
+                    queue.push(v);
+                }
+            }
+        }
+        comp.sort_unstable();
+        components.push(comp);
+    }
+
+    if components.len() <= 1 {
+        let (width, bottom, at, edges) = layout_component(nodes, &raw_edges, gap_node, gap_rank);
+        return PlanLayout {
+            width,
+            height: (bottom + 4.0).ceil(),
+            at,
+            edges,
+        };
+    }
+
+    let comp_gap = gap_node + 12.0;
+    let mut y_offset = 0.0f32;
+    let mut max_width = 0.0f32;
+    let mut all_at: HashMap<String, Pos> = HashMap::with_capacity(n);
+    let mut all_edges: Vec<RoutedEdge> = Vec::with_capacity(raw_edges.len());
+
+    for comp in components {
+        let mut local_of: HashMap<usize, usize> = HashMap::with_capacity(comp.len());
+        let mut sub_nodes = Vec::with_capacity(comp.len());
+        for (li, &gi) in comp.iter().enumerate() {
+            local_of.insert(gi, li);
+            sub_nodes.push(nodes[gi].clone());
+        }
+        let sub_edges: Vec<(usize, usize)> = raw_edges
+            .iter()
+            .filter_map(|&(u, v)| Some((*local_of.get(&u)?, *local_of.get(&v)?)))
+            .collect();
+        let (cw, cbottom, cat, cedges) = layout_component(&sub_nodes, &sub_edges, gap_node, gap_rank);
+        max_width = max_width.max(cw);
+        for (id, mut pos) in cat {
+            pos.y += y_offset;
+            all_at.insert(id, pos);
+        }
+        for mut edge in cedges {
+            offset_edge(&mut edge, y_offset);
+            all_edges.push(edge);
+        }
+        y_offset += cbottom + comp_gap;
+    }
+
+    let total_bottom = (y_offset - comp_gap).max(0.0);
+    PlanLayout {
+        width: max_width,
+        height: (total_bottom + 4.0).ceil(),
+        at: all_at,
+        edges: all_edges,
+    }
+}
+
+fn layout_component(
+    nodes: &[LayoutNode],
+    raw_edges: &[(usize, usize)],
+    gap_node: f32,
+    gap_rank: f32,
+) -> (f32, f32, HashMap<String, Pos>, Vec<RoutedEdge>) {
+    let n = nodes.len();
+    if n == 0 {
+        return (0.0, 0.0, HashMap::new(), Vec::new());
+    }
+
     // DFS 去环，保留 DAG 边与拓扑序
     let mut adj: Vec<Vec<usize>> = vec![Vec::new(); n];
-    for &(u, v) in &raw_edges {
+    for &(u, v) in raw_edges {
         adj[u].push(v);
     }
     let mut state = vec![0u8; n]; // 0 unvisited, 1 visiting, 2 done
@@ -407,33 +515,58 @@ pub fn layout_plan(nodes: &[LayoutNode], edges: &[(String, String)], gap_node: f
             y += h + gap_node;
         }
     }
-    // 对齐松弛：把节点往邻居平均 Y 拉近并保持列内不重叠
+    // 对齐松弛：对称块合并消除重叠，把节点往邻居平均 Y 拉近并保持上下对称无漂移
     let relax_col = |col: &[Item], cy: &mut HashMap<Item, f32>, neighbors: &HashMap<Item, Vec<Item>>| {
-        let mut desired: Vec<f32> = col
-            .iter()
-            .map(|it| {
-                let ys: Vec<f32> = neighbors.get(it).into_iter().flatten().filter_map(|nb| cy.get(nb).copied()).collect();
-                if ys.is_empty() {
-                    cy[it]
-                } else {
-                    ys.iter().sum::<f32>() / ys.len() as f32
-                }
-            })
-            .collect();
-        for i in 1..col.len() {
-            let min_y = desired[i - 1] + col[i - 1].height(nodes) / 2.0 + gap_node + col[i].height(nodes) / 2.0;
-            if desired[i] < min_y {
-                desired[i] = min_y;
-            }
+        if col.is_empty() {
+            return;
         }
-        for i in (0..col.len().saturating_sub(1)).rev() {
-            let max_y = desired[i + 1] - col[i + 1].height(nodes) / 2.0 - gap_node - col[i].height(nodes) / 2.0;
-            if desired[i] > max_y {
-                desired[i] = max_y;
-            }
+        struct Block {
+            start: usize,
+            end: usize,
+            sum_c: f32,
+            weight: f32,
+            span: f32,
         }
+        let mut blocks: Vec<Block> = Vec::with_capacity(col.len());
         for (i, &it) in col.iter().enumerate() {
-            cy.insert(it, desired[i]);
+            let ys: Vec<f32> = neighbors.get(&it).into_iter().flatten().filter_map(|nb| cy.get(nb).copied()).collect();
+            let desired_c = if ys.is_empty() {
+                cy[&it]
+            } else {
+                ys.iter().sum::<f32>() / ys.len() as f32
+            };
+            blocks.push(Block {
+                start: i,
+                end: i + 1,
+                sum_c: desired_c,
+                weight: 1.0,
+                span: it.height(nodes),
+            });
+            while blocks.len() >= 2 {
+                let last_idx = blocks.len() - 1;
+                let prev_c = blocks[last_idx - 1].sum_c / blocks[last_idx - 1].weight;
+                let prev_bot = prev_c + blocks[last_idx - 1].span * 0.5;
+                let cur_c = blocks[last_idx].sum_c / blocks[last_idx].weight;
+                let cur_top = cur_c - blocks[last_idx].span * 0.5;
+                if prev_bot + gap_node <= cur_top {
+                    break;
+                }
+                let cur = blocks.pop().unwrap();
+                let prev = blocks.last_mut().unwrap();
+                prev.end = cur.end;
+                prev.sum_c += cur.sum_c;
+                prev.weight += cur.weight;
+                prev.span += gap_node + cur.span;
+            }
+        }
+        for b in blocks {
+            let center = b.sum_c / b.weight;
+            let mut y = center - b.span * 0.5;
+            for &it in &col[b.start..b.end] {
+                let h = it.height(nodes);
+                cy.insert(it, y + h * 0.5);
+                y += h + gap_node;
+            }
         }
     };
     for _ in 0..4 {
@@ -676,12 +809,7 @@ pub fn layout_plan(nodes: &[LayoutNode], edges: &[(String, String)], gap_node: f
         lefts[num_cols - 1] + wide[num_cols - 1]
     };
 
-    PlanLayout {
-        width,
-        height: (bottom + 4.0).ceil(),
-        at,
-        edges: routed_edges,
-    }
+    (width, bottom, at, routed_edges)
 }
 
 // ---------------- 状态、视图与交互 ----------------
@@ -2693,5 +2821,49 @@ mod tests {
         let s1 = steps_signature(&[node("1"), node("2")], &[("1".into(), "2".into())]);
         let s2 = steps_signature(&[node("1"), node("2")], &[]);
         assert_ne!(s1, s2);
+    }
+
+    #[test]
+    fn disconnected_swimlanes_pack_compactly_without_vertical_explosion() {
+        // 复现 3 条并行泳道（类似 v3 #10 截图的 14 个可见步骤）：
+        // 泳道1: P3A -> {P3B, Ops} -> P5
+        // 泳道2: Img -> {Wait, Online} -> Msg
+        // 泳道3: Stop -> Decide -> Probe -> {Auth, Impl} -> Deploy + Stop -> Probe 跨列边
+        let ids = [
+            "p3a", "p3b", "ops", "p5",
+            "img", "wait", "online", "msg",
+            "stop", "decide", "probe", "auth", "impl", "deploy",
+        ];
+        let nodes: Vec<LayoutNode> = ids.iter().map(|id| node(id)).collect();
+        let edges: Vec<(String, String)> = [
+            ("p3a", "p3b"), ("p3a", "ops"), ("p3b", "p5"), ("ops", "p5"),
+            ("img", "wait"), ("img", "online"), ("wait", "msg"), ("online", "msg"),
+            ("stop", "decide"), ("stop", "probe"), ("decide", "probe"),
+            ("probe", "auth"), ("probe", "impl"), ("auth", "deploy"), ("impl", "deploy"),
+        ]
+        .into_iter()
+        .map(|(u, v)| (u.into(), v.into()))
+        .collect();
+
+        let layout = layout_plan(&nodes, &edges, GAP_Y, GAP_X);
+        assert_eq!(layout.at.len(), 14);
+        assert_eq!(layout.edges.len(), 15);
+        // 全部三条泳道应紧凑纵向排列，总高度 ~600px（在 0.6x 缩放下 ~385px，绝不顶满 520px）
+        assert!(layout.height < 680.0, "expected compact swimlane height < 680, got {}", layout.height);
+
+        // 泳道 1 入口/出口在对称中线，三条泳道严格自上而下不相交
+        let p3a = layout.at["p3a"];
+        let p3b = layout.at["p3b"];
+        let ops = layout.at["ops"];
+        let p5 = layout.at["p5"];
+        assert!((p3a.y - (p3b.y + ops.y) * 0.5).abs() < 1.0, "p3a={} should center between p3b={} and ops={}", p3a.y, p3b.y, ops.y);
+        assert!((p5.y - (p3b.y + ops.y) * 0.5).abs() < 1.0);
+
+        let lane1_bot = ops.y.max(p3b.y) + NODE_H;
+        let lane2_top = layout.at["img"].y.min(layout.at["wait"].y);
+        let lane2_bot = layout.at["online"].y.max(layout.at["wait"].y) + NODE_H;
+        let lane3_top = layout.at["stop"].y.min(layout.at["auth"].y);
+        assert!(lane2_top >= lane1_bot + GAP_Y, "lane2_top={} should follow lane1_bot={}", lane2_top, lane1_bot);
+        assert!(lane3_top >= lane2_bot + GAP_Y, "lane3_top={} should follow lane2_bot={}", lane3_top, lane2_bot);
     }
 }

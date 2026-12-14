@@ -246,7 +246,7 @@ fn modal_secondary_button(
         .child(label.into())
 }
 
-/// 弹窗带前缀 SVG 图标的主按钮（对齐 theme.css .primary + icon）。
+/// 弹窗带前缀/后缀 SVG 图标的主按钮（对齐 theme.css .primary + icon）。
 fn modal_primary_icon_button(
     id: impl Into<ElementId>,
     btn: Hsla,
@@ -256,6 +256,9 @@ fn modal_primary_icon_button(
 ) -> Stateful<Div> {
     let mut hover_bg = btn;
     hover_bg.l = (hover_bg.l * 0.94).clamp(0.0, 1.0);
+    let icon_after = glyph == "arrow";
+    let ic = icon(glyph, 14., white());
+    let txt = label.into();
     div()
         .id(id)
         .h(px(34.))
@@ -271,8 +274,9 @@ fn modal_primary_icon_button(
         .text_color(white())
         .when(disabled, |d| d.opacity(0.42))
         .when(!disabled, |d| d.cursor_pointer().hover(move |d| d.bg(hover_bg)))
-        .child(icon(glyph, 14., white()))
-        .child(label.into())
+        .when(!icon_after, |d| d.child(icon(glyph, 14., white())))
+        .child(txt)
+        .when(icon_after, |d| d.child(ic))
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -488,6 +492,7 @@ impl Hub {
         cx: &mut Context<Self>,
     ) {
         self.close_context_menu(cx);
+        self.close_member_panel(cx);
         let detail_opt = self
             .detail
             .as_ref()
@@ -1819,14 +1824,16 @@ impl Hub {
                 let aid = agent.id.clone();
                 div()
                     .id(("new-conv-member", i))
-                    .px(px(8.))
-                    .py(px(6.))
+                    .px(px(12.))
+                    .py(px(10.))
                     .rounded(px(9.))
-                    .bg(if checked { btn.opacity(0.14) } else { transparent_black() })
-                    .hover(|d| d.bg(rgba(0xffffff80)))
+                    .border_1()
+                    .border_color(if checked { btn.opacity(0.55) } else { rgba(LINE).into() })
+                    .bg(if checked { btn.opacity(0.16) } else { rgba(0xffffffb8).into() })
+                    .hover(|d| d.bg(rgba(0xffffffeb)))
                     .flex()
                     .items_center()
-                    .gap(px(9.))
+                    .gap(px(11.))
                     .cursor_pointer()
                     .on_click(cx.listener(move |this, _, _, cx| {
                         if let Some(ActiveDialog::NewConversation(m)) = this.dialogs.active.as_mut() {
@@ -1872,7 +1879,7 @@ impl Hub {
 
         let member_hint = match kind {
             NewConvKind::Direct => "选择一位成员",
-            NewConvKind::Group => "选择成员，或留作普通群聊",
+            NewConvKind::Group => "选择一至五位成员（同一成员在项目里多开的会话也算成员）",
         };
 
         let body = div()
@@ -1908,11 +1915,11 @@ impl Hub {
                     .child(
                         div()
                             .id("new-conv-members")
-                            .max_h(px(210.))
+                            .max_h(px(340.))
                             .overflow_y_scroll()
                             .flex()
                             .flex_col()
-                            .gap(px(4.))
+                            .gap(px(8.))
                             .children(member_rows),
                     ),
             )
@@ -1944,7 +1951,7 @@ impl Hub {
 
         Some(self.render_modal_shell(
             "new-conv-modal",
-            540.,
+            480.,
             "新建会话".into(),
             "选择对话成员，为这个话题留一个独立空间。".into(),
             body,
@@ -2452,8 +2459,21 @@ impl Hub {
                         .flex()
                         .items_center()
                         .justify_between()
-                        .gap(px(8.))
-                        .child(div().flex_1().min_w_0().text_size(px(11.5)).text_color(rgb(0x8a90a8)).truncate().child(selected_info))
+                        .gap(px(10.))
+                        .child(
+                            div()
+                                .max_w_full()
+                                .px(px(11.))
+                                .py(px(6.))
+                                .rounded(px(8.))
+                                .bg(rgba(0xffffff8c))
+                                .border_1()
+                                .border_color(rgba(0xffffffd9))
+                                .text_size(px(12.))
+                                .text_color(rgb(0x666d8c))
+                                .truncate()
+                                .child(selected_info),
+                        )
                         .when(can_release, |d| {
                             d.child(
                                 text_button(
@@ -2546,9 +2566,14 @@ impl Hub {
             })
             .child(
                 div()
+                    .p(px(12.))
+                    .rounded(px(12.))
+                    .bg(rgba(0xffffff73))
+                    .border_1()
+                    .border_color(rgba(0xffffffd9))
                     .flex()
                     .flex_col()
-                    .gap(px(4.))
+                    .gap(px(6.))
                     .child(
                         div()
                             .id("bind-proj-summary")
@@ -2563,13 +2588,13 @@ impl Hub {
                                 }
                             }))
                             .child(ui::checkbox("bind-proj-summary-cb", summary_enabled, btn, false))
-                            .child(div().text_size(px(12.)).text_color(rgba(INK)).child(format!("将此项目开发摘要共享给{}", self.member_name("albion-wsl")))),
+                            .child(div().text_size(px(12.5)).text_color(rgba(INK)).child(format!("将此项目开发摘要共享给{}", self.member_name("albion-wsl")))),
                     )
                     .child(
                         div()
-                            .text_size(px(11.5))
-                            .line_height(px(17.))
-                            .text_color(rgb(0x8a90a8))
+                            .text_size(px(12.))
+                            .line_height(px(19.))
+                            .text_color(rgb(0x666d8c))
                             .child(format!(
                                 "默认关闭。开启后只共享{}在项目群里发的进展摘要，从之后的消息开始生效；已经说过或已经提交的内容不会被撤回。",
                                 ld(&leader, true, true)
@@ -2616,7 +2641,7 @@ impl Hub {
 
         Some(self.render_modal_shell(
             "project-binding-modal",
-            560.,
+            600.,
             "绑定项目".into(),
             "为当前群聊选择唯一项目目录。若目录还没有 Git 仓库，同席会创建本地仓库和安全基线提交，不会推送。绑定后直接在群里交流与开发。".into(),
             body,
