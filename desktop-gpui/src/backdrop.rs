@@ -97,6 +97,41 @@ pub fn panel(full: &RgbaImage, r: Rect, scale: f32, blur_px: f32, white: [f32; 3
     out
 }
 
+/// 整窗底图：侧栏、主区贴满窗口成一层（v3.8.8 起的扁平化），各自按同席参数磨砂、铺白后贴回同一张图。
+/// 侧栏：白底至少 .32、磨砂至少 8px；立绘主题主区白底横向渐淡（a、55% 处 a*.77、右 a*.38）、磨砂 .67 倍（theme.css @media min-width 601）。
+pub fn flat(full: &RgbaImage, sidebar: f32, scale: f32, veil: &Veil, figure: bool) -> RgbaImage {
+    let (w, h) = (full.width() as f32 / scale, full.height() as f32 / scale);
+    let mut out = full.clone();
+    let side = panel(full, Rect { x: 0.0, y: 0.0, w: sidebar, h }, scale, veil.blur.max(8.0), [veil.panel.max(0.32); 3]);
+    let a = veil.panel;
+    let main = panel(full, Rect { x: sidebar, y: 0.0, w: w - sidebar, h }, scale, veil.blur * if figure { 0.67 } else { 1.0 }, if figure { [a, a * 0.77, a * 0.38] } else { [a; 3] });
+    imageops::replace(&mut out, &side, 0, 0);
+    imageops::replace(&mut out, &main, (sidebar * scale) as i64, 0);
+    out
+}
+
+/// 按钮色的色相（accent.ts 的 hueOf）：按饱和度给色相投票，洋红到桃那段只算一成，几乎全是白灰时用默认 248。
+pub fn hue(picture: &RgbaImage) -> f32 {
+    let small = imageops::resize(picture, 48, 48, imageops::FilterType::Triangle);
+    let mut bins = [0f64; 36];
+    let mut total = 0f64;
+    for p in small.pixels() {
+        let (r, g, b) = (p[0] as f64 / 255.0, p[1] as f64 / 255.0, p[2] as f64 / 255.0);
+        let (max, min) = (r.max(g).max(b), r.min(g).min(b));
+        let chroma = max - min;
+        if chroma < 0.08 || p[3] < 128 { continue; }
+        let h = if max == r { ((g - b) / chroma) % 6.0 } else if max == g { (b - r) / chroma + 2.0 } else { (r - g) / chroma + 4.0 };
+        let h = (h * 60.0 + 360.0) % 360.0;
+        let weight = chroma * if h >= 315.0 || h < 45.0 { 0.1 } else { 1.0 };
+        bins[(h / 10.0) as usize % 36] += weight;
+        total += weight;
+    }
+    if total < 48.0 * 48.0 * 0.01 { return 248.0; }
+    let score = |i: usize| bins[i] + bins[(i + 35) % 36] * 0.5 + bins[(i + 1) % 36] * 0.5;
+    let best = (0..36).fold(0, |best, i| if score(i) > score(best) { i } else { best });
+    best as f32 * 10.0 + 5.0
+}
+
 /// 0..edge 线性渐入，之后为 1。
 fn ramp(t: f32, edge: f32) -> f32 { (t / edge).clamp(0.0, 1.0) }
 

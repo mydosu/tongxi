@@ -6985,6 +6985,7 @@ dependencies = [
  "chrono",
  "gpui-kit",
  "image",
+ "resvg",
  "rusqlite",
  "serde_json",
 ]
