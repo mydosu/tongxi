@@ -569,3 +569,8 @@ pub struct BindingChoice {
     pub native_session_id: Option<String>,
     pub native_cwd: Option<String>,
 }
+
+/// discussion-state 事件的 payload：`{ revision, discussion }`（只用到 discussion）。
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DiscussionEvent { pub revision: u64, pub discussion: Discussion }

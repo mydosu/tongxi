@@ -7,6 +7,7 @@
 
 mod backdrop;
 mod brain_jobs;
+mod chat;
 mod data;
 mod dialogs;
 mod inquiries;
@@ -20,6 +21,7 @@ mod room;
 mod services_page;
 mod sidebar;
 mod snapshot;
+mod team;
 mod text;
 mod theme_picker;
 mod transport;
@@ -147,6 +149,11 @@ pub struct Hub {
     pub runtimes: HashMap<String, RuntimeSnapshot>,
     pub detail: Option<ConversationDetail>,
     pub room: Option<Room>,
+    /// 团队对话页、私聊 / 群聊页的状态（只留当前页那份）。
+    pub team: Option<team::Team>,
+    pub chat: Option<chat::Chat>,
+    /// 最近一次讨论（discussion-state）：群聊页判断「另一个群聊正在讨论」用。
+    pub discussions_latest: Option<Discussion>,
     // ---- 导航 ----
     pub screen: Screen,
     pub selected: Option<String>,
@@ -198,8 +205,8 @@ impl Hub {
             cx.observe(&thumbs, |_, _, cx| cx.notify()),
             cx.subscribe_in(&input, window, |this, _, event: &InputEvent, window, cx| match event {
                 // Enter 发送、Shift+Enter 换行（project-agent-chat-composer 的 keydown）。
-                InputEvent::PressEnter { shift: false, .. } => this.send_room(window, cx),
-                InputEvent::Change => this.save_draft(cx),
+                InputEvent::PressEnter { shift: false, .. } => this.submit_input(window, cx),
+                InputEvent::Change => this.sync_draft(cx),
                 _ => {}
             }),
             cx.subscribe_in(&search, window, |_, _, event: &InputEvent, _, cx| if matches!(event, InputEvent::Change) { cx.notify(); }),
@@ -211,6 +218,7 @@ impl Hub {
             dialogs: Default::default(), member_panel: Default::default(), native_sessions: Default::default(),
             archived_filter: false, renaming_conv: None,
             runtimes: HashMap::new(), detail: None, room: None,
+            team: None, chat: None, discussions_latest: None,
             screen: Screen::Chat, selected: prefs::get("hub.selected"), module: None, expanded: None, filter: Filter::All, booted: false, boot_error: None,
             toast: None, shared: Default::default(), wrapping: Default::default(),
             thumbs, scroller, input, search, sidebar_scroll: ScrollHandle::new(), sidebar_scrolled: false, faces: HashMap::new(),
@@ -269,6 +277,13 @@ impl Hub {
         let f = Rc::new(ui::face_of(Some(self.own.conversations.get(id)?), ""));
         self.faces.insert(key, f.clone());
         Some(f)
+    }
+    /// 你自己的头像（own_avatars 里的 user；没有就画「你」）。
+    pub fn own_face(&mut self) -> Rc<Face> {
+        if let Some(f) = self.faces.get("own") { return f.clone(); }
+        let f = Rc::new(ui::face_of(self.own.user.as_deref(), "你"));
+        self.faces.insert("own".into(), f.clone());
+        f
     }
 
     // ---------- 启动（main.ts 的 boot） ----------
@@ -364,6 +379,8 @@ impl Hub {
                         this.expanded = Some(group.clone());
                     } else { this.module = None; }
                     this.detail = Some(detail);
+                    this.team = None;
+                    this.chat = None;
                     match this.module.clone() {
                         Some(m) if project && !matches!(m.as_str(), "team" | "inquiries" | "brain-jobs") => this.open_room(group, m, window, cx),
                         Some(m) if project && m == "inquiries" => { this.room = None; this.refresh_inquiries(group, cx); this.page_ready(); }
@@ -384,6 +401,8 @@ impl Hub {
         self.switching = Some(Instant::now());
         self.module = Some(module.clone());
         self.expanded = Some(group.clone());
+        self.team = None;
+        self.chat = None;
         if matches!(module.as_str(), "team" | "inquiries" | "brain-jobs") {
             self.room = None;
             if module == "inquiries" { self.refresh_inquiries(group, cx); }
@@ -415,6 +434,12 @@ impl Hub {
         });
         let h = hub.clone();
         transport::listen(cx, "brain-wrap-up", move |_, cx| { let _ = h.update(cx, |this, cx| { let l = this.leader.clone(); this.toast(format!("{l}正在写交接，写完自动退出（最多两分钟）；要立即退出再关一次"), false, cx) }); });
+        // 群聊讨论进度：running / cancelling 时刷新列表，结束重取会话补上正文。
+        let h = hub.clone();
+        transport::listen(cx, "discussion-state", move |payload, cx| {
+            let Ok(event) = serde_json::from_value::<types::DiscussionEvent>(payload.clone()) else { return };
+            let _ = h.update(cx, |this, cx| this.adopt_discussion(event.discussion, cx));
+        });
         // 断线重连：把各成员运行状态重新取一遍（onRemoteReconnect）。
         transport::listen(cx, transport::RECONNECTED, move |_, cx| {
             let _ = hub.update(cx, |_, cx| for (agent, key) in HARNESSES {
