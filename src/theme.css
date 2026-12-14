@@ -1030,13 +1030,14 @@ html:not([data-hud]) { transition: --btn .45s var(--ease), --btn-hover .45s var(
    · 里面的下拉框、输入框不再是一块块白砖，淡底细线，聚焦再换按钮色。 */
 @media (min-width: 601px) {
   html:not([data-hud]) :is(.project-team-message .bubble, .relay-text, .service-card, .self-avatar-row, .storage-card, .setup-center,
-    .project-coordinator-settings, .project-member-settings-row, .project-roster) { background: rgb(255 255 255 / .3); border-color: transparent; box-shadow: none; }
+    .project-coordinator-settings, .project-member-settings-row, .project-roster, .project-grant-settings, .project-seat-settings) { background: rgb(255 255 255 / .3); border-color: transparent; box-shadow: none; }
+  html:not([data-hud]) .messages:not(.direct) .agent-message .bubble { background: rgb(255 255 255 / .3); border-color: transparent; box-shadow: none; }
   html:not([data-hud]) :is(.members-panel, .tool-pop, dialog.modal) { border-color: var(--glass-line); box-shadow: 0 8px 28px rgb(80 86 140 / .07); }
   html:not([data-hud]) .members-panel { box-shadow: none; }
   /* base-select 的选中文字不受 overflow 管（浏览器自带样式锁着），长选项会溢出到隔壁框里，以前靠隔壁的白底盖住，底色变淡后就露出来了。弹出列表在顶层，不受这条裁剪；contain: paint 也不裁它自己的聚焦光圈。 */
   html:not([data-hud]) select:not([multiple]) { contain: paint; }
-  html:not([data-hud]) :is(.members-panel, .tool-pop, dialog.modal, .services-content) :is(select, input:not([type="checkbox"]):not([type="radio"]):not([type="range"])) { background-color: rgb(255 255 255 / .45); border-color: var(--glass-line); box-shadow: none; }
-  html:not([data-hud]) :is(.members-panel, .tool-pop, dialog.modal, .services-content) :is(select, input:not([type="checkbox"]):not([type="radio"]):not([type="range"])):focus-visible { border-color: var(--btn, hsl(248 34% 64%)); }
+  html:not([data-hud]) :is(.members-panel, .tool-pop, dialog.modal, .services-content) :is(select, input:not([type="checkbox"]):not([type="radio"]):not([type="range"]), textarea) { background-color: rgb(255 255 255 / .45); border-color: var(--glass-line); box-shadow: none; }
+  html:not([data-hud]) :is(.members-panel, .tool-pop, dialog.modal, .services-content) :is(select, input:not([type="checkbox"]):not([type="radio"]):not([type="range"]), textarea):focus-visible { outline: none; border-color: var(--btn, hsl(248 34% 64%)); box-shadow: none; }
 }
 
 /* 滚动条平时不露，鼠标移到哪块才在哪块浮出（侧栏原本就是这样）。成员面板浮在消息列表上，原来面板里一条、面板外缝里消息列表又一条。 */
@@ -1119,6 +1120,34 @@ html:not([data-hud]) { transition: --btn .45s var(--ease), --btn-hover .45s var(
   html:not([data-hud]) .chat-question-card p { color: var(--ink-2); }
   html:not([data-hud]) .chat-question-answered { color: var(--faint); }
   html:not([data-hud]) .question-notice { border: 0; border-radius: var(--r-m); color: var(--ink-2); background: color-mix(in srgb, var(--btn, hsl(248 34% 64%)) 14%, rgb(255 255 255 / .45)); }
+}
+/* 独立协作问答卡与主脑任务进行中卡同步扁平：去白边、投影和左侧竖条，改 --r-m 淡底；待回答的问答卡铺按钮色淡底，用小圆点标可否回退。 */
+@media (min-width: 601px) {
+  html:not([data-hud]) :is(.inquiry-card, .brain-job) { border: 0; border-radius: var(--r-m); padding: 16px 20px; box-shadow: none; }
+  html:not([data-hud]) :is(.inquiry-card, .brain-job)::before { display: none; }
+  html:not([data-hud]) .brain-job { background: rgb(255 255 255 / .3); }
+  html:not([data-hud]) .inquiry-card { background: color-mix(in srgb, var(--btn, hsl(248 34% 64%)) 14%, rgb(255 255 255 / .45)); }
+  html:not([data-hud]) .inquiry-meanwhile::before { content: ''; display: inline-block; width: 6px; height: 6px; margin-right: 7px; vertical-align: 2px; border-radius: 50%; background: var(--tone, var(--btn, hsl(248 34% 64%))); }
+  html:not([data-hud]) .inquiry-background p { border-radius: var(--r-s); background: rgb(255 255 255 / .35); }
+  html:not([data-hud]) .inquiry-option { background: rgb(255 255 255 / .45); border-color: var(--glass-line); }
+  html:not([data-hud]) .inquiry-option:hover { background: color-mix(in srgb, var(--btn, hsl(248 34% 64%)) 14%, transparent); border-color: transparent; color: var(--btn, hsl(248 34% 64%)); }
+  html:not([data-hud]) .inquiry-answer textarea { background-color: rgb(255 255 255 / .45); border-color: var(--glass-line); border-radius: var(--r-s); box-shadow: none; }
+  html:not([data-hud]) .inquiry-answer textarea:is(:focus, :focus-visible) { outline: none; border-color: var(--btn, hsl(248 34% 64%)); box-shadow: none; }
+}
+/* 聊天问答卡里的「回答」留白底无边无影以区分旁边的「取消等待」；成员面板、主脑任务页与状态行里的次按钮同步扁平为常态透明、悬停浮淡白底（保留二次确认 .danger 和弹窗底栏按钮）。 */
+@media (min-width: 601px) {
+  html:not([data-hud]) .chat-question-card .secondary { background: rgb(255 255 255 / .55); border-color: transparent; box-shadow: none; }
+  html:not([data-hud]) .chat-question-card .secondary:hover:not(:disabled) { background: rgb(255 255 255 / .8); border-color: transparent; }
+  html:not([data-hud]) :is(.members-panel, .brain-jobs-content, .milestone-note, .no-selection) .secondary:not(.danger) {
+    background: transparent; border-color: transparent; box-shadow: none;
+  }
+  html:not([data-hud]) :is(.brain-jobs-content, .milestone-note, .no-selection) .secondary:not(.danger):hover:not(:disabled) {
+    background: rgb(255 255 255 / .55); border-color: transparent;
+  }
+  html:not([data-hud]) .members-panel .secondary:not(.danger):hover:not(:disabled) {
+    background: color-mix(in srgb, var(--btn, hsl(248 34% 64%)) 14%, transparent); border-color: transparent; color: var(--btn, hsl(248 34% 64%));
+  }
+  html:not([data-hud]) .view-ghost { border-radius: 0; }
 }
 
 /* 悬停提示：替掉原生 title 的黑字方框（见 tooltip.ts），HUD 里也用同一套玻璃样式。 */
