@@ -205,11 +205,11 @@ fn now_millis() -> u64 {
     }
 }
 
-fn now_ms() -> String {
+pub(crate) fn now_ms() -> String {
     now_millis().to_string()
 }
 
-fn ensure_managed(service_id: &str) -> Result<&'static str, String> {
+pub(crate) fn ensure_managed(service_id: &str) -> Result<&'static str, String> {
     MANAGED
         .iter()
         .find(|(id, _)| *id == service_id)
@@ -439,7 +439,7 @@ pub fn acquire_shutdown<'a>(
 /// Why a member without a managed install layout cannot be updated in place yet. One honest sentence each.
 ///
 /// 有受管布局的成员（`layout_for` 命中）不走这里：它们走 prepare / apply / rollback。
-fn update_blocker(service_id: &str) -> Result<&'static str, String> {
+pub(crate) fn update_blocker(service_id: &str) -> Result<&'static str, String> {
     ensure_managed(service_id)?;
     Ok(match service_id {
         "hermes-win" => {
@@ -458,19 +458,12 @@ fn update_blocker(service_id: &str) -> Result<&'static str, String> {
 }
 
 /// 磁盘上的 Claude 和连接时的不是同一版：自己更新过了。任一版本没测到就不下结论。
-fn claude_auto_updated(running: Option<&str>, installed: Option<&str>) -> Option<bool> {
+pub(crate) fn claude_auto_updated(running: Option<&str>, installed: Option<&str>) -> Option<bool> {
     Some(running? != installed?)
 }
 
-/// Re-detects one service while holding its maintenance lock, then asks the proper source
-/// (npm registry, Hermes updater, or local runtime) for a current update check.
-///
-/// 严格 `acquire(check)` 租约覆盖 detect 与远程查询全程：`MaintenanceLock` 与整段
-/// 工作都在阻塞线程上跑，网络 IO 不会卡住 async 命令，也不在任何 StoreMutex 作用域内
-/// （`acquire` 早已释放 store 锁），因此不存在"持 store 锁做网络 IO"。
-/// DSH / Codex 有应用内隔离安装槽和回滚；Hermes 使用自己的更新通道，Albion 只核对本地版本。
-/// 各自的 `latest_version` / `update_available` 与 `check_source` 只在真实数据可得时填写，
-/// 不把本地版本伪装成远程发行版。
+/// 更新检查的薄壳：维护租约与远程核对都在阻塞线程上的
+/// `crate::commands::services::check_service_update` 里完成。
 #[tauri::command]
 pub async fn check_service_update(
     app: tauri::AppHandle,
@@ -478,103 +471,14 @@ pub async fn check_service_update(
 ) -> Result<CheckResult, String> {
     let core = app.state::<Arc<crate::core::Core>>().inner().clone();
     tauri::async_runtime::spawn_blocking(move || {
-        let _guard = acquire(&core, &service_id, "check")?;
-        let info = detect(&core, &service_id)?;
-        // DSH / Codex 从 npm 安装并使用隔离槽；Hermes 是从源码构建的桌面端，走自己的更新通道。
-        // Hermes 的更新按钮交接给它自己的更新通道（见 service_updates::check_hermes 的说明）。
-        let (latest_version, update_available, check_source, note, installed_override) =
-            match service_id.as_str() {
-                "dsh-win" => {
-                    let data = crate::service_updates::data_directory(&core)?;
-                    let (metadata, latest_is_newer) = crate::service_updates::check_release(
-                        &data,
-                        crate::service_updates::EXPECTED_PACKAGE,
-                        info.installed_version.as_deref(),
-                    )?;
-                    (
-                        Some(metadata.version),
-                        latest_is_newer,
-                        "npm-registry",
-                        "已核对 npm 发行版本".to_string(),
-                        None,
-                    )
-                }
-                "codex-win" => {
-                    let data = crate::service_updates::data_directory(&core)?;
-                    let (metadata, latest_is_newer) = crate::service_updates::check_release(
-                        &data,
-                        crate::service_updates::CODEX_PACKAGE,
-                        info.installed_version.as_deref(),
-                    )?;
-                    (
-                        Some(metadata.version),
-                        latest_is_newer,
-                        "npm-registry",
-                        "已核对 npm 发行版本".to_string(),
-                        None,
-                    )
-                }
-                // Claude Code 自己会自动更新（有会话占着 exe 时会等它们退出）。同席每回合都新起 claude 进程，
-                // 只有连接时读的版本和模型目录是旧的：磁盘上的版本和连接时不同，就提示重启会话。
-                "claude-win" => {
-                    let updated = claude_auto_updated(
-                        info.runtime_version.as_deref(),
-                        info.installed_version.as_deref(),
-                    );
-                    let note = match (updated, &info.installed_version) {
-                        (Some(true), Some(installed)) => {
-                            format!("Claude Code 已自动更新到 v{installed}，重启会话以应用")
-                        }
-                        _ => "Claude Code 会自己自动更新，同席不代更新".to_string(),
-                    };
-                    (None, updated, "local", note, None)
-                }
-                "hermes-win" => match crate::service_updates::hermes_repo() {
-                    Some(repo) => {
-                        let (installed, available, note) =
-                            crate::service_updates::check_hermes(&repo)?;
-                        (None, available, "hermes-update", note, installed)
-                    }
-                    None => (
-                        None,
-                        None,
-                        "local",
-                        "未找到 Hermes 的源码检出，仅核对本地版本".to_string(),
-                        None,
-                    ),
-                },
-                _ => (
-                    None,
-                    None,
-                    "local",
-                    "仅核对本地版本，尚未查询远程发行".to_string(),
-                    None,
-                ),
-            };
-        Ok(CheckResult {
-            service_id: info.id,
-            checked_at: now_ms(),
-            runtime_version: info.runtime_version,
-            installed_version: installed_override.or(info.installed_version),
-            version_source: info.version_source,
-            latest_version,
-            update_available,
-            check_source: check_source.to_string(),
-            note,
-        })
+        crate::commands::services::check_service_update(&core, &service_id)
     })
     .await
     .map_err(|_| "检查任务未正常完成，请重试".to_string())?
 }
 
-/// 更新准备：DSH / Codex 走真实受管流程，Hermes / Albion 返回各自的通道限制。
-///
-/// 整段工作（含候选隔离安装、完整指纹与成员原生预检）都在同一个
-/// `acquire(prepare)` 租约内，且整体跑在阻塞线程上：网络 / 磁盘 IO 不会卡住 async
-/// 命令，也不在任何 StoreMutex 作用域内（`acquire` 返回前早已释放 store 锁）。
-///
-/// 候选准备成功才回报 `supported: true` 与持久计划 id / 候选版本；任何失败都保留受控 `Err`，
-/// 绝不包装成"可切换"的 ready 计划。Hermes / Albion 保持 `supported: false` 且不下载候选。
+/// 更新准备的薄壳：整段 prepare 租约都在阻塞线程上的
+/// `crate::commands::services::prepare_service_update` 里完成。
 #[tauri::command]
 pub async fn prepare_service_update(
     app: tauri::AppHandle,
@@ -582,142 +486,20 @@ pub async fn prepare_service_update(
 ) -> Result<PlanResult, String> {
     let core = app.state::<Arc<crate::core::Core>>().inner().clone();
     tauri::async_runtime::spawn_blocking(move || {
-        // 整个准备任务都由这一份 prepare 租约覆盖，成功后到这里才释放。
-        let _guard = acquire(&core, &service_id, "prepare")?;
-        if let Some(layout) = crate::service_install::layout_for(&service_id) {
-            // 真实准备：隔离安装候选 + 完整指纹 + 该成员的原生预检 + 持久计划。
-            let data = crate::service_updates::data_directory(&core)?;
-            let plan = crate::service_updates::prepare_member(&data, &layout)?;
-            return Ok(PlanResult {
-                service_id,
-                supported: true,
-                reason: "候选安装与原生预检通过，尚未切换".to_string(),
-                plan_id: Some(plan.id),
-                candidate_version: Some(plan.metadata.version),
-                created_at: plan.created_at.to_string(),
-            });
-        }
-        let reason = update_blocker(&service_id)?;
-        Ok(PlanResult {
-            service_id,
-            supported: false,
-            reason: reason.to_string(),
-            plan_id: None,
-            candidate_version: None,
-            created_at: now_ms(),
-        })
+        crate::commands::services::prepare_service_update(&core, &service_id)
     })
     .await
     .map_err(|_| "准备任务未正常完成，请重试".to_string())?
 }
 
-/// 从槽自己的 `package.json` manifest 读版本；路径或 JSON 坏掉一律 `None`：
-/// 读不出来就不算版本成功，绝不回退到别处去猜一个版本出来。
-fn slot_manifest_version(root: &Path, package: &str) -> Option<String> {
-    let version = crate::service_updates::manifest_at(root, package).ok()?.0;
-    (!version.trim().is_empty()).then_some(version)
-}
-
-/// 受管更新的只读状态：生效版本、可回滚版本，以及与当前 state 对齐的 ready 计划。
-///
-/// 只读本机安装槽与计划目录：不 fetch 远程版本、不下载、不跑 prepare 的整树 fingerprint
-/// 预演（UI 轮询因此不会被卡住），不碰任何私聊内容，只回报版本 / id，不回传计划 JSON 原文。
-/// 受管 state 自身损坏（`read_state` Err）与计划目录读取失败都原样返回 Err，不用空状态
-/// 掩盖问题；非 DSH（以及没有受管槽的 DSH）如实回报 `managed: false`。
+/// 受管更新状态的薄壳：只读安装槽与计划目录，逻辑在 `commands::services`。
 #[tauri::command]
 pub fn service_update_status(
     app: tauri::AppHandle,
     service_id: String,
 ) -> Result<UpdateStatus, String> {
-    ensure_managed(&service_id)?;
-    // 没有受管安装槽的成员：不替它们编造受管状态。
-    let Some(layout) = crate::service_install::layout_for(&service_id) else {
-        return Ok(UpdateStatus {
-            service_id,
-            managed: false,
-            active_version: None,
-            previous_version: None,
-            ready_plan_id: None,
-            candidate_version: None,
-            rollback_available: false,
-        });
-    };
     let core = app.state::<Arc<crate::core::Core>>();
-    let data = crate::service_updates::data_directory(&core)?;
-    managed_update_status(&data, &layout, &service_id)
-}
-
-/// 受管成员自己的安装 / 候选 / 回滚状态（按布局，DSH 与 Codex 共用）。
-fn managed_update_status(
-    data: &Path,
-    layout: &crate::service_install::Layout,
-    service_id: &str,
-) -> Result<UpdateStatus, String> {
-    let state = crate::service_install::read_state_for(data, layout)?;
-    let managed = state.active.is_some();
-    // 生效版本只认当前槽自己的 manifest；没有受管槽就没有版本可报。
-    let active_version = if managed {
-        let root = crate::service_install::package_path_for(data, layout)?;
-        slot_manifest_version(&root, layout.package)
-    } else {
-        None
-    };
-    // ready 计划：base_state 的 revision / active / previous 必须与当前 state 全等，
-    // 且不能是已经生效的那个 plan；命中多个时取最近创建的一个。
-    let candidate = crate::service_plans::list_plans(data, layout)?
-        .into_iter()
-        .filter(|plan| {
-            state.active.as_deref() != Some(plan.id.as_str())
-                && plan.base_state.revision == state.revision
-                && plan.base_state.active == state.active
-                && plan.base_state.previous == state.previous
-        })
-        .max_by_key(|plan| plan.created_at);
-    let (ready_plan_id, candidate_version) = match candidate {
-        Some(plan) => (Some(plan.id), Some(plan.metadata.version)),
-        None => (None, None),
-    };
-    // receipt 长期有效：active 槽的 receipt 读得出来、且回滚目标确实读得出来（外部安装
-    // 还要 manifest 指纹与 receipt 记录一致），才算能回滚，不做过期判断。
-    let mut previous_version = None;
-    let mut rollback_available = false;
-    if let Some(active_id) = state.active.as_deref() {
-        if let Ok(receipt) = crate::service_plans::load_receipt(data, layout, active_id) {
-            let previous = match receipt.base_state.active.as_deref() {
-                // 槽根下的 node_modules 包目录才是 manifest 目录，槽根不是包。
-                Some(old_id) => {
-                    let root = crate::service_install::slot_package_for(data, layout, old_id)?;
-                    slot_manifest_version(&root, layout.package)
-                }
-                // 第一次受管激活：被换掉的是外部安装。
-                // 只有它的 manifest 指纹仍与 receipt 记录一致，退回的才是原来那一份。
-                None => crate::service_install::external(layout)
-                    .ok()
-                    .and_then(|external| {
-                        crate::service_updates::manifest_at(&external, layout.package)
-                            .ok()
-                            .filter(|(_, sha256)| *sha256 == receipt.base_manifest_sha256)
-                            .and_then(|(version, _)| {
-                                (!version.trim().is_empty()).then_some(version)
-                            })
-                    }),
-            };
-            // 读不出来就只有 None / false：绝不把读失败的槽标成可回滚。
-            if let Some(version) = previous {
-                previous_version = Some(version);
-                rollback_available = true;
-            }
-        }
-    }
-    Ok(UpdateStatus {
-        service_id: service_id.to_string(),
-        managed,
-        active_version,
-        previous_version,
-        ready_plan_id,
-        candidate_version,
-        rollback_available,
-    })
+    crate::commands::services::service_update_status(&core, &service_id)
 }
 
 /// 阻塞线程里做的整服务重启：停掉本 app 自己持有的运行时，再重新连接。
@@ -771,122 +553,58 @@ pub async fn restart_service(
     .map_err(|_| "重启任务未正常完成，请重试".to_string())?
 }
 
-/// 「刷新模型」：不重启、不占维护租约，只让运行时把模型目录重读一遍；正在跑的对话不受影响。
+/// 「刷新模型」的薄壳：重读模型目录在阻塞线程上做。
 #[tauri::command]
 pub async fn refresh_models(
     app: tauri::AppHandle,
     service_id: String,
 ) -> Result<crate::codex::RuntimeSnapshot, String> {
     let core = app.state::<Arc<crate::core::Core>>().inner().clone();
-    tauri::async_runtime::spawn_blocking(move || match service_id.as_str() {
-        "codex-win" => core.codex.refresh_models(),
-        "hermes-win" => core.hermes.refresh_models(),
-        "dsh-win" => core.dsh.refresh_models(),
-        "claude-win" => core.claude.refresh_models(),
-        "opencode-win" => core.opencode.refresh_models(),
-        "antigravity-win" => core.antigravity.refresh_models(),
-        "albion-wsl" => core.albion.refresh_models(),
-        _ => Err("未知的成员".to_string()),
+    tauri::async_runtime::spawn_blocking(move || {
+        crate::commands::services::refresh_models(&core, &service_id)
     })
     .await
     .map_err(|_| "刷新模型的任务未正常完成，请重试".to_string())?
 }
 
-/// 一键更新：更新到最新版并接回同席。
-///
-/// DSH / Codex 有新版就走受管的隔离安装 + 切换（可回退）；Claude / OpenCode / Antigravity / Hermes
-/// 停掉运行时后跑它们自己的更新命令；最后都重新连接，用上新版本。Albion 如实拒绝。
-fn update_blocking(
-    core: &crate::core::Core,
-    service_id: &str,
-) -> Result<crate::codex::RuntimeSnapshot, String> {
-    let Some(layout) = crate::service_install::layout_for(service_id) else {
-        let command = match service_id {
-            "claude-win" => "claude update".to_string(),
-            "opencode-win" => "opencode upgrade".to_string(),
-            "antigravity-win" => "agy update".to_string(),
-            // 与 check_hermes 同一个入口；没找到源码检出就退回 PATH 上的 hermes。
-            "hermes-win" => crate::service_updates::hermes_repo()
-                .map(|repo| repo.join(".venv").join("Scripts").join("hermes.exe"))
-                .filter(|exe| exe.is_file())
-                .map(|exe| format!("& '{}' update", exe.display().to_string().replace('\'', "''")))
-                .unwrap_or_else(|| "hermes update".to_string()),
-            _ => return Err(update_blocker(service_id)?.to_string()),
-        };
-        return restart_blocking(core, service_id, Some(&command));
-    };
-    let plan = {
-        let _guard = acquire(core, service_id, "prepare")?;
-        let data = crate::service_updates::data_directory(core)?;
-        let info = detect(core, service_id)?;
-        let (_, newer) = crate::service_updates::check_release(
-            &data,
-            layout.package,
-            info.installed_version.as_deref(),
-        )?;
-        match newer {
-            Some(true) => Some(crate::service_updates::prepare_member(&data, &layout)?),
-            _ => None,
-        }
-    };
-    if let Some(plan) = plan {
-        crate::service_apply::apply_member(core, &layout, &plan.id)?;
-    }
-    restart_blocking(core, service_id, None)
-}
-
+/// 一键更新的薄壳：受管切换与重启都在阻塞线程上做。
 #[tauri::command]
 pub async fn update_service(
     app: tauri::AppHandle,
     service_id: String,
 ) -> Result<crate::codex::RuntimeSnapshot, String> {
     let core = app.state::<Arc<crate::core::Core>>().inner().clone();
-    tauri::async_runtime::spawn_blocking(move || update_blocking(&core, &service_id))
-        .await
-        .map_err(|_| "更新任务未正常完成，请重试".to_string())?
+    tauri::async_runtime::spawn_blocking(move || {
+        crate::commands::services::update_service(&core, &service_id)
+    })
+    .await
+    .map_err(|_| "更新任务未正常完成，请重试".to_string())?
 }
 
-/// 受管更新的切换命令：只有拥有受管 Layout 的成员可启用候选。
-///
-/// 未知成员与无受管 Layout 的成员如实拒绝。DSH / Codex 的切换整体交给
-/// `crate::service_apply::apply_member`，它自己持严格租约覆盖全程，所以这里**不**再 `acquire`，
-/// 否则同一租约自我冲突会死锁。
-/// 切换跑在阻塞线程上，网络 / 磁盘 IO 不卡 async 命令；join 失败只报固定中文，
-/// 内层 `Result` 原样返回，运行时的真实错误不被包装掉。
+/// 切换候选的薄壳：只有拥有受管 Layout 的成员可启用，逻辑在 `commands::services`。
 #[tauri::command]
 pub async fn apply_service_update(
     app: tauri::AppHandle,
     service_id: String,
     plan_id: String,
 ) -> Result<crate::codex::RuntimeSnapshot, String> {
-    let Some(layout) = crate::service_install::layout_for(&service_id) else {
-        return Err(update_blocker(&service_id)?.to_string());
-    };
     let core = app.state::<Arc<crate::core::Core>>().inner().clone();
     tauri::async_runtime::spawn_blocking(move || {
-        crate::service_apply::apply_member(&core, &layout, &plan_id)
+        crate::commands::services::apply_service_update(&core, &service_id, &plan_id)
     })
     .await
     .map_err(|_| "更新任务未正常完成，请重试".to_string())?
 }
 
-/// 受管更新的回滚命令：只有拥有受管 Layout 的成员可回滚。
-///
-/// 无受管 Layout 的成员如实拒绝。DSH / Codex 的真实回滚整体交给 `rollback_member`：它自己持严格
-/// 租约覆盖全程，所以这里**不**再 `acquire`，否则同一租约自我冲突会死锁。回滚跑在
-/// 阻塞线程上，磁盘 IO 不卡 async 命令；join 失败只报固定中文，内层 `Result` 原样
-/// 返回，真实错误不被包装掉。
+/// 回滚的薄壳：只有拥有受管 Layout 的成员可回滚，逻辑在 `commands::services`。
 #[tauri::command]
 pub async fn rollback_service_update(
     app: tauri::AppHandle,
     service_id: String,
 ) -> Result<crate::codex::RuntimeSnapshot, String> {
-    let Some(layout) = crate::service_install::layout_for(&service_id) else {
-        return Err(update_blocker(&service_id)?.to_string());
-    };
     let core = app.state::<Arc<crate::core::Core>>().inner().clone();
     tauri::async_runtime::spawn_blocking(move || {
-        crate::service_apply::rollback_member(&core, &layout)
+        crate::commands::services::rollback_service_update(&core, &service_id)
     })
     .await
     .map_err(|_| "回滚任务未正常完成，请重试".to_string())?
