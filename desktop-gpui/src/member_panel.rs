@@ -19,20 +19,39 @@ use serde_json::json;
 use crate::{
     harness_key,
     inquiries::ld,
+    motion::OverlayKind,
     native_sessions::{
         default_coordinator, format_session_when, is_brain, is_seat, normalize_session_title,
         plain_path, short_session_id, PROJECT_AGENTS,
     },
-    services_page::is_desktop_only_error,
     snapshot::base_agent,
-    transport::invoke,
+    transport::{invoke, supports_desktop_only},
     types::{
         BindingChoice, ConversationDetail, ModelOption, NativeSession, RoleChoice, RuntimeSnapshot,
         SessionBinding,
     },
-    ui::{self, primary_button, ACCENT2, INK, LINE},
+    ui::{self, icon, primary_button, ACCENT2, INK, LINE},
     Hub, Screen,
 };
+
+pub fn clamp_chars(s: &str, max: usize) -> Option<String> {
+    if s.chars().count() > max {
+        Some(s.chars().take(max).collect())
+    } else {
+        None
+    }
+}
+
+pub fn should_disable_project_roster(
+    discussions_latest: Option<&crate::types::Discussion>,
+    live_brain_jobs: &HashMap<String, usize>,
+    group_id: &str,
+) -> bool {
+    let disc_busy = discussions_latest
+        .is_some_and(|d| d.conversation_id == group_id && crate::dialogs::discussion_busy(Some(d)));
+    let job_busy = live_brain_jobs.get(group_id).copied().unwrap_or(0) > 0;
+    disc_busy || job_busy
+}
 
 pub fn effort_label(value: &str) -> &str {
     match value {
@@ -258,6 +277,7 @@ pub struct ProjectPanelDraft {
     pub spend_cap_inputs: Vec<(String, Entity<InputState>)>,
     pub project_accept: String,
     pub open_dropdown: Option<String>,
+    pub _extra_subs: Vec<Subscription>,
 }
 
 pub struct MemberPanelState {
@@ -278,6 +298,8 @@ pub struct MemberPanelState {
     pub cwd_input: Option<Entity<InputState>>,
     pub cwd_conv_id: String,
     pub cwd_hint: String,
+    pub _cwd_subs: Vec<Subscription>,
+    pub picking_folder: bool,
 }
 
 impl Default for MemberPanelState {
@@ -296,6 +318,8 @@ impl Default for MemberPanelState {
             cwd_input: None,
             cwd_conv_id: String::new(),
             cwd_hint: String::new(),
+            _cwd_subs: Vec::new(),
+            picking_folder: false,
         }
     }
 }
@@ -314,6 +338,8 @@ impl Hub {
         self.member_panel.error.clear();
         self.member_panel.cwd_hint.clear();
         self.member_panel.loading = true;
+        // G-052：对齐 fillMembersPanel，重开同会话时重新拉取内联原生会话列表。
+        self.native_sessions.inline_conv.clear();
         if let Some(d) = self.detail.as_ref().filter(|d| d.conversation.id == group_id).cloned() {
             self.apply_member_panel_detail(d, Vec::new(), window, cx);
         }
@@ -339,6 +365,7 @@ impl Hub {
             return;
         }
         self.member_panel.open = false;
+        self.motion.close_overlay("member-panel");
         if let Some(p) = self.member_panel.project_draft.as_mut() {
             p.open_dropdown = None;
         }
@@ -391,7 +418,7 @@ impl Hub {
                         this.apply_member_panel_detail(d, bindings, window, cx);
                     }
                     Err(e) => {
-                        this.member_panel.error = e;
+                        this.member_panel.error = ui::relabel(&e, &this.leader);
                     }
                 }
                 cx.notify();
@@ -472,9 +499,18 @@ impl Hub {
                 s
             });
             let leader_subs = vec![
-                cx.subscribe_in(&leader_input, window, |this, _, event: &InputEvent, window, cx| {
-                    if matches!(event, InputEvent::PressEnter { .. } | InputEvent::Blur) {
-                        this.save_leader_name_from_panel(window, cx);
+                cx.subscribe_in(&leader_input, window, |this, inp, event: &InputEvent, window, cx| {
+                    match event {
+                        InputEvent::Change => {
+                            let val = inp.read(cx).value().to_string();
+                            if let Some(clamped) = clamp_chars(&val, 20) {
+                                inp.update(cx, |s, cx| s.set_value(clamped, window, cx));
+                            }
+                        }
+                        InputEvent::PressEnter { .. } | InputEvent::Blur => {
+                            this.save_leader_name_from_panel(window, cx);
+                        }
+                        _ => {}
                     }
                 }),
             ];
@@ -490,6 +526,24 @@ impl Hub {
             let new_seat_label = cx.new(|cx| {
                 InputState::new(window, cx).placeholder("新会话的名字（可选，如：快手、审稿）")
             });
+            let extra_subs = vec![
+                cx.subscribe_in(&grants_input, window, |_, inp, event: &InputEvent, window, cx| {
+                    if matches!(event, InputEvent::Change) {
+                        let val = inp.read(cx).value().to_string();
+                        if let Some(clamped) = clamp_chars(&val, 500) {
+                            inp.update(cx, |s, cx| s.set_value(clamped, window, cx));
+                        }
+                    }
+                }),
+                cx.subscribe_in(&new_seat_label, window, |_, inp, event: &InputEvent, window, cx| {
+                    if matches!(event, InputEvent::Change) {
+                        let val = inp.read(cx).value().to_string();
+                        if let Some(clamped) = clamp_chars(&val, 20) {
+                            inp.update(cx, |s, cx| s.set_value(clamped, window, cx));
+                        }
+                    }
+                }),
+            ];
 
             let spend_cap_inputs = ids
                 .iter()
@@ -529,9 +583,18 @@ impl Hub {
                 let subs = Arc::new(vec![cx.subscribe_in(
                     &rename_input,
                     window,
-                    move |this, _, event: &InputEvent, window, cx| {
-                        if matches!(event, InputEvent::PressEnter { .. } | InputEvent::Blur) {
-                            this.rename_project_seat_cmd(gid_enter.clone(), sid_enter.clone(), window, cx);
+                    move |this, inp, event: &InputEvent, window, cx| {
+                        match event {
+                            InputEvent::Change => {
+                                let val = inp.read(cx).value().to_string();
+                                if let Some(clamped) = clamp_chars(&val, 20) {
+                                    inp.update(cx, |s, cx| s.set_value(clamped, window, cx));
+                                }
+                            }
+                            InputEvent::PressEnter { .. } | InputEvent::Blur => {
+                                this.rename_project_seat_cmd(gid_enter.clone(), sid_enter.clone(), window, cx);
+                            }
+                            _ => {}
                         }
                     },
                 )]);
@@ -586,6 +649,7 @@ impl Hub {
                     detail.project_accept.clone()
                 },
                 open_dropdown: None,
+                _extra_subs: extra_subs,
             });
             self.member_panel.detail = Some(detail);
 
@@ -640,8 +704,16 @@ impl Hub {
                     s.set_value(cwd_val, window, cx);
                     s
                 });
+                let sub = cx.subscribe_in(&inp, window, |this, inp, event: &InputEvent, window, cx| {
+                    if matches!(event, InputEvent::PressEnter { .. }) {
+                        let raw = inp.read(cx).value().trim().to_string();
+                        let next = if raw.is_empty() { None } else { Some(raw) };
+                        this.save_session_cwd_cmd(next, window, cx);
+                    }
+                });
                 self.member_panel.cwd_input = Some(inp);
                 self.member_panel.cwd_conv_id = conv_id;
+                self.member_panel._cwd_subs = vec![sub];
             } else if let Some(inp) = &self.member_panel.cwd_input {
                 inp.update(cx, |s, cx| s.set_value(cwd_val, window, cx));
             }
@@ -676,7 +748,7 @@ impl Hub {
                     cx.notify();
                 }
                 Err(e) => {
-                    this.member_panel.error = e;
+                    this.member_panel.error = ui::relabel(&e, &this.leader);
                     cx.notify();
                 }
             });
@@ -730,7 +802,13 @@ impl Hub {
                     cx.notify();
                 }
                 Err(e) => {
-                    this.member_panel.error = e;
+                    if let Some(p) = this.member_panel.project_draft.as_mut() {
+                        if let Some(seat) = p.seats.iter_mut().find(|s| s.seat_id == seat_id) {
+                            let prev = seat.last_saved_label.clone();
+                            seat.rename_input.update(cx, |s, cx| s.set_value(prev, window, cx));
+                        }
+                    }
+                    this.member_panel.error = ui::relabel(&e, &this.leader);
                     cx.notify();
                 }
             });
@@ -766,7 +844,7 @@ impl Hub {
                         }
                         this.toast("已新开一个成员会话", false, cx);
                     }
-                    Err(e) => this.member_panel.error = e,
+                    Err(e) => this.member_panel.error = ui::relabel(&e, &this.leader),
                 }
                 cx.notify();
             });
@@ -798,7 +876,7 @@ impl Hub {
                         }
                         this.toast("已撤掉该额外会话", false, cx);
                     }
-                    Err(e) => this.member_panel.error = e,
+                    Err(e) => this.member_panel.error = ui::relabel(&e, &this.leader),
                 }
                 cx.notify();
             });
@@ -866,7 +944,7 @@ impl Hub {
                         }
                         this.toast(msg, false, cx);
                     }
-                    Err(e) => this.member_panel.error = e,
+                    Err(e) => this.member_panel.error = ui::relabel(&e, &this.leader),
                 }
                 cx.notify();
             });
@@ -1008,7 +1086,7 @@ impl Hub {
                         this.toast("已保存，下一轮生效", false, cx);
                     }
                     Err(e) => {
-                        this.member_panel.error = e;
+                        this.member_panel.error = ui::relabel(&e, &this.leader);
                     }
                 }
                 cx.notify();
@@ -1052,7 +1130,7 @@ impl Hub {
                         }
                         this.toast("群聊成员已更新", false, cx);
                     }
-                    Err(e) => this.member_panel.error = e,
+                    Err(e) => this.member_panel.error = ui::relabel(&e, &this.leader),
                 }
                 cx.notify();
             });
@@ -1103,8 +1181,9 @@ impl Hub {
                         );
                     }
                     Err(e) => {
-                        this.member_panel.error = e.clone();
-                        this.toast(e, true, cx);
+                        let msg = ui::relabel(&e, &this.leader);
+                        this.member_panel.error = msg.clone();
+                        this.toast(msg, true, cx);
                     }
                 }
                 cx.notify();
@@ -1114,6 +1193,11 @@ impl Hub {
     }
 
     fn pick_folder_for_panel_cwd(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.member_panel.picking_folder || !supports_desktop_only(cx) {
+            return;
+        }
+        self.member_panel.picking_folder = true;
+        cx.notify();
         let start = self
             .member_panel
             .cwd_input
@@ -1128,6 +1212,7 @@ impl Hub {
         cx.spawn_in(window, async move |this, cx| {
             let res = task.await;
             let _ = this.update_in(cx, |this, window, cx| {
+                this.member_panel.picking_folder = false;
                 match res {
                     Ok(Some(path)) => {
                         this.member_panel.cwd_hint.clear();
@@ -1137,12 +1222,7 @@ impl Hub {
                     }
                     Ok(None) => {}
                     Err(e) => {
-                        if is_desktop_only_error(&e) {
-                            this.member_panel.cwd_hint =
-                                "桌面系统选文件夹将在进程内核心接通后支持，请直接在上方手填路径。".into();
-                        } else {
-                            this.member_panel.cwd_hint = e;
-                        }
+                        this.member_panel.cwd_hint = ui::relabel(&e, &this.leader);
                     }
                 }
                 cx.notify();
@@ -1178,7 +1258,11 @@ impl Hub {
                     this.toast(format!("{name} 已连接"), false, cx);
                     cx.notify();
                 }
-                Err(e) => this.toast(e, true, cx),
+                Err(e) => {
+                    crate::services_page::remember_pick(&base, true);
+                    this.toast(ui::relabel(&e, &this.leader), true, cx);
+                    cx.notify();
+                }
             });
         })
         .detach();
@@ -1192,6 +1276,10 @@ impl Hub {
         if !self.member_panel.open {
             return None;
         }
+        self.motion.open_overlay("member-panel", OverlayKind::Drawer);
+        let drawer_frame = self.motion.overlay_frame("member-panel");
+        let vp_w: f32 = window.viewport_size().width.into();
+        let drawer_w = 380.0f32.min((vp_w - 32.0).max(260.0));
         let btn = self.btn;
         let detail = self.member_panel.detail.clone();
         let is_project = detail.as_ref().is_some_and(|d| d.project.is_some());
@@ -1211,13 +1299,13 @@ impl Hub {
                 .text_color(rgb(0x8a90a8))
                 .child("正在读取项目成员…")
                 .into_any_element()
-        } else if let Some(d) = detail {
+        } else if let Some(d) = detail.as_ref() {
             if is_project {
-                self.render_project_settings_body(&d, cx)
+                self.render_project_settings_body(d, cx)
             } else if is_group {
-                self.render_group_members_body(&d, cx)
+                self.render_group_members_body(d, cx)
             } else {
-                self.render_direct_panel_body(&d, window, cx)
+                self.render_direct_panel_body(d, window, cx)
             }
         } else {
             div()
@@ -1231,6 +1319,81 @@ impl Hub {
                 })
                 .into_any_element()
         };
+
+        let saving = self.member_panel.saving;
+        let err_msg = self.member_panel.error.clone();
+        let footer: Option<AnyElement> = detail.as_ref().and_then(|_| {
+            if is_project {
+                Some(
+                    div()
+                        .flex_none()
+                        .px(px(16.))
+                        .py(px(12.))
+                        .border_t_1()
+                        .border_color(rgba(LINE))
+                        .flex()
+                        .flex_col()
+                        .gap(px(8.))
+                        .when(!err_msg.is_empty(), |d| {
+                            d.child(div().text_size(px(12.)).text_color(rgb(0xad6659)).child(err_msg.clone()))
+                        })
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_end()
+                                .gap(px(8.))
+                                .child(
+                                    panel_secondary_button("proj-settings-cancel", btn, "收起", false)
+                                        .on_click(cx.listener(|this, _, _, cx| this.close_member_panel(cx))),
+                                )
+                                .child(
+                                    primary_button("proj-settings-save", btn, if saving { "保存中…" } else { "保存" }, saving)
+                                        .h(px(32.))
+                                        .rounded(px(8.))
+                                        .when(!saving, |d| {
+                                            d.on_click(cx.listener(|this, _, window, cx| this.save_project_settings_cmd(window, cx)))
+                                        }),
+                                ),
+                        )
+                        .into_any_element(),
+                )
+            } else if is_group {
+                Some(
+                    div()
+                        .flex_none()
+                        .px(px(16.))
+                        .py(px(12.))
+                        .border_t_1()
+                        .border_color(rgba(LINE))
+                        .flex()
+                        .flex_col()
+                        .gap(px(8.))
+                        .when(!err_msg.is_empty(), |d| {
+                            d.child(div().text_size(px(12.)).text_color(rgb(0xad6659)).child(err_msg.clone()))
+                        })
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(8.))
+                                .child(div().text_size(px(11.5)).text_color(rgb(0x8a90a8)).child("至少保留一位成员"))
+                                .child(
+                                    primary_button("grp-save-members", btn, if saving { "保存中…" } else { "保存成员" }, saving)
+                                        .h(px(32.))
+                                        .rounded(px(8.))
+                                        .when(!saving, |d| {
+                                            d.on_click(cx.listener(|this, _, window, cx| this.save_group_members_cmd(window, cx)))
+                                        }),
+                                ),
+                        )
+                        .into_any_element(),
+                )
+            } else {
+                None
+            }
+        });
 
         // 点击面板外任意处收起（main.ts pointerdown outside 逻辑）
         Some(
@@ -1254,13 +1417,14 @@ impl Hub {
                         .id("members-panel")
                         .absolute()
                         .top(px(10.))
-                        .right(px(10.))
+                        .right(px(10.0 - drawer_frame.offset_x))
                         .bottom(px(10.))
-                        .w(px(380.))
+                        .w(px(drawer_w))
+                        .opacity(drawer_frame.opacity)
                         .rounded(px(18.))
                         .bg(rgba(0xfafaffeb))
                         .border_1()
-                        .border_color(rgba(0xffffffe6))
+                        .border_color(rgba(LINE))
                         // d2ae647: .members-panel { box-shadow: none; }
                         .flex()
                         .flex_col()
@@ -1288,12 +1452,18 @@ impl Hub {
                                 .justify_between()
                                 .child(div().text_size(px(13.)).font_weight(FontWeight::SEMIBOLD).text_color(rgba(INK)).child(panel_title))
                                 .child(
-                                    panel_secondary_button("close-members", btn, "×", false)
-                                        .w(px(28.))
-                                        .h(px(28.))
-                                        .px(px(0.))
-                                        .text_size(px(16.))
-                                        .on_click(cx.listener(|this, _, _, cx| this.close_member_panel(cx))),
+                                    div()
+                                        .id("close-members")
+                                        .size(px(34.))
+                                        .rounded(px(8.))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .cursor_pointer()
+                                        .hover(|d| d.bg(rgba(0xffffffcc)))
+                                        .tooltip(ui::hover_tip("关闭"))
+                                        .on_click(cx.listener(|this, _, _, cx| this.close_member_panel(cx)))
+                                        .child(icon("close", 16., rgb(0x666d8c))),
                                 ),
                         )
                         .child(
@@ -1309,7 +1479,8 @@ impl Hub {
                                 .flex_col()
                                 .gap(px(12.))
                                 .child(body),
-                        ),
+                        )
+                        .children(footer),
                 )
                 .into_any_element(),
         )
@@ -1363,7 +1534,11 @@ impl Hub {
             .map(|pr| plain_path(&pr.root).to_string())
             .unwrap_or_default();
         let saving = self.member_panel.saving;
-        let err_msg = self.member_panel.error.clone();
+        let project_busy = should_disable_project_roster(
+            self.discussions_latest.as_ref(),
+            &self.live_brain_jobs,
+            &gid,
+        );
 
         // 收集项目内的成员 id 列表
         let mut ids: Vec<String> = Vec::new();
@@ -1568,6 +1743,7 @@ impl Hub {
                     .child(div().text_size(px(12.)).text_color(rgb(0x8a90a8)).child("称呼"))
                     .child(
                         div()
+                            .id("proj-leader-name-wrap")
                             .h(px(32.))
                             .px(px(10.))
                             .rounded(px(8.))
@@ -1576,6 +1752,17 @@ impl Hub {
                             .border_color(rgba(LINE))
                             .flex()
                             .items_center()
+                            .tooltip(ui::hover_tip(format!("自定义{}称呼（最多 20 字），全局生效", ld(&leader, false, true))))
+                            .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
+                                if ev.keystroke.key.as_str().eq_ignore_ascii_case("escape") {
+                                    cx.stop_propagation();
+                                    if let Some(p) = this.member_panel.project_draft.as_mut() {
+                                        let prev = p.leader_synced.clone();
+                                        p.leader_input.update(cx, |s, cx| s.set_value(prev, window, cx));
+                                    }
+                                    cx.notify();
+                                }
+                            }))
                             .child(div().flex_1().min_w_0().child(Input::new(&leader_input).appearance(false).text_size(px(12.5)))),
                     ),
             );
@@ -1613,6 +1800,7 @@ impl Hub {
                     .child(ui::face(&face, 22., 6., 1.))
                     .child(
                         div()
+                            .id(SharedString::from(format!("seat-rename-wrap-{sid}")))
                             .flex_1()
                             .min_w_0()
                             .h(px(28.))
@@ -1623,6 +1811,22 @@ impl Hub {
                             .border_color(rgba(LINE))
                             .flex()
                             .items_center()
+                            .tooltip(ui::hover_tip("改这个成员在项目里的名字，按 Enter 保存（留空恢复默认）"))
+                            .on_key_down(cx.listener({
+                                let sid_esc = sid.clone();
+                                move |this, ev: &KeyDownEvent, window, cx| {
+                                    if ev.keystroke.key.as_str().eq_ignore_ascii_case("escape") {
+                                        cx.stop_propagation();
+                                        if let Some(p) = this.member_panel.project_draft.as_mut() {
+                                            if let Some(seat) = p.seats.iter_mut().find(|s| s.seat_id == sid_esc) {
+                                                let prev = seat.last_saved_label.clone();
+                                                seat.rename_input.update(cx, |s, cx| s.set_value(prev, window, cx));
+                                            }
+                                        }
+                                        cx.notify();
+                                    }
+                                }
+                            }))
                             .child(div().flex_1().min_w_0().child(Input::new(&seat.rename_input).appearance(false).text_size(px(12.)))),
                     )
                     .child(div().text_size(px(11.)).text_color(rgb(0x8a90a8)).child(format!("{global_n} 的会话")))
@@ -1835,7 +2039,7 @@ impl Hub {
             .map(|(i, ((id, face), name))| {
                 let checked = roster_checked.contains(*id);
                 let aid = (*id).to_string();
-                div()
+                let mut row = div()
                     .id(("roster-opt", i))
                     .px(px(8.))
                     .py(px(6.))
@@ -1846,38 +2050,31 @@ impl Hub {
                     .flex()
                     .items_center()
                     .gap(px(8.))
-                    .cursor_pointer()
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        if let Some(p) = this.member_panel.project_draft.as_mut() {
-                            if p.roster_checked.contains(&aid) {
-                                p.roster_checked.remove(&aid);
-                            } else {
-                                p.roster_checked.insert(aid.clone());
+                    .when(project_busy, |d| d.opacity(0.55))
+                    .when(!project_busy, |d| {
+                        d.cursor_pointer().on_click(cx.listener(move |this, _, _, cx| {
+                            if let Some(p) = this.member_panel.project_draft.as_mut() {
+                                if p.roster_checked.contains(&aid) {
+                                    p.roster_checked.remove(&aid);
+                                } else {
+                                    p.roster_checked.insert(aid.clone());
+                                }
+                                cx.notify();
                             }
-                            cx.notify();
-                        }
-                    }))
-                    .child(
-                        div()
-                            .size(px(15.))
-                            .rounded(px(4.))
-                            .border_1()
-                            .border_color(if checked { btn } else { rgb(0xb0b7c8).into() })
-                            .bg(if checked { btn } else { transparent_black() })
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .text_size(px(10.))
-                            .text_color(white())
-                            .when(checked, |d| d.child("✓")),
-                    )
+                        }))
+                    })
+                    .child(ui::checkbox(("roster-cb", i), checked, btn, project_busy))
                     .child(ui::face(&face, 20., 6., 0.))
-                    .child(div().text_size(px(12.)).text_color(rgba(INK)).child(name))
-                    .into_any_element()
+                    .child(div().text_size(px(12.)).text_color(rgba(INK)).child(name));
+                if project_busy {
+                    row = row.tooltip(ui::hover_tip("正在跑任务或讨论，完事后再增减成员"));
+                }
+                row.into_any_element()
             })
             .collect();
 
-        let sec1 = div()
+        let roster_btn_disabled = saving || project_busy;
+        let mut sec1 = div()
             .flex()
             .flex_col()
             .gap(px(8.))
@@ -1893,26 +2090,35 @@ impl Hub {
                     .on_click(cx.listener(|this, _, _, cx| {
                         if this.member_panel.open_sections.contains("参与成员与多开会话") {
                             this.member_panel.open_sections.remove("参与成员与多开会话");
+                            this.motion.close_fold("member-panel-roster");
                         } else {
                             this.member_panel.open_sections.insert("参与成员与多开会话".into());
+                            this.motion.open_fold("member-panel-roster");
                         }
                         cx.notify();
                     }))
                     .child(div().text_size(px(12.)).text_color(rgba(ACCENT2)).child(if sec1_open { "⌄" } else { "›" }))
                     .child(div().text_size(px(12.)).font_weight(FontWeight::SEMIBOLD).text_color(rgba(INK)).child(sec1_key)),
-            )
-            .when(sec1_open, |d| {
-                d.child(
+            );
+        if sec1_open {
+            let fold_body = div()
+                .flex()
+                .flex_col()
+                .gap(px(10.))
+                .child(
                     panel_fieldset()
                         .child(div().text_size(px(12.)).font_weight(FontWeight::SEMIBOLD).text_color(rgba(INK)).child("项目成员"))
                         .child(div().flex().flex_col().gap(px(6.)).children(roster_rows))
                         .child(
-                            panel_secondary_button("roster-save-btn", btn, "更新成员", saving)
-                                .when(!saving, |d| {
+                            panel_secondary_button("roster-save-btn", btn, "更新成员", roster_btn_disabled)
+                                .when(!roster_btn_disabled, |d| {
                                     d.on_click(cx.listener(|this, _, window, cx| this.update_project_roster_cmd(window, cx)))
                                 }),
                         )
-                        .child(div().text_size(px(11.5)).line_height(px(18.)).text_color(rgb(0x8a90a8)).child("勾选参加这个项目的成员（至少一位）。新加入的成员会自动建好专属会话；移出的成员会话和历史都保留，加回来就恢复。")),
+                        .when(project_busy, |d| {
+                            d.child(div().text_size(px(11.5)).line_height(px(18.)).text_color(rgb(0xb5873a)).child("正在跑任务或讨论，完事后再增减成员"))
+                        })
+                        .child(div().text_size(px(11.5)).line_height(px(18.)).text_color(rgb(0x8a90a8)).child("至少保留一位。新加的成员会马上建好专属会话；移出时聊天记录与文件不变，以后再勾上就能继续用。")),
                 )
                 .child(
                     panel_fieldset()
@@ -1951,15 +2157,16 @@ impl Hub {
                                     d.on_click(cx.listener(|this, _, window, cx| this.add_project_seat_cmd(window, cx)))
                                 }),
                         )
-                        .child(div().text_size(px(11.5)).line_height(px(18.)).text_color(rgb(0x8a90a8)).child(format!("同一成员最多开 4 个会话，彼此平行、不分主次，{}把它们当作不同成员派活。", ld(&leader, false, true)))),
-                )
-            });
+                        .child(div().text_size(px(11.5)).line_height(px(18.)).text_color(rgb(0x8a90a8)).child(format!("同一成员最多开 4 个平行会话（如一个写代码一个审稿），{}会把每个会话当作一位成员来派活。不改其他配置只增删会话即时生效。", ld(&leader, false, true)))),
+                );
+            sec1 = sec1.child(self.motion.apply_fold_in("member-panel-roster", fold_body));
+        }
 
         // 5) 折叠节 2：权限、授权与花费
         let sec2_key = "权限、授权与花费";
         let sec2_open = self.member_panel.open_sections.contains(sec2_key);
 
-        let sec2 = div()
+        let mut sec2 = div()
             .flex()
             .flex_col()
             .gap(px(8.))
@@ -1975,22 +2182,28 @@ impl Hub {
                     .on_click(cx.listener(|this, _, _, cx| {
                         if this.member_panel.open_sections.contains("权限、授权与花费") {
                             this.member_panel.open_sections.remove("权限、授权与花费");
+                            this.motion.close_fold("member-panel-grants");
                         } else {
                             this.member_panel.open_sections.insert("权限、授权与花费".into());
+                            this.motion.open_fold("member-panel-grants");
                         }
                         cx.notify();
                     }))
                     .child(div().text_size(px(12.)).text_color(rgba(ACCENT2)).child(if sec2_open { "⌄" } else { "›" }))
                     .child(div().text_size(px(12.)).font_weight(FontWeight::SEMIBOLD).text_color(rgba(INK)).child(sec2_key)),
-            )
-            .when(sec2_open, |d| {
-                d.child(
+            );
+        if sec2_open {
+            let fold_body = div()
+                .flex()
+                .flex_col()
+                .gap(px(10.))
+                .child(
                     panel_fieldset()
                         .child(div().text_size(px(12.)).font_weight(FontWeight::SEMIBOLD).text_color(rgba(INK)).child("权限档"))
                         .children([
                             ("full", "全权", "不拦，成员按长期授权办事。"),
-                            ("write", "只改工作树", "能改项目目录和自己的工作树，不能推送、发版、合 PR；合并工作树前在协作问答里给你看 diff。"),
-                            ("read", "只读", "只能读代码、跑不改东西的命令，适合调研和审查。"),
+                            ("write", "只改工作树", "成员改各自 worktree（独立分支工作目录），能跑读与测试命令，不能推送/发版/合进主线；你要合并时再在协作问答点批。"),
+                            ("read", "只读", "成员只能读代码与跑只读检查命令，写改和发版全部拦住（问你的权限提示也会附带这个边界）。"),
                         ].into_iter().enumerate().map(|(i, (val, name, note))| {
                             let on = perm_tier == val;
                             div()
@@ -2045,7 +2258,7 @@ impl Hub {
                                 .border_color(rgba(LINE))
                                 .child(Textarea::new(&grants_input).appearance(false).min_h(px(64.)).max_h(px(140.)).text_size(px(12.))),
                         )
-                        .child(div().text_size(px(11.5)).line_height(px(18.)).text_color(rgb(0x8a90a8)).child(format!("写在这里的授权每次协作都算你亲口说的：{}可以直接派推送、部署这类活，成员也认。", ld(&leader, false, true)))),
+                        .child(div().text_size(px(11.5)).line_height(px(18.)).text_color(rgb(0x8a90a8)).child(format!("写在这里的授权每次协作都算你亲口说的：{}可以直接派推送、部署这类活，成员也认。只授权这一个项目，不牵连别处，随时能改、清空就收回。", ld(&leader, false, true)))),
                 )
                 .child(
                     panel_fieldset()
@@ -2072,7 +2285,7 @@ impl Hub {
                                 )
                                 .child(div().text_size(px(11.5)).text_color(rgb(0x8a90a8)).child("美元 / 天"))
                         }))
-                        .child(div().text_size(px(11.5)).line_height(px(18.)).text_color(rgb(0x8a90a8)).child("留空就是不限。订阅账号不按 token 扣钱，不拦。")),
+                        .child(div().text_size(px(11.5)).line_height(px(18.)).text_color(rgb(0x8a90a8)).child("按日重置，超出后只暂停该成员继续派活。留空就是不限。订阅账号不按 token 扣钱，不拦。")),
                 )
                 .child(
                     panel_fieldset()
@@ -2121,8 +2334,9 @@ impl Hub {
                                         .child(div().text_size(px(11.5)).line_height(px(17.)).text_color(rgb(0x8a90a8)).child(note)),
                                 )
                         })),
-                )
-            });
+                );
+            sec2 = sec2.child(self.motion.apply_fold_in("member-panel-grants", fold_body));
+        }
 
         div()
             .flex()
@@ -2133,29 +2347,6 @@ impl Hub {
             .children(seat_cards)
             .child(sec1)
             .child(sec2)
-            .when(!err_msg.is_empty(), |d| {
-                d.child(div().text_size(px(12.)).text_color(rgb(0xad6659)).child(err_msg))
-            })
-            .child(
-                div()
-                    .pt(px(8.))
-                    .flex()
-                    .items_center()
-                    .justify_end()
-                    .gap(px(8.))
-                    .child(
-                        panel_secondary_button("proj-settings-cancel", btn, "收起", false)
-                            .on_click(cx.listener(|this, _, _, cx| this.close_member_panel(cx))),
-                    )
-                    .child(
-                        primary_button("proj-settings-save", btn, if saving { "保存中…" } else { "保存" }, saving)
-                            .h(px(32.))
-                            .rounded(px(8.))
-                            .when(!saving, |d| {
-                                d.on_click(cx.listener(|this, _, window, cx| this.save_project_settings_cmd(window, cx)))
-                            }),
-                    ),
-            )
             .into_any_element()
     }
 
@@ -2352,50 +2543,49 @@ impl Hub {
                     .child(div().text_size(px(11.)).text_color(rgba(ACCENT2)).child("⌄")),
             )
             .when(open && !disabled, |d| {
-                d.child(
-                    div()
-                        .id(SharedString::from(format!("dd-menu-{key}")))
-                        .mt(px(2.))
-                        .max_h(px(200.))
-                        .overflow_y_scroll()
-                        .p(px(4.))
-                        .rounded(px(10.))
-                        .bg(rgba(0xfbfbfffa))
-                        .border_1()
-                        .border_color(rgba(LINE))
-                        .on_click(|_, _, cx| cx.stop_propagation())
-                        .children(options.into_iter().enumerate().map(|(idx, (val, text, item_disabled))| {
-                            let selected = val == current_val;
-                            let cb = on_pick.clone();
-                            div()
-                                .id(SharedString::from(format!("dd-opt-{key}-{idx}")))
-                                .px(px(8.))
-                                .py(px(6.))
-                                .rounded(px(6.))
-                                .text_size(px(12.))
-                                .text_color(if item_disabled {
-                                    rgb(0xa2a9bc)
-                                } else if selected {
-                                    rgba(INK)
-                                } else {
-                                    rgb(0x4b5373)
-                                })
-                                .when(selected, |d| d.bg(btn.opacity(0.14)))
-                                .when(!item_disabled, |d| {
-                                    d.cursor_pointer()
-                                        .hover(move |d| d.bg(btn.opacity(0.10)))
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            cx.stop_propagation();
-                                            cb(this, val.clone());
-                                            if let Some(p) = this.member_panel.project_draft.as_mut() {
-                                                p.open_dropdown = None;
-                                            }
-                                            cx.notify();
-                                        }))
-                                })
-                                .child(text)
-                        })),
-                )
+                let menu_content = div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(1.))
+                    .children(options.into_iter().enumerate().map(|(idx, (val, text, item_disabled))| {
+                        let selected = val == current_val;
+                        let cb = on_pick.clone();
+                        div()
+                            .id(SharedString::from(format!("dd-opt-{key}-{idx}")))
+                            .px(px(8.))
+                            .py(px(6.))
+                            .rounded(px(6.))
+                            .text_size(px(12.))
+                            .text_color(if item_disabled {
+                                rgb(0xa2a9bc)
+                            } else if selected {
+                                rgba(INK)
+                            } else {
+                                rgb(0x4b5373)
+                            })
+                            .when(selected, |d| d.bg(btn.opacity(0.14)))
+                            .when(!item_disabled, |d| {
+                                d.cursor_pointer()
+                                    .hover(move |d| d.bg(btn.opacity(0.10)))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        cb(this, val.clone());
+                                        if let Some(p) = this.member_panel.project_draft.as_mut() {
+                                            p.open_dropdown = None;
+                                        }
+                                        cx.notify();
+                                    }))
+                            })
+                            .child(text)
+                    }))
+                    .into_any_element();
+                d.child(ui::dropdown_overlay(
+                    SharedString::from(format!("dd-menu-{key}")),
+                    58.,
+                    280.,
+                    200.,
+                    menu_content,
+                ))
             })
             .into_any_element()
     }
@@ -2406,9 +2596,7 @@ impl Hub {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let btn = self.btn;
-        let saving = self.member_panel.saving;
-        let err = self.member_panel.error.clone();
-        let gid = detail.conversation.id.clone();
+        let _gid = &detail.conversation.id;
 
         let agents = self.agents.clone();
         let faces: Vec<_> = agents.iter().map(|a| self.agent_face(&a.id)).collect();
@@ -2422,15 +2610,14 @@ impl Hub {
                 let aid = agent.id.clone();
                 div()
                     .id(("grp-member-opt", i))
-                    .px(px(10.))
-                    .py(px(8.))
-                    .rounded(px(10.))
-                    .bg(if checked { btn.opacity(0.14) } else { rgba(0xffffff73).into() })
-                    .border_1()
-                    .border_color(if checked { btn.opacity(0.35) } else { rgba(LINE).into() })
+                    .px(px(8.))
+                    .py(px(6.))
+                    .rounded(px(9.))
+                    .bg(if checked { btn.opacity(0.14) } else { transparent_black() })
+                    .hover(|d| d.bg(rgba(0xffffff80)))
                     .flex()
                     .items_center()
-                    .gap(px(10.))
+                    .gap(px(9.))
                     .cursor_pointer()
                     .on_click(cx.listener(move |this, _, _, cx| {
                         if this.member_panel.group_members.contains(&aid) {
@@ -2440,20 +2627,7 @@ impl Hub {
                         }
                         cx.notify();
                     }))
-                    .child(
-                        div()
-                            .size(px(15.))
-                            .rounded(px(4.))
-                            .border_1()
-                            .border_color(if checked { btn } else { rgb(0xb0b7c8).into() })
-                            .bg(if checked { btn } else { transparent_black() })
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .text_size(px(10.))
-                            .text_color(white())
-                            .when(checked, |d| d.child("✓")),
-                    )
+                    .child(ui::checkbox(("grp-member-cb", i), checked, btn, false))
                     .child(ui::face(&face, 28., 8., 1.))
                     .child(
                         div()
@@ -2472,32 +2646,8 @@ impl Hub {
         div()
             .flex()
             .flex_col()
-            .gap(px(12.))
-            .child(div().flex().flex_col().gap(px(8.)).children(rows))
-            .when(!err.is_empty(), |d| {
-                d.child(div().text_size(px(12.)).text_color(rgb(0xad6659)).child(err))
-            })
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(8.))
-                    .child(
-                        panel_secondary_button("grp-bind-project", btn, "绑定为项目", false)
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                this.open_project_binding(gid.clone(), window, cx);
-                            })),
-                    )
-                    .child(
-                        primary_button("grp-save-members", btn, if saving { "保存中…" } else { "保存成员" }, saving)
-                            .h(px(32.))
-                            .rounded(px(8.))
-                            .when(!saving, |d| {
-                                d.on_click(cx.listener(|this, _, window, cx| this.save_group_members_cmd(window, cx)))
-                            }),
-                    ),
-            )
+            .gap(px(6.))
+            .children(rows)
             .into_any_element()
     }
 
@@ -2523,6 +2673,8 @@ impl Hub {
         let conv_id = detail.conversation.id.clone();
         let inline_ns = self.render_inline_native_sessions(&conv_id, &agent.id, window, cx);
         let saving = self.member_panel.saving;
+        let picking = self.member_panel.picking_folder;
+        let can_pick_folder = supports_desktop_only(cx);
         let cwd_hint = self.member_panel.cwd_hint.clone();
         let cwd_inp = self.member_panel.cwd_input.clone();
 
@@ -2531,47 +2683,34 @@ impl Hub {
             .flex_col()
             .gap(px(14.))
             .child(
-                panel_fieldset().child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(10.))
-                        .child(ui::face(&face, 36., 10., 1.5))
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .flex()
-                                .flex_col()
-                                .gap(px(2.))
-                                .child(div().text_size(px(13.5)).font_weight(FontWeight::SEMIBOLD).text_color(rgba(INK)).child(agent.name.clone()))
-                                .child(div().text_size(px(11.5)).text_color(rgb(0x666d8c)).truncate().child(agent.subtitle.clone()))
-                                .child(div().text_size(px(11.)).text_color(rgb(0x8a90a8)).child(agent.location.clone())),
-                        ),
-                ),
-            )
-            .child(
-                panel_fieldset()
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(10.))
+                    .child(ui::face(&face, 36., 10., 1.5))
                     .child(
                         div()
+                            .flex_1()
+                            .min_w_0()
                             .flex()
-                            .items_center()
-                            .justify_between()
-                            .child(div().text_size(px(12.)).font_weight(FontWeight::SEMIBOLD).text_color(rgba(INK)).child("原生会话"))
-                            .child(
-                                panel_secondary_button("direct-ns-modal", btn, "全部", false)
-                                    .h(px(24.))
-                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                        this.open_native_sessions(conv_id.clone(), window, cx);
-                                    })),
-                            ),
-                    )
-                    .child(inline_ns),
+                            .flex_col()
+                            .gap(px(2.))
+                            .child(div().text_size(px(13.5)).font_weight(FontWeight::SEMIBOLD).text_color(rgba(INK)).child(agent.name.clone()))
+                            .child(div().text_size(px(11.5)).text_color(rgb(0x666d8c)).truncate().child(agent.subtitle.clone()))
+                            .child(div().text_size(px(11.)).text_color(rgb(0x8a90a8)).child(agent.location.clone())),
+                    ),
             )
+            .child(inline_ns)
             .when(agent.id != "albion-wsl", |d| {
                 d.child(
-                    panel_fieldset()
-                        .child(div().text_size(px(12.)).font_weight(FontWeight::SEMIBOLD).text_color(rgba(INK)).child("工作文件夹"))
+                    div()
+                        .pt(px(10.))
+                        .border_t_1()
+                        .border_color(rgba(LINE))
+                        .flex()
+                        .flex_col()
+                        .gap(px(8.))
+                        .child(div().text_size(px(12.)).font_weight(FontWeight::MEDIUM).text_color(rgba(INK)).child("工作文件夹"))
                         .when_some(cwd_inp.clone(), |d, inp| {
                             d.child(
                                 div()
@@ -2592,13 +2731,17 @@ impl Hub {
                                             .items_center()
                                             .child(div().flex_1().min_w_0().child(Input::new(&inp).appearance(false).text_size(px(12.)))),
                                     )
-                                    .child(
-                                        panel_secondary_button("cwd-pick-btn", btn, "选择…", saving)
-                                            .h(px(34.))
-                                            .on_click(cx.listener(|this, _, window, cx| {
-                                                this.pick_folder_for_panel_cwd(window, cx);
-                                            })),
-                                    ),
+                                    .when(can_pick_folder, |d| {
+                                        d.child(
+                                            panel_secondary_button("cwd-pick-btn", btn, if picking { "选择中…" } else { "选择…" }, saving || picking)
+                                                .h(px(34.))
+                                                .when(!saving && !picking, |d| {
+                                                    d.on_click(cx.listener(|this, _, window, cx| {
+                                                        this.pick_folder_for_panel_cwd(window, cx);
+                                                    }))
+                                                }),
+                                        )
+                                    }),
                             )
                         })
                         .when(!cwd_hint.is_empty(), |d| {
@@ -2647,9 +2790,34 @@ mod tests {
     use std::collections::HashMap;
 
     use super::{
-        diff_session_bindings, effort_label, model_providers, parse_spend_caps, selected_provider,
+        clamp_chars, diff_session_bindings, effort_label, model_providers, parse_spend_caps,
+        selected_provider, should_disable_project_roster,
     };
-    use crate::types::{ConversationDetail, ModelOption, NativeSession, SessionBinding};
+    use crate::types::{ConversationDetail, Discussion, ModelOption, NativeSession, SessionBinding};
+
+    #[test]
+    fn clamp_chars_limits_by_unicode_char_count() {
+        assert_eq!(clamp_chars("你好世界", 4), None);
+        assert_eq!(clamp_chars("一二三四五", 4), Some("一二三四".into()));
+    }
+
+    #[test]
+    fn roster_disabled_when_discussion_active_or_brain_live() {
+        let mut live = HashMap::new();
+        assert!(!should_disable_project_roster(None, &live, "g1"));
+
+        let running = Discussion {
+            id: "d1".into(),
+            conversation_id: "g1".into(),
+            status: "running".into(),
+            ..Default::default()
+        };
+        assert!(should_disable_project_roster(Some(&running), &live, "g1"));
+        assert!(!should_disable_project_roster(Some(&running), &live, "g2"));
+
+        live.insert("g2".into(), 1);
+        assert!(should_disable_project_roster(None, &live, "g2"));
+    }
 
     #[test]
     fn deserialize_project_detail_with_seats_grants_and_caps() {

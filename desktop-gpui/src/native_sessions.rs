@@ -16,7 +16,7 @@ use crate::{
     snapshot::base_agent,
     transport::invoke,
     types::{BindingChoice, ConversationDetail, NativeSession, RuntimeSnapshot, SessionBinding},
-    ui::{icon, primary_button, text_button, INK, LINE},
+    ui::{self, icon, primary_button, text_button, ModalBackdropGuard, INK, LINE},
     Hub, Screen,
 };
 
@@ -208,6 +208,7 @@ pub struct NativeSessionsState {
     pub loading: HashSet<String>,
     pub errors: HashMap<String, String>,
     pub modal: Option<NativeSessionsModal>,
+    pub modal_guard: ModalBackdropGuard,
     pub inline_conv: String,
     pub inline_search: Option<Entity<InputState>>,
     pub _inline_sub: Option<Subscription>,
@@ -215,112 +216,33 @@ pub struct NativeSessionsState {
     pub inline_attaching: Option<String>,
 }
 
+fn session_tip_text(session: &NativeSession) -> String {
+    match session.cwd.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(cwd) => format!("{}\n{}", session.id, plain_path(cwd)),
+        None => session.id.clone(),
+    }
+}
+
 impl Hub {
-    /// 暴露给页头/成员面板调用的公共方法：打开原生会话接入弹窗。
+    /// 页头「原生会话」按钮入口（Q-06）：与 Tauri 正式版一致，展开右侧成员面板而非弹独立弹窗。
     pub fn open_native_sessions(
         &mut self,
         conv_id: String,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.close_context_menu(cx);
-        let search_input = cx.new(|cx| InputState::new(window, cx).placeholder("搜索会话标题、目录或 ID"));
-        let sub = cx.subscribe_in(&search_input, window, |_, _, event: &InputEvent, _, cx| {
-            if matches!(event, InputEvent::Change) {
-                cx.notify();
-            }
-        });
-
-        let cached_detail = self
-            .detail
-            .as_ref()
-            .filter(|d| d.conversation.id == conv_id)
-            .cloned();
-        let initial_seat = cached_detail
-            .as_ref()
-            .map(|d| {
-                if d.project.is_some() {
-                    d.project_agent_chats
-                        .iter()
-                        .find(|c| !is_brain(&c.agent_id))
-                        .or_else(|| d.project_agent_chats.first())
-                        .map(|c| c.agent_id.clone())
-                        .unwrap_or_default()
-                } else {
-                    d.conversation.members.first().cloned().unwrap_or_default()
-                }
-            })
-            .unwrap_or_default();
-
-        self.native_sessions.modal = Some(NativeSessionsModal {
-            conversation_id: conv_id.clone(),
-            detail: cached_detail.clone(),
-            selected_seat: initial_seat.clone(),
-            bindings: Vec::new(),
-            filter: NativeSessionFilter::All,
-            search_input,
-            _search_sub: sub,
-            attaching_id: None,
-            error: String::new(),
-        });
-        cx.notify();
-
-        let detail_task = invoke::<ConversationDetail>(cx, "get_conversation", json!({ "id": conv_id }));
-        let cid = conv_id.clone();
-        cx.spawn(async move |this, cx| {
-            let res = detail_task.await;
-            let _ = this.update(cx, |this, cx| {
-                match res {
-                    Ok(d) => {
-                        let seat = if d.project.is_some() {
-                            d.project_agent_chats
-                                .iter()
-                                .find(|c| !is_brain(&c.agent_id))
-                                .or_else(|| d.project_agent_chats.first())
-                                .map(|c| c.agent_id.clone())
-                                .unwrap_or_default()
-                        } else {
-                            d.conversation.members.first().cloned().unwrap_or_default()
-                        };
-                        let is_proj = d.project.is_some();
-                        let query_conv = if is_proj { None } else { Some(cid.clone()) };
-                        if let Some(m) = this.native_sessions.modal.as_mut().filter(|m| m.conversation_id == cid) {
-                            if m.selected_seat.is_empty() {
-                                m.selected_seat = seat.clone();
-                            }
-                            m.detail = Some(d);
-                        }
-                        if is_proj {
-                            this.load_project_bindings_for_modal(cid.clone(), cx);
-                        }
-                        let active_seat = this
-                            .native_sessions
-                            .modal
-                            .as_ref()
-                            .map(|m| m.selected_seat.clone())
-                            .unwrap_or(seat);
-                        if !active_seat.is_empty() {
-                            this.load_native_sessions_for(active_seat, query_conv, true, cx);
-                        }
-                        cx.notify();
-                    }
-                    Err(e) => {
-                        if let Some(m) = this.native_sessions.modal.as_mut().filter(|m| m.conversation_id == cid) {
-                            m.error = e;
-                        }
-                        cx.notify();
-                    }
-                }
-            });
-        })
-        .detach();
+        self.native_sessions.modal = None;
+        self.motion.close_overlay("native-sessions-modal");
+        self.open_member_panel(conv_id, window, cx);
     }
 
     pub fn close_native_sessions(&mut self, cx: &mut Context<Self>) {
         self.native_sessions.modal = None;
+        self.motion.close_overlay("native-sessions-modal");
         cx.notify();
     }
 
+    #[allow(dead_code)]
     fn load_project_bindings_for_modal(&mut self, conv_id: String, cx: &mut Context<Self>) {
         let task = invoke::<Vec<SessionBinding>>(
             cx,
@@ -394,6 +316,7 @@ impl Hub {
         cx: &mut Context<Self>,
     ) {
         let base = base_agent(&agent_id).to_string();
+        crate::services_page::remember_pick(&base, true);
         self.native_sessions.loading.insert(base.clone());
         self.native_sessions.errors.remove(&base);
         cx.notify();
@@ -408,7 +331,9 @@ impl Hub {
                         this.load_native_sessions_for(base, conversation_id, true, cx);
                     }
                     Err(e) => {
-                        this.native_sessions.errors.insert(base, e);
+                        let msg = ui::relabel(&e, &this.leader);
+                        this.native_sessions.errors.insert(base, msg.clone());
+                        this.toast(msg, true, cx);
                         cx.notify();
                     }
                 }
@@ -448,6 +373,17 @@ impl Hub {
                         let name = this.global_name(&base);
                         if this.detail.as_ref().is_some_and(|d| d.conversation.id == saved.conversation.id) {
                             this.detail = Some(saved.clone());
+                        }
+                        if this.member_panel.conversation_id == conv_id {
+                            let next_cwd = saved
+                                .sessions
+                                .first()
+                                .and_then(|s| s.native_cwd.clone())
+                                .unwrap_or_default();
+                            if let Some(inp) = &this.member_panel.cwd_input {
+                                inp.update(cx, |s, cx| s.set_value(next_cwd, window, cx));
+                            }
+                            this.member_panel.detail = Some(saved.clone());
                         }
                         if let Some(m) = this.native_sessions.modal.as_mut().filter(|m| m.conversation_id == conv_id) {
                             m.detail = Some(saved);
@@ -791,6 +727,7 @@ impl Hub {
                                 .into_any_element()
                         };
 
+                        let tip = session_tip_text(&s);
                         div()
                             .id(("ns-row", idx))
                             .px(px(12.))
@@ -803,6 +740,7 @@ impl Hub {
                             .items_center()
                             .justify_between()
                             .gap(px(12.))
+                            .tooltip(ui::hover_tip(tip))
                             .child(
                                 div()
                                     .flex_1()
@@ -886,128 +824,89 @@ impl Hub {
 
         let qc_refresh = query_conv;
         let refresh_seat = selected_seat.clone();
+        let guard = self.native_sessions.modal_guard.clone();
+        let hub_close = cx.weak_entity();
+        self.motion
+            .open_overlay("native-sessions-modal", crate::motion::OverlayKind::Modal);
+        let overlay = self.motion.overlay_frame("native-sessions-modal");
+
+        let modal_body = div()
+            .opacity(overlay.opacity)
+            .flex()
+            .flex_col()
+            .gap(px(14.))
+            .children(seat_switcher)
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .h(px(34.))
+                            .px(px(10.))
+                            .rounded(px(8.))
+                            .bg(rgba(0xffffff73))
+                            .border_1()
+                            .border_color(rgba(LINE))
+                            .flex()
+                            .items_center()
+                            .gap(px(6.))
+                            .child(icon("search", 14., rgb(0x828891)))
+                            .child(div().flex_1().min_w_0().child(Input::new(&search_input).appearance(false).text_size(px(12.5)))),
+                    )
+                    .children([NativeSessionFilter::All, NativeSessionFilter::Available, NativeSessionFilter::Current].into_iter().enumerate().map(|(i, f)| {
+                        let on = filter == f;
+                        div()
+                            .id(("ns-filter", i))
+                            .h(px(32.))
+                            .px(px(10.))
+                            .rounded(px(8.))
+                            .flex()
+                            .items_center()
+                            .text_size(px(12.))
+                            .cursor_pointer()
+                            .when(on, |d| d.bg(btn.opacity(0.14)).text_color(rgba(INK)))
+                            .when(!on, |d| d.text_color(rgb(0x666d8c)).hover(|d| d.bg(rgba(0xffffff8c))))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if let Some(m) = this.native_sessions.modal.as_mut() {
+                                    m.filter = f;
+                                }
+                                cx.notify();
+                            }))
+                            .child(f.label())
+                    }))
+                    .child(
+                        text_button("ns-refresh", if is_loading { "读取中…" } else { "刷新" })
+                            .when(!is_loading && !refresh_seat.is_empty(), |d| {
+                                d.on_click(cx.listener(move |this, _, _, cx| {
+                                    this.load_native_sessions_for(refresh_seat.clone(), qc_refresh.clone(), true, cx);
+                                }))
+                            }),
+                    ),
+            )
+            .child(body)
+            .when(!modal_error.is_empty(), |d| {
+                d.child(div().text_size(px(12.)).text_color(rgb(0xad6659)).child(modal_error))
+            })
+            .into_any_element();
 
         Some(
-            div()
-                .id("native-sessions-backdrop")
-                .absolute()
-                .inset_0()
-                .occlude()
-                .bg(rgba(0x403e6433))
-                .flex()
-                .items_center()
-                .justify_center()
-                .p(px(24.))
-                .on_click(cx.listener(|this, _, _, cx| this.close_native_sessions(cx)))
-                .child(
-                    div()
-                        .id("native-sessions-card")
-                        .w_full()
-                        .max_w(px(620.))
-                        .rounded(px(18.))
-                        .bg(rgba(0xfbfbffeb))
-                        .border_1()
-                        .border_color(rgba(LINE))
-                        .shadow(vec![BoxShadow {
-                            color: rgba(0x464a821a).into(),
-                            offset: point(px(0.), px(12.)),
-                            blur_radius: px(32.),
-                            spread_radius: px(0.),
-                            inset: false,
-                        }])
-                        .p(px(26.))
-                        .flex()
-                        .flex_col()
-                        .gap(px(14.))
-                        .on_click(|_, _, cx| cx.stop_propagation())
-                        .child(
-                            div()
-                                .flex()
-                                .items_start()
-                                .justify_between()
-                                .gap(px(10.))
-                                .child(
-                                    div()
-                                        .flex()
-                                        .flex_col()
-                                        .gap(px(4.))
-                                        .child(div().text_size(px(18.)).font_weight(FontWeight::SEMIBOLD).text_color(rgba(INK)).child("接入原生会话"))
-                                        .child(div().text_size(px(12.)).text_color(rgb(0x666d8c)).child("查看成员本机已有会话并接入当前对话；同席只读不改动原会话。")),
-                                )
-                                .child(
-                                    div()
-                                        .id("ns-modal-close")
-                                        .size(px(30.))
-                                        .rounded(px(8.))
-                                        .flex()
-                                        .items_center()
-                                        .justify_center()
-                                        .text_size(px(16.))
-                                        .text_color(rgb(0x666d8c))
-                                        .cursor_pointer()
-                                        .hover(|d| d.bg(rgba(0xffffffcc)))
-                                        .on_click(cx.listener(|this, _, _, cx| this.close_native_sessions(cx)))
-                                        .child("×"),
-                                ),
-                        )
-                        .children(seat_switcher)
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap(px(8.))
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .h(px(34.))
-                                        .px(px(10.))
-                                        .rounded(px(8.))
-                                        .bg(rgba(0xffffff73))
-                                        .border_1()
-                                        .border_color(rgba(LINE))
-                                        .flex()
-                                        .items_center()
-                                        .gap(px(6.))
-                                        .child(icon("search", 14., rgb(0x828891)))
-                                        .child(div().flex_1().min_w_0().child(Input::new(&search_input).appearance(false).text_size(px(12.5)))),
-                                )
-                                .children([NativeSessionFilter::All, NativeSessionFilter::Available, NativeSessionFilter::Current].into_iter().enumerate().map(|(i, f)| {
-                                    let on = filter == f;
-                                    div()
-                                        .id(("ns-filter", i))
-                                        .h(px(32.))
-                                        .px(px(10.))
-                                        .rounded(px(8.))
-                                        .flex()
-                                        .items_center()
-                                        .text_size(px(12.))
-                                        .cursor_pointer()
-                                        .when(on, |d| d.bg(btn.opacity(0.14)).text_color(rgba(INK)))
-                                        .when(!on, |d| d.text_color(rgb(0x666d8c)).hover(|d| d.bg(rgba(0xffffff8c))))
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            if let Some(m) = this.native_sessions.modal.as_mut() {
-                                                m.filter = f;
-                                            }
-                                            cx.notify();
-                                        }))
-                                        .child(f.label())
-                                }))
-                                .child(
-                                    text_button("ns-refresh", if is_loading { "读取中…" } else { "刷新" })
-                                        .when(!is_loading && !refresh_seat.is_empty(), |d| {
-                                            d.on_click(cx.listener(move |this, _, _, cx| {
-                                                this.load_native_sessions_for(refresh_seat.clone(), qc_refresh.clone(), true, cx);
-                                            }))
-                                        }),
-                                ),
-                        )
-                        .child(body)
-                        .when(!modal_error.is_empty(), |d| {
-                            d.child(div().text_size(px(12.)).text_color(rgb(0xad6659)).child(modal_error))
-                        }),
-                )
-                .into_any_element(),
+            ui::modal_shell(
+                "native-sessions-backdrop",
+                620.,
+                "接入原生会话",
+                "查看成员本机已有会话并接入当前对话；同席只读不改动原会话。",
+                overlay.backdrop_alpha,
+                guard,
+                modal_body,
+                move |_, _, cx| {
+                    let _ = hub_close.update(cx, |this, cx| this.close_native_sessions(cx));
+                },
+            )
+            .into_any_element(),
         )
     }
 
@@ -1099,6 +998,9 @@ impl Hub {
                     .into_any_element()
             } else {
                 div()
+                    .id("inline-ns-list")
+                    .max_h(px(380.))
+                    .overflow_y_scroll()
                     .flex()
                     .flex_col()
                     .gap(px(6.))
@@ -1111,6 +1013,7 @@ impl Hub {
                             .filter(|c| !c.is_empty())
                             .map(|c| format!("{when} · {}", plain_path(c)))
                             .unwrap_or(when);
+                        let tip = session_tip_text(&s);
                         let is_attaching = attaching.as_deref() == Some(s.id.as_str());
                         let right: AnyElement = if s.current {
                             div().text_size(px(11.)).text_color(btn).child("当前会话").into_any_element()
@@ -1148,6 +1051,7 @@ impl Hub {
                             .items_center()
                             .justify_between()
                             .gap(px(8.))
+                            .tooltip(ui::hover_tip(tip))
                             .child(
                                 div()
                                     .flex_1()
@@ -1171,8 +1075,8 @@ impl Hub {
 mod tests {
     use super::{
         build_attach_native_session_args, default_coordinator, filter_native_sessions, is_brain,
-        is_seat, normalize_session_title, plain_path, seat_slot, short_session_id,
-        NativeSessionFilter,
+        is_seat, normalize_session_title, plain_path, seat_slot, session_tip_text,
+        short_session_id, NativeSessionFilter,
     };
     use crate::types::{NativeSession, SessionBinding};
 
@@ -1260,5 +1164,18 @@ mod tests {
         let members = vec!["hermes-win".into(), "codex-win".into()];
         assert_eq!(default_coordinator(&members, None), "codex-win");
         assert_eq!(default_coordinator(&members, Some("hermes-win")), "hermes-win");
+
+        let tip_with_cwd = NativeSession {
+            id: "sess-1".into(),
+            cwd: Some(r"\\?\D:\AI\tongxi".into()),
+            ..Default::default()
+        };
+        assert_eq!(session_tip_text(&tip_with_cwd), "sess-1\nD:\\AI\\tongxi");
+        let tip_no_cwd = NativeSession {
+            id: "sess-2".into(),
+            cwd: None,
+            ..Default::default()
+        };
+        assert_eq!(session_tip_text(&tip_no_cwd), "sess-2");
     }
 }
