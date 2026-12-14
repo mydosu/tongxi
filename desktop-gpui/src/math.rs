@@ -81,8 +81,9 @@ struct CacheKey {
     color_rgba: u32,
 }
 
+static CJK_BYTES: OnceLock<Option<&'static [u8]>> = OnceLock::new();
+
 fn load_cjk_font_bytes() -> Option<&'static [u8]> {
-    static CJK_BYTES: OnceLock<Option<&'static [u8]>> = OnceLock::new();
     *CJK_BYTES.get_or_init(|| {
         for path in CJK_FONT_PATHS {
             if let Ok(bytes) = std::fs::read(path) {
@@ -334,42 +335,47 @@ impl GlyphOutlines for FontMember {
     }
 }
 
-struct MathEngine {
-    font: CompositeFont<FontMember>,
-    has_cjk: bool,
+fn init_plain_engine() -> CompositeFont<FontMember> {
+    let primary = Shaper::from_static(NEW_CM_MATH, 0).expect("embedded NewCMMath-Regular.otf");
+    CompositeFont::new(vec![FontFace::new(FontMember::Primary(primary))], 0)
+        .expect("primary math font")
 }
 
-fn init_engine() -> MathEngine {
+fn init_cjk_engine() -> Option<CompositeFont<FontMember>> {
+    // 懒加载触发点：仅当公式包含 CJK 字符时才读取约 20MB 系统中文字体并缓存复用。
+    let cjk_bytes = load_cjk_font_bytes()?;
     let primary = Shaper::from_static(NEW_CM_MATH, 0).expect("embedded NewCMMath-Regular.otf");
-    if let Some(cjk_bytes) = load_cjk_font_bytes() {
-        let cjk_face = FontFace::new(FontMember::Cjk(CjkFace { data: cjk_bytes }))
-            .unicode_ranges(UnicodeRanges::new(CJK_RANGES.iter().cloned()))
-            .size_adjust(0.95);
-        let primary_face = FontFace::new(FontMember::Primary(primary));
-        let font = CompositeFont::new(vec![cjk_face, primary_face], 1)
-            .expect("composite math + CJK font");
-        MathEngine { font, has_cjk: true }
-    } else {
-        let font = CompositeFont::new(vec![FontFace::new(FontMember::Primary(primary))], 0)
-            .expect("primary math font");
-        MathEngine {
-            font,
-            has_cjk: false,
-        }
-    }
+    let cjk_face = FontFace::new(FontMember::Cjk(CjkFace { data: cjk_bytes }))
+        .unicode_ranges(UnicodeRanges::new(CJK_RANGES.iter().cloned()))
+        .size_adjust(0.95);
+    let primary_face = FontFace::new(FontMember::Primary(primary));
+    Some(
+        CompositeFont::new(vec![cjk_face, primary_face], 1)
+            .expect("composite math + CJK font"),
+    )
 }
 
 thread_local! {
-    static ENGINE: RefCell<Option<MathEngine>> = const { RefCell::new(None) };
+    static PLAIN_ENGINE: RefCell<Option<CompositeFont<FontMember>>> = const { RefCell::new(None) };
+    static CJK_ENGINE: RefCell<Option<Option<CompositeFont<FontMember>>>> = const { RefCell::new(None) };
     static FORMULA_CACHE: RefCell<HashMap<CacheKey, Option<RenderedFormula>>> = RefCell::new(HashMap::new());
 }
 
-fn with_engine<R>(f: impl FnOnce(&MathEngine) -> R) -> R {
-    ENGINE.with(|cell| {
-        let mut borrow = cell.borrow_mut();
-        let engine = borrow.get_or_insert_with(init_engine);
-        f(engine)
-    })
+fn with_engine<R>(need_cjk: bool, f: impl FnOnce(&CompositeFont<FontMember>) -> Option<R>) -> Option<R> {
+    if need_cjk {
+        CJK_ENGINE.with(|cell| {
+            let mut borrow = cell.borrow_mut();
+            let engine = borrow.get_or_insert_with(init_cjk_engine);
+            // 无系统 CJK 字体时绝不静默留空，直接返回 None 回退原文。
+            engine.as_ref().and_then(f)
+        })
+    } else {
+        PLAIN_ENGINE.with(|cell| {
+            let mut borrow = cell.borrow_mut();
+            let engine = borrow.get_or_insert_with(init_plain_engine);
+            f(engine)
+        })
+    }
 }
 
 fn contains_cjk(text: &str) -> bool {
@@ -418,11 +424,8 @@ pub fn render_math_svg(tex: &str, display: bool, body_size: f32, color: Hsla) ->
         return None;
     }
     let math_px = (body_size * MATH_FONT_RATIO).max(8.0);
-    with_engine(|engine| {
-        if !engine.has_cjk && contains_cjk(trimmed) {
-            // 无任何系统 CJK 字体时绝不静默留空，直接回退原文。
-            return None;
-        }
+    let need_cjk = contains_cjk(trimmed);
+    with_engine(need_cjk, |font| {
         let storage = Storage::new();
         let config = RenderConfig {
             display_mode: if display {
@@ -454,7 +457,7 @@ pub fn render_math_svg(tex: &str, display: bool, body_size: f32, color: Hsla) ->
             },
             ..Default::default()
         };
-        let typeset = formel::layout(&document, &engine.font, options);
+        let typeset = formel::layout(&document, font, options);
         let root_layout = typeset.layouts.get(&root_id)?;
         let margin = (DEFAULT_MARGIN_EM * math_px).max(0.5);
         let view = svg_renderer::view_box(root_layout, margin);
@@ -476,8 +479,8 @@ pub fn render_math_svg(tex: &str, display: bool, body_size: f32, color: Hsla) ->
         let raw_svg = svg_renderer::render_to_string_with(
             &document,
             &typeset.layouts,
-            &engine.font,
-            engine.font.units_per_em() as f32,
+            font,
+            font.units_per_em() as f32,
             flags,
             A11y::NONE,
         );
@@ -624,5 +627,25 @@ mod tests {
         let a = render_math("E=mc^2", false, 15.0, ink()).expect("cached 1");
         let b = render_math("E=mc^2", false, 15.0, ink()).expect("cached 2");
         assert!((a.width - b.width).abs() < 0.01 && (a.height - b.height).abs() < 0.01);
+    }
+
+    #[test]
+    fn non_cjk_formulas_do_not_trigger_cjk_font_lazy_load() {
+        let plain_ready = || super::PLAIN_ENGINE.with(|c| c.borrow().is_some());
+        let cjk_ready = || super::CJK_ENGINE.with(|c| c.borrow().is_some());
+
+        assert!(!plain_ready() && !cjk_ready());
+        assert!(render_math_svg("E=mc^2", false, 15.0, ink()).is_some());
+        assert!(render_math_svg(r"\frac{a}{b}+\sqrt{x^2+y^2}", false, 15.0, ink()).is_some());
+        assert!(render_math_svg(r"\int_0^\infty e^{-x^2}dx=\frac{\sqrt\pi}{2}", true, 15.0, ink()).is_some());
+
+        // 只渲染纯英文/符号公式后：纯 NewCM 引擎已就绪，CJK 回退引擎与系统字体均未被加载
+        assert!(plain_ready());
+        assert!(!cjk_ready());
+
+        // 首次遇到含中文公式时才懒加载 CJK 回退引擎并填充全局字节缓存
+        assert!(render_math_svg(r"\text{速度 } v=\frac{\Delta x}{\Delta t}", false, 15.0, ink()).is_some());
+        assert!(cjk_ready());
+        assert!(super::CJK_BYTES.get().is_some());
     }
 }
