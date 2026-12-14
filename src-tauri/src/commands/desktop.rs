@@ -166,21 +166,21 @@ pub const ENTRIES: &[CommandEntry] = &[
         access: Access::DesktopOnly,
         exec: ExecMode::Fast,
         max_body: MAX_BODY,
-        handler: dispatch_gateway_placeholder,
+        handler: dispatch_remote_gateway_status,
     },
     CommandEntry {
         name: "set_remote_gateway",
         access: Access::DesktopOnly,
         exec: ExecMode::Fast,
         max_body: MAX_BODY,
-        handler: dispatch_gateway_placeholder,
+        handler: dispatch_set_remote_gateway,
     },
     CommandEntry {
         name: "reset_remote_gateway_token",
         access: Access::DesktopOnly,
         exec: ExecMode::Fast,
         max_body: MAX_BODY,
-        handler: dispatch_gateway_placeholder,
+        handler: dispatch_reset_remote_gateway_token,
     },
 ];
 
@@ -587,8 +587,45 @@ fn dispatch_pick_folder(core: &Core, args: Value) -> Result<Value, DispatchError
     to_json(pick_folder(core, &a.title, a.start.as_deref()))
 }
 
-fn dispatch_gateway_placeholder(_core: &Core, _args: Value) -> Result<Value, DispatchError> {
-    Err(DispatchError::Failed("网关命令将于 S6 接入 Core".into()))
+pub fn remote_gateway_status(core: &Core) -> Result<crate::remote_gateway::GatewayStatus, String> {
+    let gateway = core.gateway.get().ok_or("远程网关尚未初始化")?;
+    Ok(gateway.status())
+}
+
+fn dispatch_remote_gateway_status(core: &Core, args: Value) -> Result<Value, DispatchError> {
+    let _: EmptyArgs = parse_args(args)?;
+    to_json(remote_gateway_status(core))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SetRemoteGatewayArgs {
+    enabled: bool,
+}
+
+pub fn set_remote_gateway(
+    core: &Core,
+    enabled: bool,
+) -> Result<crate::remote_gateway::GatewayStatus, String> {
+    let gateway = core.gateway.get().ok_or("远程网关尚未初始化")?;
+    gateway.set_enabled(enabled)
+}
+
+fn dispatch_set_remote_gateway(core: &Core, args: Value) -> Result<Value, DispatchError> {
+    let a: SetRemoteGatewayArgs = parse_args(args)?;
+    to_json(set_remote_gateway(core, a.enabled))
+}
+
+pub fn reset_remote_gateway_token(
+    core: &Core,
+) -> Result<crate::remote_gateway::GatewayStatus, String> {
+    let gateway = core.gateway.get().ok_or("远程网关尚未初始化")?;
+    gateway.reset_token()
+}
+
+fn dispatch_reset_remote_gateway_token(core: &Core, args: Value) -> Result<Value, DispatchError> {
+    let _: EmptyArgs = parse_args(args)?;
+    to_json(reset_remote_gateway_token(core))
 }
 
 #[cfg(test)]
@@ -708,14 +745,41 @@ mod tests {
 
         for cmd in [
             "remote_gateway_status",
-            "set_remote_gateway",
             "reset_remote_gateway_token",
         ] {
-            match dispatch(&core, Caller::Desktop, cmd, json!({})) {
-                Err(DispatchError::Failed(msg)) => assert!(msg.contains("S6"), "{cmd}: {msg}"),
+            match dispatch(&core, Caller::Desktop, cmd, Value::Null) {
+                Err(DispatchError::Failed(msg)) => assert!(msg.contains("尚未初始化"), "{cmd}: {msg}"),
                 other => panic!("unexpected result for {cmd}: {other:?}"),
             }
         }
+        assert!(matches!(
+            dispatch(&core, Caller::Desktop, "set_remote_gateway", json!({"enabled": false})),
+            Err(DispatchError::Failed(_))
+        ));
+
+        crate::remote_gateway::init(&core, crate::web_assets::EmptyAssets::new()).unwrap();
+
+        let status = dispatch(&core, Caller::Desktop, "remote_gateway_status", Value::Null).unwrap();
+        assert_eq!(status["enabled"], false);
+        assert_eq!(status["running"], false);
+
+        let toggled = dispatch(
+            &core,
+            Caller::Desktop,
+            "set_remote_gateway",
+            json!({"enabled": false}),
+        )
+        .unwrap();
+        assert_eq!(toggled["enabled"], false);
+
+        let reset = dispatch(
+            &core,
+            Caller::Desktop,
+            "reset_remote_gateway_token",
+            Value::Null,
+        )
+        .unwrap();
+        assert_eq!(reset["enabled"], false);
 
         let bg_id = dispatch(
             &core,

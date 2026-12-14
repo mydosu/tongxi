@@ -2,12 +2,12 @@
 
 mod folder_picker;
 mod quota;
-#[cfg_attr(not(test), allow(dead_code))] // S6 网关切入前，dispatch/ENTRIES 仅在单测中被调用
 mod commands;
 mod core;
 mod events;
 mod shell;
 mod tauri_shell;
+mod web_assets;
 mod project_inquiries;
 mod project_brain;
 mod brain_watch;
@@ -66,6 +66,7 @@ use store::{Agent, Conversation, ConversationDetail, Message, Store};
 use tauri::{Manager, State};
 
 pub(crate) struct AppState {
+    #[allow(dead_code)] // S5 清理双轨旧 app.manage 前保留兼容字段
     pub(crate) store: Arc<Mutex<Store>>,
     pub(crate) core: Arc<core::Core>,
 }
@@ -897,7 +898,9 @@ fn main() {
                     eprintln!("注册 HUD 快捷键失败（可能被占用）：{error}");
                 }
             }
-            remote_gateway::init(app.handle())?;
+            let gateway = remote_gateway::init(&core, tauri_shell::TauriAssets::new(app.handle().clone()))
+                .map_err(std::io::Error::other)?;
+            app.manage(gateway);
             {
                 let app = app.handle().clone();
                 std::thread::spawn(move || {
