@@ -461,6 +461,48 @@ pub fn compose_flat_bgra(
     compose_flat_bgra_with(picture, mode, veil, &style, width, height, sidebar_w, scale)
 }
 
+/// 弹窗遮罩专用：在面板磨砂之上叠加重度模糊（对应 theme.css `.modal::backdrop` 的 `blur(5px)` 叠加效果），
+/// 彻底消除底层锐利边缘并保留 100% 不透明背景供 `modal_shell` 铺满窗口（R4-A-3）。
+pub fn modal_veil(veil: &Veil) -> Veil {
+    Veil {
+        cover: veil.cover.max(0.24),
+        figure: veil.figure.max(0.14),
+        blur: (veil.blur + 18.0).max(28.0),
+        panel: veil.panel.max(0.32),
+    }
+}
+
+pub fn compose_modal_flat_bgra(
+    picture: Option<&RgbaImage>,
+    mode: &Mode,
+    veil: &Veil,
+    width: f32,
+    height: f32,
+    sidebar_w: f32,
+    scale: f32,
+) -> RgbaImage {
+    let style = active_style();
+    compose_modal_flat_bgra_with(picture, mode, veil, &style, width, height, sidebar_w, scale)
+}
+
+pub fn compose_modal_flat_bgra_with(
+    picture: Option<&RgbaImage>,
+    mode: &Mode,
+    veil: &Veil,
+    style: &BackdropStyle,
+    width: f32,
+    height: f32,
+    sidebar_w: f32,
+    scale: f32,
+) -> RgbaImage {
+    let eff_scale = scale.max(0.1);
+    let mv = modal_veil(veil);
+    let mut flat_img = compose_flat_bgra_with(picture, mode, &mv, style, width, height, sidebar_w, eff_scale);
+    // 再按 `.modal::backdrop` 叠加 5px 级全窗模糊，把侧栏/主区接缝也一起化开
+    flat_img = blur(&flat_img, (5.0 * eff_scale).max(5.0));
+    flat_img
+}
+
 pub fn compose_flat_bgra_with(
     picture: Option<&RgbaImage>,
     mode: &Mode,
@@ -773,5 +815,31 @@ mod tests {
         let bottom_right = img.get_pixel(162, 108);
         assert!(top_left[2] > top_left[0] && top_left[0] > top_left[1], "expected lavender tint at (20%,10%), got {top_left:?}");
         assert!(bottom_right[2] > bottom_right[1] && bottom_right[1] > bottom_right[0], "expected blue tint at (90%,90%), got {bottom_right:?}");
+    }
+
+    #[test]
+    fn modal_backdrop_veil_is_heavier_and_blurs_seam() {
+        let base = veil_at(50.0);
+        let mv = super::modal_veil(&base);
+        assert!(mv.blur >= base.blur + 18.0 && mv.blur >= 28.0);
+
+        let pic = RgbaImage::from_fn(64, 32, |x, _| {
+            if x < 32 { Rgba([220, 40, 20, 255]) } else { Rgba([20, 40, 220, 255]) }
+        });
+        let modal = super::compose_modal_flat_bgra_with(
+            Some(&pic),
+            &Mode::Cover,
+            &base,
+            &BackdropStyle::default(),
+            200.0,
+            100.0,
+            100.0,
+            1.0,
+        );
+        assert_eq!((modal.width(), modal.height()), (200, 100));
+        // 中缝两侧对比度因重度模糊应明显小于未糊原色差
+        let left = modal.get_pixel(95, 50);
+        let right = modal.get_pixel(105, 50);
+        assert!((left[0] as i32 - right[0] as i32).abs() < 120, "expected blurred seam, left={left:?} right={right:?}");
     }
 }
