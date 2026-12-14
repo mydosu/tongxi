@@ -438,6 +438,32 @@ impl Hub {
         let group_submit = group.to_string();
         let id_submit = id.clone();
         let input_submit = input.clone();
+        let group_attach = group.to_string();
+        let input_attach = input.clone();
+        let group_paste = group.to_string();
+        let input_paste = input.clone();
+        let hub_paste = cx.weak_entity();
+
+        let answer_textarea = Textarea::new(&input)
+            .appearance(false)
+            .min_h(px(26.))
+            .max_h(px(160.))
+            .on_paste(move |clipboard, window, cx| {
+                let Some(hub) = hub_paste.upgrade() else {
+                    return false;
+                };
+                let mut handled = false;
+                let _ = hub.update(cx, |this, cx| {
+                    handled = this.paste_clipboard_for_answer(
+                        group_paste.clone(),
+                        input_paste.clone(),
+                        clipboard,
+                        window,
+                        cx,
+                    );
+                });
+                handled
+            });
 
         let answer_row = div()
             .flex()
@@ -456,7 +482,7 @@ impl Hub {
                     .border_color(rgba(LINE))
                     .text_size(px(13.))
                     .text_color(rgb(0x444c66))
-                    .child(Textarea::new(&input).appearance(false).min_h(px(26.)).max_h(px(160.))),
+                    .child(answer_textarea),
             )
             .child(
                 div()
@@ -464,6 +490,20 @@ impl Hub {
                     .items_center()
                     .justify_end()
                     .gap(px(8.))
+                    .child(
+                        crate::attachments::attach_button(SharedString::from(format!("inq-attach-{id}")))
+                            .when(submitting, |d| d.opacity(0.55))
+                            .when(!submitting, |d| {
+                                d.on_click(cx.listener(move |this, _, window, cx| {
+                                    this.pick_answer_attachments(
+                                        group_attach.clone(),
+                                        input_attach.clone(),
+                                        window,
+                                        cx,
+                                    );
+                                }))
+                            }),
+                    )
                     .child(
                         text_button(SharedString::from(format!("inq-ignore-{id}")), "忽略")
                             .when(submitting, |d| d.opacity(0.55))

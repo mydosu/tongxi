@@ -99,15 +99,17 @@ impl Hub {
         if room.sending { return; }
         let (agent, chat) = (room.agent.clone(), room.chat.clone());
         let text = self.input.read(cx).value().trim().to_string();
-        if text.is_empty() { return; }
+        let staged = self.staged_for(&chat).to_vec();
+        if text.is_empty() && staged.is_empty() { return; }
         let base = base_agent(&agent).to_string();
         let runtime = self.runtimes.get(&base);
         let name = self.member_name(&agent);
         if runtime.map_or(true, |r| r.connection != "connected") { return self.toast(format!("请先连接{name}"), true, cx); }
         let live = data::runs_in(runtime, &chat).iter().any(|r| entry_busy(&r.record.status) && r.record.status != "cancelling");
-        if live { return self.steer_room(agent, chat, text, window, cx); }
+        if live { return self.steer_room(agent, chat, text, staged, window, cx); }
         if busy_in(runtime, &chat) { return self.toast(format!("{name} 正在私聊回复"), true, cx); }
-        let send = invoke::<RunRecord>(cx, format!("send_{}_message", harness_key(&agent)), json!({ "conversationId": chat, "messageId": uuid::Uuid::new_v4().to_string(), "content": text }));
+        let content = crate::attachments::compose_message(&staged, &text);
+        let send = invoke::<RunRecord>(cx, format!("send_{}_message", harness_key(&agent)), json!({ "conversationId": chat, "messageId": uuid::Uuid::new_v4().to_string(), "content": content }));
         if let Some(r) = self.room.as_mut() { r.sending = true; }
         cx.notify();
         cx.spawn_in(window, async move |this, cx| {
@@ -118,6 +120,7 @@ impl Hub {
                     Ok(_) => {
                         if this.input.read(cx).value().trim() == text { this.input.update(cx, |s, cx| s.set_value("", window, cx)); }
                         prefs::set(&format!("hub.draft.{chat}"), "");
+                        this.clear_sent_attachments(&chat, &staged);
                         this.reload_room(cx);
                     }
                     Err(e) => this.toast(e, true, cx),
@@ -128,17 +131,19 @@ impl Hub {
     }
 
     /// main.ts 的 steerReply：Codex、Claude 原生插话；其他成员先停下这次回复，等它真停了再当新消息发。
-    fn steer_room(&mut self, agent: String, chat: String, text: String, window: &mut Window, cx: &mut Context<Self>) {
+    fn steer_room(&mut self, agent: String, chat: String, text: String, staged: Vec<crate::attachments::StagedAttachment>, window: &mut Window, cx: &mut Context<Self>) {
         let base = base_agent(&agent).to_string();
         let name = self.member_name(&agent);
         if NATIVE_STEER.contains(&base.as_str()) {
-            let task = invoke::<Message>(cx, "steer_agent_message", json!({ "agentId": base, "conversationId": chat, "messageId": uuid::Uuid::new_v4().to_string(), "content": text }));
+            let content = crate::attachments::compose_message(&staged, &text);
+            let task = invoke::<Message>(cx, "steer_agent_message", json!({ "agentId": base, "conversationId": chat, "messageId": uuid::Uuid::new_v4().to_string(), "content": content }));
             cx.spawn_in(window, async move |this, cx| {
                 let result = task.await;
                 let _ = this.update_in(cx, |this, window, cx| match result {
                     Ok(_) => {
                         this.input.update(cx, |s, cx| s.set_value("", window, cx));
                         prefs::set(&format!("hub.draft.{chat}"), "");
+                        this.clear_sent_attachments(&chat, &staged);
                         this.toast(format!("已插话，{name} 会在下一步采纳"), false, cx);
                         this.reload_room(cx);
                     }
@@ -161,7 +166,7 @@ impl Hub {
     }
 
     /// 停止：主脑第一次点先写交接（brain_wrap_up），两分钟还没停或再点一次就直接停。
-    fn stop_room(&mut self, cx: &mut Context<Self>) {
+    pub fn stop_room(&mut self, cx: &mut Context<Self>) {
         let Some(room) = &self.room else { return };
         let (agent, chat) = (room.agent.clone(), room.chat.clone());
         let stop = invoke::<RuntimeSnapshot>(cx, format!("cancel_{}_run", harness_key(&agent)), json!({ "conversationId": chat }));
@@ -233,11 +238,24 @@ impl Hub {
         let hub = cx.weak_entity();
         let list = MessageScroller::new("transcript", self.scroller.clone(), move |ix, _, cx| entry(&entries[ix], &names, ix == 0, ix + 1 == total, btn_soft, &thumbs, &shared, &hub, cx))
             .with_jump_button_label("回到最新 ↓").flex_1().min_h_0();
+        let tray = crate::attachments::composer_tray(self, &chat, &self.thumbs, cx);
+        let hub_paste = cx.weak_entity();
+        let chat_paste = chat.clone();
+        let chat_attach = chat.clone();
+        let textarea = Textarea::new(&self.input).appearance(false).h(px(50.4)).on_paste(move |clipboard, _window, cx| {
+            let Some(hub) = hub_paste.upgrade() else { return false };
+            let mut handled = false;
+            let _ = hub.update(cx, |this, cx| {
+                handled = this.paste_clipboard_for_room(chat_paste.clone(), clipboard, cx);
+            });
+            handled
+        });
         let composer = div().flex_none().border_t_1().border_color(rgba(LINE)).px(px(24.)).pt(px(12.)).pb(px(14.)).flex().flex_col().gap(px(8.)).mx(px(-20.)).mt(px(6.))
-            .child(div().h(px(50.4)).text_size(px(14.)).line_height(px(25.2)).text_color(rgb(0x424f61)).child(Textarea::new(&self.input).appearance(false).h(px(50.4))))
+            .when_some(tray, |d, t| d.child(t))
+            .child(div().h(px(50.4)).text_size(px(14.)).line_height(px(25.2)).text_color(rgb(0x424f61)).child(textarea))
             .child(div().h(px(37.)).flex().items_center().gap(px(12.))
-                .child(div().id("attach").size(px(30.)).mr(px(2.)).rounded(px(8.)).flex().items_center().justify_center().text_size(px(14.)).text_color(rgb(0x6c6aa8)).cursor_pointer()
-                    .hover(|d| d.bg(rgba(0xffffffb3))).on_click(cx.listener(|this, _, _, cx| this.toast("添加附件新桌面版还没做", true, cx))).child("＋"))
+                .child(crate::attachments::attach_button("attach").mr(px(2.))
+                    .on_click(cx.listener(move |this, _, _, cx| this.pick_attachments_for_room(chat_attach.clone(), cx))))
                 .child(div().flex_1())
                 .child(primary_button("send", self.btn, if sending { "发送中…" } else { "发送" }, sending)
                     .on_click(cx.listener(|this, _, window, cx| this.send_room(window, cx)))

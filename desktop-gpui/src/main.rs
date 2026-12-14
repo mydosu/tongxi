@@ -5,12 +5,14 @@
 //!                       [--veil 0-100] [--open 会话id] [--scroll-to 条号] [--autoscroll] [--switch-test]
 #![windows_subsystem = "windows"]
 
+mod attachments;
 mod backdrop;
 mod brain_jobs;
 mod chat;
 mod data;
 mod dialogs;
 mod gpui_shell;
+mod hud;
 mod inquiries;
 mod md;
 mod member_panel;
@@ -26,6 +28,7 @@ mod team;
 mod text;
 mod theme_picker;
 mod transport;
+mod tray;
 mod types;
 mod ui;
 
@@ -262,6 +265,11 @@ pub struct Hub {
     pub shared: std::collections::HashSet<String>,
     /// 点过一次停止、正在写交接的主脑会话。
     pub wrapping: std::collections::HashSet<String>,
+    /// 按会话暂存的待发送附件与正在进行的附件保存计数。
+    pub pending_attachments: HashMap<String, Vec<attachments::StagedAttachment>>,
+    pub staging_attachments: HashMap<String, usize>,
+    pub hud_active: bool,
+    pub main_window: AnyWindowHandle,
     // ---- 界面 ----
     pub thumbs: Entity<Thumbs>,
     pub scroller: Entity<MessageScrollerState>,
@@ -317,6 +325,8 @@ impl Hub {
             team: None, chat: None, discussions_latest: None,
             screen: Screen::Chat, selected: prefs::get("hub.selected"), module: None, expanded: None, filter: Filter::All, booted: false, boot_error: None,
             toast: None, shared: Default::default(), wrapping: Default::default(),
+            pending_attachments: HashMap::new(), staging_attachments: HashMap::new(),
+            hud_active: false, main_window: gpui_kit::Window::window_handle(window),
             thumbs, scroller, input, search, sidebar_scroll: ScrollHandle::new(), sidebar_scrolled: false, faces: HashMap::new(),
             btn: hsla(248. / 360., 0.34, 0.64, 1.), btn_soft: hsla(0., 0., 1., 0.64), brand: ui::svg_image(BRAND).expect("brand.svg"),
             theme_id: "chenwu".into(), theme_veil: 50., picture: None, mode: Mode::Cover, veil: backdrop::veil_at(50.), backdrop: None,
@@ -549,6 +559,14 @@ impl Hub {
             let Ok(event) = serde_json::from_value::<types::DiscussionEvent>(payload.clone()) else { return };
             let _ = h.update(cx, |this, cx| this.adopt_discussion(event.discussion, cx));
         });
+        let h = hub.clone();
+        transport::listen(cx, "hud:active", move |payload, cx| {
+            let open = payload.as_bool().unwrap_or(false);
+            let _ = h.update(cx, |this, cx| {
+                this.hud_active = open;
+                cx.notify();
+            });
+        });
         // 断线重连：把各成员运行状态重新取一遍（onRemoteReconnect）。
         transport::listen(cx, transport::RECONNECTED, move |_, cx| {
             let _ = hub.update(cx, |_, cx| for (agent, key) in HARNESSES {
@@ -743,12 +761,15 @@ impl Render for Hub {
         let main = self.main_area(window, cx);
         let overlays = self.render_all_overlays(window, cx);
         let toast = self.toast.clone();
+        let hud_active = self.hud_active;
         div().size_full().relative().font_family(SANS).text_size(px(14.)).text_color(rgba(INK))
             .child(img(bg).absolute().top_0().left_0().w(vp.width).h(vp.height))
             .child(div().absolute().top_0().left_0().size_full().flex().child(self.sidebar(side_w, window, cx)).child(main))
             // 窗口按钮：和会话头同一行、贴主区右上角（HUD、最小化、最大化、退出）。
             .child(div().absolute().top(px(18.)).right(px(12.)).flex().gap(px(2.))
-                .child(window_button("hud", "▣").on_click(cx.listener(|this, _, _, cx| this.toast("HUD 模式新桌面版还没做", true, cx))))
+                .child(window_button("hud", "▣")
+                    .when(hud_active, |d| d.text_color(rgba(ui::ACCENT2)))
+                    .on_click(cx.listener(|this, _, _, cx| this.toggle_hud(cx))))
                 .child(window_button("min", "−").on_click(|_, window, _| window.minimize_window()))
                 .child(window_button("max", "□").on_click(|_, window, _| window.zoom_window()))
                 .child(window_button("close", "×").on_click(|_, _, cx| {
@@ -787,6 +808,422 @@ impl Hub {
             }
         }
         pages::chat(self, narrow, window, cx).into_any_element()
+    }
+
+    pub fn toggle_hud(&mut self, cx: &mut Context<Self>) {
+        let target = !self.hud_active;
+        let task = invoke::<bool>(cx, "set_hud_enabled", json!({ "enabled": target }));
+        cx.spawn(async move |this, cx| {
+            match task.await {
+                Ok(open) => {
+                    let _ = this.update(cx, |this, cx| {
+                        this.hud_active = open;
+                        cx.notify();
+                    });
+                }
+                Err(e) => {
+                    let _ = this.update(cx, |this, cx| this.toast(e, true, cx));
+                }
+            }
+        })
+        .detach();
+    }
+
+    pub fn hud_snapshot(&self) -> hud::HudSnapshot {
+        let mut switch_targets = Vec::new();
+        for conv in self.conversations.iter().filter(|c| !c.archived) {
+            let active_conv = self.selected.as_deref() == Some(conv.id.as_str());
+            if conv.kind == "group" {
+                let is_team = active_conv && self.module.as_deref() == Some("team");
+                switch_targets.push(hud::HudSwitchTarget {
+                    label: format!("{} · 团队", conv.title),
+                    conversation_id: conv.id.clone(),
+                    agent_id: Some("team".into()),
+                    active: is_team,
+                });
+                if let Some(rooms) = self.rooms_by_group.get(&conv.id) {
+                    for r in rooms {
+                        switch_targets.push(hud::HudSwitchTarget {
+                            label: format!("{} / {}", conv.title, r.name),
+                            conversation_id: conv.id.clone(),
+                            agent_id: Some(r.agent_id.clone()),
+                            active: active_conv && self.module.as_deref() == Some(r.agent_id.as_str()),
+                        });
+                    }
+                }
+            } else {
+                switch_targets.push(hud::HudSwitchTarget {
+                    label: conv.title.clone(),
+                    conversation_id: conv.id.clone(),
+                    agent_id: None,
+                    active: active_conv,
+                });
+            }
+        }
+
+        if let Some(room) = &self.room {
+            let runtime = self.runtimes.get(snapshot::base_agent(&room.agent));
+            let connected = runtime.is_some_and(|r| r.connection == "connected");
+            let busy = data::busy_in(runtime, &room.chat);
+            let name = self.member_name(&room.agent);
+            let total = room.entries.len();
+            let messages = room.entries[total.saturating_sub(12)..]
+                .iter()
+                .map(|e| hud::HudMessage {
+                    author: self.member_name(&e.author),
+                    time: data::hm(e.at).to_string(),
+                    text: if e.body.is_empty() && data::entry_busy(&e.status) {
+                        "正在等待原生输出…".into()
+                    } else {
+                        e.body.clone()
+                    },
+                    own: !e.agent && e.author == "user",
+                })
+                .collect();
+            return hud::HudSnapshot {
+                title: name.clone(),
+                status_line: if busy {
+                    format!("{name} 正在回复…")
+                } else if connected {
+                    format!("{name} 已连接 · 输入消息按 Enter 发送")
+                } else {
+                    format!("{name} 未连接")
+                },
+                connected,
+                busy,
+                attachment_room: Some(room.chat.clone()),
+                pending_attachments: self.staged_for(&room.chat).to_vec(),
+                messages,
+                switch_targets,
+            };
+        }
+
+        if let (Some(detail), Some(team)) = (&self.detail, &self.team) {
+            let brain = detail.project_agent_chats.iter().find(|c| c.agent_id.ends_with("-brain"));
+            let (connected, busy, brain_chat) = match brain {
+                Some(b) => {
+                    let rt = self.runtimes.get(snapshot::base_agent(&b.agent_id));
+                    (
+                        rt.is_some_and(|r| r.connection == "connected"),
+                        data::busy_in(rt, &b.conversation_id),
+                        Some(b.conversation_id.clone()),
+                    )
+                }
+                None => (false, false, None),
+            };
+            let total = team.items.len();
+            let messages = team.items[total.saturating_sub(12)..]
+                .iter()
+                .map(|item| match item {
+                    team::Item::Relay { at, relay, .. } => {
+                        let (author, text) = match relay {
+                            team::Relay::Handoff { to, text } => (format!("{} → {to}", self.leader), text.clone()),
+                            team::Relay::Return { who, task, state, .. } => (who.clone(), format!("任务 {task} · {state}")),
+                            team::Relay::Note { text } => ("同席".into(), text.clone()),
+                        };
+                        hud::HudMessage { author, time: data::hm(*at).to_string(), text, own: false }
+                    }
+                    team::Item::Message { at, own, author, body, .. } => hud::HudMessage {
+                        author: author.clone(),
+                        time: data::hm(*at).to_string(),
+                        text: body.clone(),
+                        own: *own,
+                    },
+                })
+                .collect();
+            return hud::HudSnapshot {
+                title: format!("{} · 团队", detail.conversation.title),
+                status_line: if busy {
+                    format!("{} 正在处理…", self.leader)
+                } else {
+                    "团队对话 · 发消息给主脑".into()
+                },
+                connected,
+                busy,
+                attachment_room: brain_chat.clone(),
+                pending_attachments: brain_chat.as_deref().map(|r| self.staged_for(r).to_vec()).unwrap_or_default(),
+                messages,
+                switch_targets,
+            };
+        }
+
+        if let (Some(detail), Some(chat)) = (&self.detail, &self.chat) {
+            let direct = detail.conversation.kind == "direct";
+            let agent = if direct {
+                detail.conversation.members.first().cloned().unwrap_or_default()
+            } else {
+                String::new()
+            };
+            let runtime = (!agent.is_empty()).then(|| self.runtimes.get(snapshot::base_agent(&agent))).flatten();
+            let connected = if direct {
+                runtime.is_some_and(|r| r.connection == "connected")
+            } else {
+                chat.participants.len() >= 2
+                    && chat.participants.iter().all(|id| {
+                        self.runtimes.get(snapshot::base_agent(id)).is_some_and(|r| r.connection == "connected")
+                    })
+            };
+            let busy = if direct {
+                data::busy_in(runtime, &chat.conversation)
+            } else {
+                chat.discussion.as_ref().is_some_and(|d| matches!(d.status.as_str(), "running" | "cancelling"))
+            };
+            let total = chat.entries.len();
+            let messages = chat.entries[total.saturating_sub(12)..]
+                .iter()
+                .map(|e| hud::HudMessage {
+                    author: self.member_name(&e.author),
+                    time: data::hm(e.at).to_string(),
+                    text: if e.body.is_empty() && data::entry_busy(&e.status) {
+                        "正在等待回复…".into()
+                    } else {
+                        e.body.clone()
+                    },
+                    own: !e.agent && e.author == "user",
+                })
+                .collect();
+            return hud::HudSnapshot {
+                title: detail.conversation.title.clone(),
+                status_line: if busy {
+                    "正在等待回复…".into()
+                } else if connected {
+                    "已连接 · 输入消息按 Enter 发送".into()
+                } else {
+                    "未连接 · 返回主窗口连接后发送".into()
+                },
+                connected,
+                busy,
+                attachment_room: Some(chat.conversation.clone()),
+                pending_attachments: self.staged_for(&chat.conversation).to_vec(),
+                messages,
+                switch_targets,
+            };
+        }
+
+        hud::HudSnapshot {
+            title: "同席 HUD".into(),
+            status_line: self
+                .boot_error
+                .clone()
+                .unwrap_or_else(|| "同席工作空间已就绪（暂无打开的会话）".into()),
+            connected: false,
+            busy: false,
+            attachment_room: None,
+            pending_attachments: Vec::new(),
+            messages: Vec::new(),
+            switch_targets,
+        }
+    }
+
+    pub fn send_from_hud(&mut self, text: String, cx: &mut Context<Self>) -> Result<(), String> {
+        let trimmed = text.trim().to_string();
+        if let Some(room) = &self.room {
+            let (agent, chat, sending) = (room.agent.clone(), room.chat.clone(), room.sending);
+            if sending {
+                return Err("正在发送中…".into());
+            }
+            let staged = self.staged_for(&chat).to_vec();
+            if trimmed.is_empty() && staged.is_empty() {
+                return Ok(());
+            }
+            let base = snapshot::base_agent(&agent).to_string();
+            let runtime = self.runtimes.get(&base);
+            if runtime.map_or(true, |r| r.connection != "connected") {
+                return Err(format!("请先连接{}", self.member_name(&agent)));
+            }
+            if data::busy_in(runtime, &chat) {
+                return Err(format!("{} 正在回复，请稍候或先停止", self.member_name(&agent)));
+            }
+            let content = attachments::compose_message(&staged, &trimmed);
+            let task = invoke::<RunRecord>(
+                cx,
+                format!("send_{}_message", harness_key(&agent)),
+                json!({ "conversationId": chat, "messageId": uuid::Uuid::new_v4().to_string(), "content": content }),
+            );
+            if let Some(r) = self.room.as_mut() {
+                r.sending = true;
+            }
+            cx.notify();
+            cx.spawn(async move |this, cx| {
+                let res = task.await;
+                let _ = this.update(cx, |this, cx| {
+                    if let Some(r) = this.room.as_mut() {
+                        r.sending = false;
+                    }
+                    match res {
+                        Ok(_) => {
+                            this.clear_sent_attachments(&chat, &staged);
+                            this.reload_room(cx);
+                        }
+                        Err(e) => this.toast(e, true, cx),
+                    }
+                    cx.notify();
+                });
+            })
+            .detach();
+            return Ok(());
+        }
+
+        if let (Some(detail), Some(team)) = (self.detail.clone(), self.team.as_ref()) {
+            if team.sending || detail.conversation.archived {
+                return Err("当前无法发送".into());
+            }
+            let brain = detail
+                .project_agent_chats
+                .iter()
+                .find(|c| c.agent_id.ends_with("-brain"))
+                .cloned()
+                .ok_or_else(|| format!("项目里还没有能当{}的成员", self.leader))?;
+            let agent = snapshot::base_agent(&brain.agent_id).to_string();
+            let chat = brain.conversation_id.clone();
+            let staged = self.staged_for(&chat).to_vec();
+            if trimmed.is_empty() && staged.is_empty() {
+                return Ok(());
+            }
+            if self.runtimes.get(&agent).map_or(true, |r| r.connection != "connected") {
+                return Err(format!("请先连接{}", self.global_name(&agent)));
+            }
+            let content = attachments::compose_message(&staged, &trimmed);
+            let task = invoke::<serde_json::Value>(
+                cx,
+                format!("send_{}_message", harness_key(&agent)),
+                json!({ "conversationId": chat, "messageId": uuid::Uuid::new_v4().to_string(), "content": content }),
+            );
+            if let Some(t) = self.team.as_mut() {
+                t.sending = true;
+            }
+            cx.notify();
+            cx.spawn(async move |this, cx| {
+                let res = task.await;
+                let _ = this.update(cx, |this, cx| {
+                    if let Some(t) = this.team.as_mut() {
+                        t.sending = false;
+                    }
+                    match res {
+                        Ok(_) => {
+                            this.clear_sent_attachments(&chat, &staged);
+                            this.reload_detail(cx);
+                        }
+                        Err(e) => this.toast(e, true, cx),
+                    }
+                    cx.notify();
+                });
+            })
+            .detach();
+            return Ok(());
+        }
+
+        if let (Some(detail), Some(chat)) = (self.detail.clone(), self.chat.clone()) {
+            if chat.sending || detail.conversation.archived {
+                return Err("当前会话已归档或正在发送".into());
+            }
+            let room = detail.conversation.id.clone();
+            let staged = self.staged_for(&room).to_vec();
+            if trimmed.is_empty() && staged.is_empty() {
+                return Ok(());
+            }
+            let content = attachments::compose_message(&staged, &trimmed);
+            if detail.conversation.kind == "direct" {
+                let agent = detail.conversation.members.first().cloned().unwrap_or_default();
+                let base = snapshot::base_agent(&agent).to_string();
+                if self.runtimes.get(&base).map_or(true, |r| r.connection != "connected") {
+                    return Err(format!("请先连接{}", self.member_name(&agent)));
+                }
+                let task = invoke::<RunRecord>(
+                    cx,
+                    format!("send_{}_message", harness_key(&agent)),
+                    json!({ "conversationId": room, "messageId": uuid::Uuid::new_v4().to_string(), "content": content }),
+                );
+                if let Some(c) = self.chat.as_mut() {
+                    c.sending = true;
+                }
+                cx.notify();
+                cx.spawn(async move |this, cx| {
+                    let res = task.await;
+                    let _ = this.update(cx, |this, cx| {
+                        if let Some(c) = this.chat.as_mut() {
+                            c.sending = false;
+                        }
+                        match res {
+                            Ok(_) => {
+                                this.clear_sent_attachments(&room, &staged);
+                                this.reload_detail(cx);
+                            }
+                            Err(e) => this.toast(e, true, cx),
+                        }
+                        cx.notify();
+                    });
+                })
+                .detach();
+            } else {
+                let task = invoke::<Discussion>(
+                    cx,
+                    "start_discussion",
+                    json!({
+                        "conversationId": room,
+                        "messageId": uuid::Uuid::new_v4().to_string(),
+                        "content": content,
+                        "participants": chat.participants,
+                        "rounds": chat.rounds
+                    }),
+                );
+                if let Some(c) = self.chat.as_mut() {
+                    c.sending = true;
+                }
+                cx.notify();
+                cx.spawn(async move |this, cx| {
+                    let res = task.await;
+                    let _ = this.update(cx, |this, cx| {
+                        if let Some(c) = this.chat.as_mut() {
+                            c.sending = false;
+                        }
+                        match res {
+                            Ok(job) => {
+                                this.clear_sent_attachments(&room, &staged);
+                                this.adopt_discussion(job, cx);
+                                this.reload_detail(cx);
+                            }
+                            Err(e) => this.toast(e, true, cx),
+                        }
+                        cx.notify();
+                    });
+                })
+                .detach();
+            }
+            return Ok(());
+        }
+
+        Err("请先在主窗口选择一个会话".into())
+    }
+
+    pub fn stop_from_hud(&mut self, cx: &mut Context<Self>) {
+        if self.room.is_some() {
+            self.stop_room(cx);
+        } else if let Some(detail) = &self.detail {
+            if self.team.is_some() {
+                if let Some(brain) = detail.project_agent_chats.iter().find(|c| c.agent_id.ends_with("-brain")).cloned() {
+                    self.stop_team(brain.agent_id, brain.conversation_id, cx);
+                }
+            } else if self.chat.is_some() {
+                self.stop_chat(cx);
+            }
+        }
+    }
+
+    pub fn switch_from_hud(&mut self, conv_id: String, agent: Option<String>, cx: &mut Context<Self>) {
+        let main_win = self.main_window;
+        cx.spawn(async move |_, cx| {
+            let _ = main_win.update(cx, |root, window, cx| {
+                let Ok(hub) = root.downcast::<Hub>() else {
+                    return;
+                };
+                hub.update(cx, |this, cx| match agent {
+                    Some(module) => this.select_module(conv_id, module, window, cx),
+                    None => this.select_conversation(conv_id, window, cx),
+                });
+            });
+        })
+        .detach();
     }
 }
 
@@ -870,10 +1307,20 @@ fn main() {
     let cleanup = in_process.clone();
     gpui_kit::application().with_assets(ui::Assets).run(move |cx| {
         gpui_kit::init(cx);
+        let tray_guard: Rc<std::cell::RefCell<Option<tray::TrayRuntime>>> =
+            Rc::new(std::cell::RefCell::new(None));
         let main_win_cell = if let Some(host) = in_process.clone() {
             let cell = host.shell.install_ui_channel(cx);
             cx.set_global(host.clone());
+            *tray_guard.borrow_mut() = tray::install(
+                true,
+                Arc::clone(&host.core),
+                Arc::clone(&host.shell),
+                cx,
+            );
+            let tray_on_quit = Rc::clone(&tray_guard);
             cx.on_app_quit(move |_| {
+                drop(tray_on_quit.borrow_mut().take());
                 host.core.shutdown();
                 host.shell.release_instance_lock();
                 async {}
@@ -898,7 +1345,8 @@ fn main() {
             ..Default::default()
         };
         gpui_kit::open_window(options, cx, move |window, cx| {
-            if let Some(host) = cx.try_global::<InProcessHost>() {
+            let host_copy = cx.try_global::<InProcessHost>().cloned();
+            if let Some(host) = &host_copy {
                 host.shell.set_main_hwnd(extract_win32_hwnd(window));
                 if let Some(cell) = &main_win_cell {
                     cell.set(Some(gpui_kit::Window::window_handle(window)));
@@ -914,7 +1362,11 @@ fn main() {
                     }
                 });
             }
-            cx.new(|cx| Hub::new(&args, started, window, cx))
+            let hub = cx.new(|cx| Hub::new(&args, started, window, cx));
+            if let Some(host) = host_copy {
+                hud::install(host.core, host.shell, hub.downgrade(), cx);
+            }
+            hub
         })
         .detach();
         cx.on_window_closed(|cx, _| { if cx.windows().is_empty() { cx.quit(); } }).detach();

@@ -183,6 +183,10 @@ pub fn install(backend: Arc<dyn Backend>, cx: &mut App) {
 
 pub fn describe(cx: &App) -> String { cx.global::<Client>().backend.describe() }
 
+pub fn supports_desktop_only(cx: &App) -> bool {
+    cx.global::<Client>().backend.supports_desktop_only()
+}
+
 /// 调一个后端命令，结果反序列化成 T。在后台线程跑，页面拿 Task 去 await。
 pub fn invoke<T: DeserializeOwned + Send + 'static>(cx: &App, cmd: impl Into<String>, args: Value) -> Task<Result<T>> {
     let (backend, cmd) = (cx.global::<Client>().backend.clone(), cmd.into());

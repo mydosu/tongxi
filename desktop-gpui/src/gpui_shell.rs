@@ -89,12 +89,10 @@ impl GpuiShell {
         main_window
     }
 
-    #[allow(dead_code)] // 供 #16 托盘/快捷键接入步骤设置实时注册状态
     pub fn set_hud_shortcut_registered(&self, registered: bool) {
         self.hud_shortcut_registered.store(registered, Ordering::SeqCst);
     }
 
-    #[allow(dead_code)] // 供 #16 HUD 窗口接入步骤注册实际开关/定位回调
     pub fn set_hud_hooks(
         &self,
         set_enabled: impl Fn(bool) -> Result<bool, String> + Send + Sync + 'static,
@@ -131,6 +129,15 @@ impl GpuiShell {
         }
         if let Some(tx) = self.ui_tx.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
             let _ = tx.unbounded_send(ShellCommand::FocusMain);
+        }
+    }
+
+    /// 打开 HUD 时收起主窗口（保留状态不销毁，关 HUD 时再唤回）。
+    pub fn hide_main_window(&self) {
+        let hwnd = self.hwnd.load(Ordering::SeqCst);
+        #[cfg(windows)]
+        if hwnd != 0 {
+            hide_hwnd(hwnd);
         }
     }
 
@@ -341,6 +348,17 @@ fn focus_hwnd(hwnd: isize) {
             ShowWindow(hwnd, SW_SHOW);
         }
         SetForegroundWindow(hwnd);
+    }
+}
+
+#[cfg(windows)]
+fn hide_hwnd(hwnd: isize) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{IsWindow, ShowWindow, SW_HIDE};
+    unsafe {
+        let hwnd = hwnd as *mut _;
+        if IsWindow(hwnd) != 0 {
+            ShowWindow(hwnd, SW_HIDE);
+        }
     }
 }
 

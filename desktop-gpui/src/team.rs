@@ -167,7 +167,6 @@ impl Hub {
         let Some(team) = self.team.as_ref() else { return };
         if team.sending || detail.conversation.archived { return; }
         let text = self.input.read(cx).value().trim().to_string();
-        if text.is_empty() { return; }
         let group = detail.conversation.id.clone();
         let Some(brain) = detail.project_agent_chats.iter().find(|c| c.agent_id.ends_with("-brain")).cloned() else {
             let leader = self.leader.clone();
@@ -176,6 +175,8 @@ impl Hub {
         let seat = brain.agent_id.clone();
         let agent = base_agent(&seat).to_string();
         let chat = brain.conversation_id.clone();
+        let staged = self.staged_for(&chat).to_vec();
+        if text.is_empty() && staged.is_empty() { return; }
         let runtime = self.runtimes.get(&agent).cloned();
         if runtime.as_ref().map_or(true, |r| r.connection != "connected") {
             let name = self.global_name(&agent);
@@ -197,12 +198,13 @@ impl Hub {
             }).detach();
             return;
         }
+        let content = crate::attachments::compose_message(&staged, &text);
         let task = if live {
             invoke::<serde_json::Value>(cx, "steer_agent_message",
-                json!({ "agentId": agent, "conversationId": chat, "messageId": message_id, "content": text }))
+                json!({ "agentId": agent, "conversationId": chat, "messageId": message_id, "content": content }))
         } else {
             invoke::<serde_json::Value>(cx, format!("send_{}_message", harness_key(&agent)),
-                json!({ "conversationId": chat, "messageId": message_id, "content": text }))
+                json!({ "conversationId": chat, "messageId": message_id, "content": content }))
         };
         if let Some(t) = self.team.as_mut() { t.sending = true; }
         cx.notify();
@@ -214,6 +216,7 @@ impl Hub {
                     Ok(_) => {
                         if this.input.read(cx).value().trim() == text { this.input.update(cx, |s, cx| s.set_value("", window, cx)); }
                         prefs::set(&format!("hub.draft.{group}"), "");
+                        this.clear_sent_attachments(&chat, &staged);
                         this.reload_detail(cx);
                         this.select_module(group.clone(), seat.clone(), window, cx);
                     }
@@ -379,14 +382,32 @@ pub fn page(hub: &mut Hub, narrow: bool, window: &mut Window, cx: &mut Context<H
     let save = secondary_button("team-save", "保存草稿", !conversation.archived)
         .on_click(cx.listener(|this, _, window, cx| this.save_team_draft(window, cx)));
     let leader_hint = leader.clone();
-    let attach = div().id("team-attach").size(px(30.)).rounded(px(8.)).flex().items_center().justify_center().text_size(px(14.))
-        .text_color(rgb(0x6c6aa8)).cursor_pointer().hover(|d| d.bg(rgba(0xffffffb3)))
-        .on_click(cx.listener(move |this, _, _, cx| this.toast(format!("附件请到{leader_hint}会话里发"), true, cx))).child("＋");
+    let brain_room = brain.as_ref().map(|b| b.conversation_id.clone());
+    let tray = brain_room.as_deref().and_then(|r| crate::attachments::composer_tray(hub, r, &hub.thumbs, cx));
+    let hub_paste = cx.weak_entity();
+    let brain_room_paste = brain_room.clone();
+    let brain_room_attach = brain_room.clone();
+    let textarea = Textarea::new(&hub.input).appearance(false).h(px(28.5)).when_some(brain_room_paste, |ta, room| {
+        ta.on_paste(move |clipboard, _window, cx| {
+            let Some(hub) = hub_paste.upgrade() else { return false };
+            let mut handled = false;
+            let _ = hub.update(cx, |this, cx| {
+                handled = this.paste_clipboard_for_room(room.clone(), clipboard, cx);
+            });
+            handled
+        })
+    });
+    let attach = crate::attachments::attach_button("team-attach")
+        .on_click(cx.listener(move |this, _, _, cx| match &brain_room_attach {
+            Some(room) => this.pick_attachments_for_room(room.clone(), cx),
+            None => this.toast(format!("项目里还没有能当{leader_hint}的成员"), true, cx),
+        }));
     let side = if narrow { 25. } else { 20. };
     let composer = div().flex_none().border_t_1().border_color(rgba(LINE)).mx(px(-side)).mb(px(-14.)).mt(px(6.))
         .px(px(24.)).pt(px(12.)).pb(px(14.)).flex().flex_col().gap(px(6.))
+        .when_some(tray, |d, t| d.child(t))
         .child(div().h(px(28.5)).mb(px(8.)).mt(px(2.)).text_size(px(14.)).line_height(px(24.5)).text_color(rgb(0x3f444c))
-            .child(Textarea::new(&hub.input).appearance(false).h(px(28.5))))
+            .child(textarea))
         .child(div().flex().items_center().gap(px(8.)).h(px(38.)).child(div().flex_1())
             .child(div().flex().items_center().gap(px(6.)).child(attach).when_some(stop, |d, b| d.child(b)).child(save).child(send)));
 
