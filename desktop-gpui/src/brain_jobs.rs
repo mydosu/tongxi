@@ -2,7 +2,9 @@
 //! 覆盖状态条、计划流程图、待机、项目往来、用量、项目总账、计划与任务书、进行中/排队中任务卡、已结束任务列表。
 
 use std::{
+    cell::RefCell,
     collections::{HashMap, HashSet},
+    rc::Rc,
     time::Duration,
 };
 
@@ -14,9 +16,11 @@ use crate::{
     data,
     inquiries::ld,
     md,
+    motion::{MotionController, PULSE_MEMBER_MS},
     plan_graph::PlanGraphState,
     prefs,
     snapshot::base_agent,
+    text::{Kind as TextKind, Paragraph, Span},
     transport::invoke,
     types::{BrainJob, BrainOverview, BrainWatch, JobUsage, LedgerRow, PlanDoc, ProjectRequest, UsageSum},
     ui::{self, header_button, page_header, text_button, title_block, ACCENT2, INK},
@@ -36,7 +40,10 @@ pub struct BrainJobsState {
     pub busy_actions: HashSet<String>,
     pub plan: PlanGraphState,
     pub scroll: ScrollHandle,
+    pub text_scrolls: HashMap<String, ScrollHandle>,
+    pub pending_jump: Rc<RefCell<Option<String>>>,
     pub flash_job: Option<String>,
+    pub last_stamp: String,
     pub debounce_seq: u64,
     pub poll_started: bool,
 }
@@ -56,7 +63,10 @@ impl Default for BrainJobsState {
             busy_actions: HashSet::new(),
             plan: PlanGraphState::default(),
             scroll: ScrollHandle::new(),
+            text_scrolls: HashMap::new(),
+            pending_jump: Rc::new(RefCell::new(None)),
             flash_job: None,
+            last_stamp: String::new(),
             debounce_seq: 0,
             poll_started: false,
         }
@@ -68,17 +78,80 @@ impl BrainJobsState {
         self.open_folds.contains(key)
     }
 
+    pub fn is_rm_armed(&self, kind: &str, ids: &[String]) -> bool {
+        self.armed.contains(&format!("rm:{kind}:{}", ids.join(",")))
+    }
+
+    pub fn persist_open_sections(&self) {
+        let mut saved: Vec<&String> = self.open_folds.iter().filter(|k| k.starts_with("section|")).collect();
+        saved.sort();
+        if let Ok(json) = serde_json::to_string(&saved) {
+            prefs::set(OPEN_BLOCKS_KEY, &json);
+        }
+    }
+
+    pub fn open_fold_persist(&mut self, key: &str) {
+        self.open_folds.insert(key.to_string());
+        if key.starts_with("section|") {
+            self.persist_open_sections();
+        }
+    }
+
     pub fn toggle_fold(&mut self, key: &str) {
         if !self.open_folds.remove(key) {
             self.open_folds.insert(key.to_string());
         }
         if key.starts_with("section|") {
-            let saved: Vec<&String> = self.open_folds.iter().filter(|k| k.starts_with("section|")).collect();
-            if let Ok(json) = serde_json::to_string(&saved) {
-                prefs::set(OPEN_BLOCKS_KEY, &json);
-            }
+            self.persist_open_sections();
         }
     }
+}
+
+pub fn center_scroll_y(item_top: f32, item_height: f32, viewport_height: f32, max_scroll: f32) -> f32 {
+    (item_top + item_height * 0.5 - viewport_height * 0.5).clamp(0.0, max_scroll.max(0.0))
+}
+
+pub fn brain_jobs_stamp(ov: &BrainOverview, brain_busy: bool, now_ms: i64) -> String {
+    let has_active_watch = ov.watches.iter().any(|w| w.status == "active");
+    let has_live_job = ov.jobs.iter().any(job_live);
+    let minute_bucket = if has_live_job || has_active_watch {
+        now_ms.div_euclid(60_000)
+    } else {
+        0
+    };
+    let payload = serde_json::to_string(ov).unwrap_or_default();
+    format!("{brain_busy}|{minute_bucket}|{payload}")
+}
+
+pub fn prune_armed(armed: &mut HashSet<String>, ov: &BrainOverview) {
+    let live_jobs: HashSet<&str> = ov.jobs.iter().filter(|j| job_live(j)).map(|j| j.id.as_str()).collect();
+    let all_jobs: HashSet<&str> = ov.jobs.iter().map(|j| j.id.as_str()).collect();
+    let watches: HashSet<&str> = ov.watches.iter().map(|w| w.id.as_str()).collect();
+    let plans: HashSet<&str> = ov.plans.iter().map(|p| p.file.as_str()).collect();
+    let reqs: HashSet<&str> = ov.requests.iter().map(|r| r.id.as_str()).collect();
+    armed.retain(|key| {
+        if let Some(id) = key.strip_prefix("stop:") {
+            live_jobs.contains(id)
+        } else if let Some(id) = key.strip_prefix("cancel:") {
+            reqs.contains(id)
+        } else if let Some(rest) = key.strip_prefix("watch:") {
+            rest.split_once(':').is_some_and(|(_, id)| watches.contains(id))
+        } else if let Some(rest) = key.strip_prefix("rm:") {
+            let Some((kind, ids)) = rest.split_once(':') else {
+                return false;
+            };
+            !ids.is_empty()
+                && ids.split(',').all(|id| match kind {
+                    "jobs" => all_jobs.contains(id),
+                    "watches" => watches.contains(id),
+                    "docs" => plans.contains(id),
+                    "requests" => reqs.contains(id),
+                    _ => false,
+                })
+        } else {
+            false
+        }
+    });
 }
 
 pub fn job_live(job: &BrainJob) -> bool {
@@ -120,7 +193,7 @@ pub fn when(at_ms: i64) -> String {
     chrono::Local
         .timestamp_millis_opt(at_ms)
         .single()
-        .map(|t| t.format("%-m/%-d %H:%M").to_string())
+        .map(|t| t.format("%-m月%-d日 %H:%M").to_string())
         .unwrap_or_default()
 }
 
@@ -215,7 +288,15 @@ pub fn parse_plan_doc_steps(text: &str) -> (usize, usize, String) {
         let indent_len = line.len() - line.trim_start().len();
         let trimmed = &line[indent_len..];
         let mut replaced = None;
-        if let Some(rest) = trimmed.strip_prefix("- ").or_else(|| trimmed.strip_prefix("* ")).or_else(|| trimmed.strip_prefix("+ ")) {
+        let bullet_rest = trimmed
+            .strip_prefix('-')
+            .or_else(|| trimmed.strip_prefix('*'))
+            .or_else(|| trimmed.strip_prefix('+'))
+            .and_then(|after| {
+                let rest = after.trim_start();
+                (rest.len() < after.len()).then_some(rest)
+            });
+        if let Some(rest) = bullet_rest {
             if let Some(mark) = check_mark(rest) {
                 total += 1;
                 if mark != ' ' { done += 1; }
@@ -224,13 +305,17 @@ pub fn parse_plan_doc_steps(text: &str) -> (usize, usize, String) {
             }
         } else {
             let digits = trimmed.chars().take_while(|c| c.is_ascii_digit()).count();
-            if digits > 0 && trimmed[digits..].starts_with(". ") {
-                let rest = &trimmed[digits + 2..];
-                if let Some(mark) = check_mark(rest) {
-                    total += 1;
-                    if mark != ' ' { done += 1; }
-                    let sym = if mark == ' ' { '☐' } else { '☑' };
-                    replaced = Some(format!("{}{} {sym}{}", &line[..indent_len], &trimmed[..digits + 1], &rest[3..]));
+            if digits > 0 {
+                if let Some(after_dot) = trimmed[digits..].strip_prefix('.') {
+                    let rest = after_dot.trim_start();
+                    if rest.len() < after_dot.len() {
+                        if let Some(mark) = check_mark(rest) {
+                            total += 1;
+                            if mark != ' ' { done += 1; }
+                            let sym = if mark == ' ' { '☐' } else { '☑' };
+                            replaced = Some(format!("{}{} {sym}{}", &line[..indent_len], &trimmed[..digits + 1], &rest[3..]));
+                        }
+                    }
                 }
             }
         }
@@ -261,6 +346,7 @@ fn state_pill(label: &str, fg: u32, bg: u32) -> Div {
 }
 
 pub fn section_block(
+    motion: &MotionController,
     key: &'static str,
     title: &'static str,
     glance: String,
@@ -269,6 +355,7 @@ pub fn section_block(
     cx: &mut Context<Hub>,
 ) -> AnyElement {
     let key_owned = key.to_string();
+    let grp = SharedString::from(format!("sec-grp-{key}"));
     div()
         .rounded(px(12.))
         .bg(rgba(0xffffff47))
@@ -279,20 +366,33 @@ pub fn section_block(
         .child(
             div()
                 .id(SharedString::from(format!("fold-{key}")))
+                .group(grp.clone())
                 .flex()
                 .items_center()
                 .gap(px(10.))
                 .cursor_pointer()
-                .hover(|d| d.text_color(rgba(ACCENT2)))
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.brain_jobs.toggle_fold(&key_owned);
+                    if this.brain_jobs.is_open(&key_owned) {
+                        this.motion.open_fold(&key_owned);
+                    } else {
+                        this.motion.close_fold(&key_owned);
+                    }
                     cx.notify();
                 }))
                 .child(div().text_size(px(12.5)).text_color(rgb(0x7f86a3)).child(if open { "▾" } else { "▸" }))
-                .child(div().flex_none().text_size(px(13.5)).font_weight(FontWeight::SEMIBOLD).text_color(rgba(INK)).child(title))
+                .child(
+                    div()
+                        .flex_none()
+                        .text_size(px(13.5))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgba(INK))
+                        .group_hover(grp, |d| d.text_color(rgba(ACCENT2)))
+                        .child(title),
+                )
                 .child(div().ml_auto().min_w_0().truncate().text_size(px(11.5)).text_color(rgb(0x7f86a3)).child(glance)),
         )
-        .when(open, |d| d.child(body))
+        .when(open, |d| d.child(motion.apply_fold_in(key, div().child(body))))
         .into_any_element()
 }
 
@@ -336,6 +436,9 @@ impl Hub {
             self.brain_jobs.overview = None;
             self.brain_jobs.load_error = None;
             self.brain_jobs.loading = true;
+            self.brain_jobs.last_stamp.clear();
+            self.brain_jobs.text_scrolls.clear();
+            *self.brain_jobs.pending_jump.borrow_mut() = None;
             self.brain_jobs.armed.clear();
             self.brain_jobs.plan.filter.clear();
             self.brain_jobs.plan.pick = None;
@@ -357,6 +460,19 @@ impl Hub {
                         if this.selected.as_deref() == Some(&group_id) {
                             this.brain_jobs.group = group_id;
                             this.brain_jobs.loading = false;
+                            prune_armed(&mut this.brain_jobs.armed, &overview);
+                            let brain_busy = overview
+                                .chat
+                                .as_deref()
+                                .is_some_and(|c| data::busy_in(this.runtimes.get(base_agent(&overview.seat)), c));
+                            let stamp = brain_jobs_stamp(&overview, brain_busy, chrono::Local::now().timestamp_millis());
+                            let unchanged = this.brain_jobs.overview.is_some()
+                                && this.brain_jobs.load_error.is_none()
+                                && this.brain_jobs.last_stamp == stamp;
+                            if unchanged {
+                                return;
+                            }
+                            this.brain_jobs.last_stamp = stamp;
                             this.brain_jobs.load_error = None;
                             if let Some(show) = this.brain_jobs.plan.show_history {
                                 if !overview.history.iter().any(|h| h.id == show) {
@@ -413,18 +529,20 @@ impl Hub {
     }
 
     pub fn jump_to_job(&mut self, job_id: &str, cx: &mut Context<Self>) {
-        if let Some(overview) = &self.brain_jobs.overview {
+        let should_open_ended = self.brain_jobs.overview.as_ref().and_then(|overview| {
             let ended: Vec<&BrainJob> = overview.jobs.iter().filter(|j| !job_live(j) && !j.hidden).collect();
-            if let Some(pos) = ended.iter().position(|j| j.id == job_id) {
-                self.brain_jobs.open_folds.insert("section|ended".into());
-                if ended.len() > RECENT + 1 && pos >= RECENT {
-                    self.brain_jobs.open_folds.insert("jobs|rest".into());
-                }
-                self.brain_jobs.open_folds.insert(format!("job|{job_id}"));
-                self.brain_jobs.scroll.scroll_to_bottom();
+            ended.iter().position(|j| j.id == job_id).map(|pos| ended.len() > RECENT + 1 && pos >= RECENT)
+        });
+        if let Some(open_rest) = should_open_ended {
+            self.brain_jobs.open_fold_persist("section|ended");
+            if open_rest {
+                self.brain_jobs.open_folds.insert("jobs|rest".into());
             }
+            self.brain_jobs.open_folds.insert(format!("job|{job_id}"));
         }
         let jid = job_id.to_string();
+        *self.brain_jobs.pending_jump.borrow_mut() = Some(jid.clone());
+        self.motion.flash(&format!("job:{jid}"));
         self.brain_jobs.flash_job = Some(jid.clone());
         cx.notify();
         cx.spawn(async move |this, cx| {
@@ -437,6 +555,75 @@ impl Hub {
             });
         })
         .detach();
+    }
+
+    fn job_jump_anchor(&self, job_id: &str) -> AnyElement {
+        let jid = job_id.to_string();
+        let scroll = self.brain_jobs.scroll.clone();
+        let pending = self.brain_jobs.pending_jump.clone();
+        canvas(
+            move |bounds, window, _| {
+                if pending.borrow().as_deref() == Some(jid.as_str()) {
+                    let sb = scroll.bounds();
+                    let vh = f32::from(sb.size.height);
+                    if vh > 1.0 {
+                        *pending.borrow_mut() = None;
+                        let cur_y = f32::from(scroll.offset().y);
+                        let unshifted_top = f32::from(bounds.origin.y - sb.origin.y) - cur_y;
+                        let item_h = f32::from(bounds.size.height);
+                        let max_y = f32::from(scroll.max_offset().y);
+                        let target = center_scroll_y(unshifted_top, item_h, vh, max_y);
+                        scroll.set_offset(point(px(0.), px(-target)));
+                        window.request_animation_frame();
+                    }
+                }
+            },
+            |_, _, _, _| {},
+        )
+        .absolute()
+        .inset_0()
+        .into_any_element()
+    }
+
+    fn job_plain_text_box(&mut self, scroll_key: &str, content: &str, mono: bool, mt_6: bool) -> Stateful<Div> {
+        let (size, lh, kind) = if mono {
+            (12.0, 20.4, TextKind::Code)
+        } else {
+            (12.5, 21.25, TextKind::Plain)
+        };
+        let body = Paragraph::new(
+            vec![Span { text: content.trim().to_string(), kind }],
+            size,
+            lh,
+            rgb(0x4a526e).into(),
+        )
+        .into_any_element();
+        self.job_text_box(scroll_key, body, mt_6)
+    }
+
+    fn job_md_text_box(&mut self, scroll_key: &str, content: &str, seq: u64, mt_6: bool) -> Stateful<Div> {
+        let body = md::render(&md::parse(content.trim()), seq, 12.5, 21.25, rgb(0x4a526e).into()).into_any_element();
+        self.job_text_box(scroll_key, body, mt_6)
+    }
+
+    fn job_text_box(&mut self, scroll_key: &str, body: AnyElement, mt_6: bool) -> Stateful<Div> {
+        let handle = self
+            .brain_jobs
+            .text_scrolls
+            .entry(scroll_key.to_string())
+            .or_insert_with(ScrollHandle::new)
+            .clone();
+        div()
+            .id(SharedString::from(format!("brain-job-text-{scroll_key}")))
+            .when(mt_6, |d| d.mt(px(6.)))
+            .px(px(14.))
+            .py(px(11.))
+            .rounded(px(10.))
+            .bg(rgba(0xf6f5fccc))
+            .max_h(px(420.))
+            .overflow_y_scroll()
+            .track_scroll(&handle)
+            .child(body)
     }
 
     pub fn armed_remove_button(
@@ -501,7 +688,7 @@ impl Hub {
         btn.into_any_element()
     }
 
-    pub fn brain_jobs_page(&mut self, narrow: bool, project: String, _window: &mut Window, cx: &mut Context<Self>) -> Div {
+    pub fn brain_jobs_page(&mut self, narrow: bool, project: String, window: &mut Window, cx: &mut Context<Self>) -> Div {
         self.ensure_brain_jobs_poll(cx);
         let group = self.selected.clone().unwrap_or_default();
         let leader = self.leader.clone();
@@ -556,7 +743,7 @@ impl Hub {
                         .into_any_element()
                 }
             }
-            Some(ov) => self.render_brain_overview(&ov, &group, &leader, cx),
+            Some(ov) => self.render_brain_overview(&ov, &group, &leader, window, cx),
         };
 
         div()
@@ -580,11 +767,31 @@ impl Hub {
             )
     }
 
-    fn render_brain_overview(&mut self, ov: &BrainOverview, group: &str, leader: &str, cx: &mut Context<Self>) -> AnyElement {
+    fn render_brain_overview(&mut self, ov: &BrainOverview, group: &str, leader: &str, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let brain_busy = ov
             .chat
             .as_deref()
             .is_some_and(|c| data::busy_in(self.runtimes.get(base_agent(&ov.seat)), c));
+        if brain_busy {
+            window.request_animation_frame();
+        }
+        let dot_pulse = if brain_busy {
+            self.motion.pulse_01(PULSE_MEMBER_MS)
+        } else {
+            0.0
+        };
+        let dot_ring_alpha = if brain_busy {
+            (28.0 + 46.0 * dot_pulse).round() as u32
+        } else {
+            0x40
+        };
+        let dot_ring_color = if brain_busy {
+            (0x4a9f7b << 8) | dot_ring_alpha
+        } else {
+            0xc6c9d840
+        };
+        let dot_ring_spread = if brain_busy { 2.0 + 3.0 * dot_pulse } else { 3.0 };
+
         let live: Vec<&BrainJob> = ov.jobs.iter().filter(|j| job_live(j)).collect();
         let ended: Vec<&BrainJob> = ov.jobs.iter().filter(|j| !job_live(j) && !j.hidden).collect();
 
@@ -610,7 +817,7 @@ impl Hub {
                     .size(px(9.))
                     .rounded_full()
                     .bg(if brain_busy { rgb(0x4a9f7b) } else { rgb(0xc6c9d8) })
-                    .shadow(vec![ui::ring(if brain_busy { rgba(0x4a9f7b2e) } else { rgba(0xc6c9d840) }.into(), 3.0)]),
+                    .shadow(vec![ui::ring(rgba(dot_ring_color).into(), dot_ring_spread)]),
             )
             .child(div().text_size(px(14.)).font_weight(FontWeight::SEMIBOLD).text_color(rgba(INK)).child(format!(
                 "{}{}",
@@ -619,7 +826,7 @@ impl Hub {
             )))
             .child(div().text_size(px(12.5)).text_color(rgb(0x666d8c)).child(status_summary));
 
-        let plan_el = self.render_plan_section(ov, group, cx);
+        let plan_el = self.render_plan_section(ov, group, window, cx);
         let watches_el = self.watches_section(&ov.watches, group, leader, cx);
         let requests_el = self.requests_section(&ov.requests, group, leader, cx);
         let usage_el = self.usage_section(ov, leader, cx);
@@ -627,7 +834,7 @@ impl Hub {
         let docs_el = self.plans_section(&ov.plans, group, leader, cx);
 
         let live_cards: Vec<AnyElement> = if !live.is_empty() {
-            live.iter().map(|job| self.live_job_card(job, group, leader, cx)).collect()
+            live.iter().map(|job| self.live_job_card(job, group, leader, window, cx)).collect()
         } else if ended.is_empty() {
             vec![div()
                 .my(px(4.))
@@ -639,14 +846,14 @@ impl Hub {
                 .child(format!(
                     "{}尚未分配任务。在团队对话中提出需求后，{}会将任务分配给成员，已分配的任务列在此处。",
                     ld(leader, false, true),
-                    ld(leader, true, true)
+                    ld(leader, false, true)
                 ))
                 .into_any_element()]
         } else {
             Vec::new()
         };
 
-        let ended_el = (!ended.is_empty()).then(|| self.ended_jobs_section(&ended, group, leader, cx));
+        let ended_el = (!ended.is_empty()).then(|| self.ended_jobs_section(&ended, group, leader, window, cx));
 
         div()
             .flex()
@@ -678,10 +885,8 @@ impl Hub {
     ) -> AnyElement {
         let open = self.brain_jobs.is_open(&key);
         let key_click = key.clone();
+        let grp = SharedString::from(format!("fold-grp-{key}"));
         let rm_btn = self.armed_remove_button(group, remove_kind, remove_ids, confirm, remove_label, true, cx);
-        let key_rm = format!("rm:{remove_kind}:");
-        let rm_armed = self.brain_jobs.armed.iter().any(|k| k.starts_with(&key_rm));
-        let _ = rm_armed;
 
         div()
             .flex()
@@ -694,6 +899,7 @@ impl Hub {
                     .child(
                         div()
                             .id(SharedString::from(format!("row-fold-{key}")))
+                            .group(grp)
                             .flex_1()
                             .min_w_0()
                             .flex()
@@ -701,9 +907,13 @@ impl Hub {
                             .gap(px(10.))
                             .py(px(4.))
                             .cursor_pointer()
-                            .hover(|d| d.text_color(rgba(ACCENT2)))
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.brain_jobs.toggle_fold(&key_click);
+                                if this.brain_jobs.is_open(&key_click) {
+                                    this.motion.open_fold(&key_click);
+                                } else {
+                                    this.motion.close_fold(&key_click);
+                                }
                                 cx.notify();
                             }))
                             .child(div().flex_none().text_size(px(12.5)).text_color(rgb(0x7f86a3)).child(if open { "▾" } else { "▸" }))
@@ -711,7 +921,7 @@ impl Hub {
                     )
                     .child(rm_btn),
             )
-            .when(open, |d| d.child(div().pl(px(18.)).pt(px(6.)).child(body)))
+            .when(open, |d| d.child(self.motion.apply_fold_in(&key, div().pl(px(18.)).pt(px(6.)).child(body))))
             .into_any_element()
     }
 
@@ -737,6 +947,7 @@ impl Hub {
             let ids: Vec<String> = rest.iter().map(|item| id_of(item)).collect();
             let rest_key = format!("{remove_kind}|rest");
             let rest_open = self.brain_jobs.is_open(&rest_key);
+            let rest_grp = SharedString::from(format!("fold-grp-{rest_key}"));
             let body = if rest_open {
                 div()
                     .flex()
@@ -749,7 +960,13 @@ impl Hub {
             };
             out.push(self.fold_row(
                 rest_key,
-                div().text_size(px(12.5)).font_weight(FontWeight::MEDIUM).text_color(rgba(INK)).child(title).into_any_element(),
+                div()
+                    .text_size(px(12.5))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(rgba(INK))
+                    .group_hover(rest_grp, |d| d.text_color(rgba(ACCENT2)))
+                    .child(title)
+                    .into_any_element(),
                 body,
                 group,
                 remove_kind,
@@ -814,7 +1031,7 @@ impl Hub {
                 .into_any_element()
         };
 
-        Some(section_block("section|watches", "待机", glance, open, body, cx))
+        Some(section_block(&self.motion, "section|watches", "待机", glance, open, body, cx))
     }
 
     fn watch_meta_line(&self, w: &BrainWatch, leader: &str) -> Div {
@@ -925,6 +1142,28 @@ impl Hub {
         let b3 = watch_btn("remove", "删除", true, cx);
 
         let key_click = fold_key.clone();
+        let detail_grp = SharedString::from(format!("w-grp-{}", w.id));
+        let detail_boxes = detail_open.then(|| {
+            let note_key = format!("watch:{}:note", w.id);
+            let note_box = self.job_plain_text_box(&note_key, &w.note, false, false);
+            let cmd_box = w.check_cmd.as_ref().map(|cmd| {
+                let cmd_key = format!("watch:{}:cmd", w.id);
+                self.job_plain_text_box(&cmd_key, cmd, true, false)
+            });
+            self.motion.apply_fold_in(
+                &fold_key,
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.))
+                    .child(div().text_size(px(12.)).text_color(rgb(0x666d8c)).child("要做的事"))
+                    .child(note_box)
+                    .when_some(cmd_box, |d, cb| {
+                        d.child(div().text_size(px(12.)).text_color(rgb(0x666d8c)).child("每次跑的命令（输出变了才叫醒）"))
+                            .child(cb)
+                    }),
+            )
+        });
         div()
             .when(border_top, |d| d.border_t_1().border_color(rgba(0xcdcde473)).pt(px(10.)))
             .when(!border_top, |d| d.pt(px(2.)))
@@ -951,28 +1190,26 @@ impl Hub {
                         .child(
                             div()
                                 .id(SharedString::from(format!("w-fold-{}", w.id)))
+                                .group(detail_grp.clone())
                                 .flex()
                                 .items_center()
                                 .gap(px(8.))
                                 .text_size(px(12.5))
                                 .text_color(rgb(0x666d8c))
                                 .cursor_pointer()
-                                .hover(|d| d.text_color(rgba(ACCENT2)))
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     this.brain_jobs.toggle_fold(&key_click);
+                                    if this.brain_jobs.is_open(&key_click) {
+                                        this.motion.open_fold(&key_click);
+                                    } else {
+                                        this.motion.close_fold(&key_click);
+                                    }
                                     cx.notify();
                                 }))
                                 .child(div().text_color(rgb(0x7f86a3)).child(if detail_open { "▾" } else { "▸" }))
-                                .child("详情"),
+                                .child(div().group_hover(detail_grp, |d| d.text_color(rgba(ACCENT2))).child("详情")),
                         )
-                        .when(detail_open, |d| {
-                            d.child(div().text_size(px(12.)).text_color(rgb(0x666d8c)).child("要做的事"))
-                                .child(div().px(px(14.)).py(px(11.)).rounded(px(10.)).bg(rgba(0xf6f5fccc)).text_size(px(12.5)).line_height(px(21.25)).text_color(rgb(0x4a526e)).child(w.note.trim().to_string()))
-                                .when_some(w.check_cmd.clone(), |d, cmd| {
-                                    d.child(div().text_size(px(12.)).text_color(rgb(0x666d8c)).child("每次跑的命令（输出变了才叫醒）"))
-                                        .child(div().px(px(14.)).py(px(11.)).rounded(px(10.)).bg(rgba(0xf6f5fccc)).font_family(crate::ui::MONO).text_size(px(12.)).text_color(rgb(0x4a526e)).child(cmd))
-                                })
-                        }),
+                        .children(detail_boxes),
                 )
             })
             .child(div().flex().items_center().gap(px(12.)).pt(px(2.)).child(b1).child(b2).child(b3))
@@ -983,28 +1220,46 @@ impl Hub {
         let title: String = w.note.trim().lines().next().unwrap_or("").chars().take(80).collect();
         let key = format!("watch|{}", w.id);
         let open = self.brain_jobs.is_open(&key);
+        let rm_armed = self.brain_jobs.is_rm_armed("watches", std::slice::from_ref(&w.id));
+        let grp = SharedString::from(format!("fold-grp-{key}"));
         let summary = div()
             .flex_1()
             .min_w_0()
             .flex()
             .items_center()
             .gap(px(8.))
-            .child(div().flex_1().min_w_0().truncate().text_size(px(12.5)).font_weight(FontWeight::MEDIUM).text_color(rgba(INK)).child(title))
-            .child(state_pill("已结束", 0x7f74b4ff, 0xa598d829))
-            .child(div().flex_none().text_size(px(11.5)).text_color(rgb(0x7f86a3)).child(w.last_at.map(|a| format!("上次 {}", when(a))).unwrap_or_default()))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_size(px(12.5))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(rgba(INK))
+                    .group_hover(grp, |d| d.text_color(rgba(ACCENT2)))
+                    .child(title),
+            )
+            .when(!rm_armed, |d| {
+                d.child(state_pill("已结束", 0x7f74b4ff, 0xa598d829))
+                    .child(div().flex_none().text_size(px(11.5)).text_color(rgb(0x7f86a3)).child(w.last_at.map(|a| format!("上次 {}", when(a))).unwrap_or_default()))
+            })
             .into_any_element();
 
         let body = if open {
+            let note_box = self.job_plain_text_box(&format!("watch-done:{}:note", w.id), &w.note, false, false);
+            let cmd_box = w.check_cmd.as_ref().map(|cmd| {
+                self.job_plain_text_box(&format!("watch-done:{}:cmd", w.id), cmd, true, false)
+            });
             div()
                 .flex()
                 .flex_col()
                 .gap(px(8.))
                 .child(self.watch_meta_line(w, leader))
                 .child(div().text_size(px(12.)).text_color(rgb(0x666d8c)).child("要做的事"))
-                .child(div().px(px(14.)).py(px(11.)).rounded(px(10.)).bg(rgba(0xf6f5fccc)).text_size(px(12.5)).text_color(rgb(0x4a526e)).child(w.note.trim().to_string()))
-                .when_some(w.check_cmd.clone(), |d, cmd| {
+                .child(note_box)
+                .when_some(cmd_box, |d, cb| {
                     d.child(div().text_size(px(12.)).text_color(rgb(0x666d8c)).child("每次跑的命令（输出变了才叫醒）"))
-                        .child(div().px(px(14.)).py(px(11.)).rounded(px(10.)).bg(rgba(0xf6f5fccc)).font_family(crate::ui::MONO).text_size(px(12.)).text_color(rgb(0x4a526e)).child(cmd))
+                        .child(cb)
                 })
                 .into_any_element()
         } else {
@@ -1045,7 +1300,7 @@ impl Hub {
             div().pt(px(10.)).flex().flex_col().gap(px(8.)).children(live_cards).children(ended_rows).into_any_element()
         };
 
-        Some(section_block("section|requests", "项目往来", glance, open, body, cx))
+        Some(section_block(&self.motion, "section|requests", "项目往来", glance, open, body, cx))
     }
 
     fn request_state_look(status: &str) -> (&'static str, u32, u32) {
@@ -1083,6 +1338,26 @@ impl Hub {
         let leader_msg = format!("已停掉，两边的{}都会收到说明", ld(leader, true, true));
 
         let key_click = key.clone();
+        let req_grp = SharedString::from(format!("req-grp-{}", item.id));
+        let detail_boxes = detail_open.then(|| {
+            let content_box = self.job_md_text_box(&format!("req:{}:content", item.id), &item.content, seq, false);
+            let last_box = item.last.as_ref().map(|last| {
+                self.job_md_text_box(&format!("req:{}:last", item.id), last, seq.wrapping_add(1), false)
+            });
+            self.motion.apply_fold_in(
+                &key,
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.))
+                    .child(div().text_size(px(12.)).text_color(rgb(0x666d8c)).child("需求"))
+                    .child(content_box)
+                    .when_some(last_box, |d, lb| {
+                        d.child(div().text_size(px(12.)).text_color(rgb(0x666d8c)).child("最近一条"))
+                            .child(lb)
+                    }),
+            )
+        });
         div()
             .when(border_top, |d| d.border_t_1().border_color(rgba(0xcdcde473)).pt(px(10.)))
             .when(!border_top, |d| d.pt(px(2.)))
@@ -1108,28 +1383,26 @@ impl Hub {
                     .child(
                         div()
                             .id(SharedString::from(format!("req-fold-{}", item.id)))
+                            .group(req_grp.clone())
                             .flex()
                             .items_center()
                             .gap(px(8.))
                             .text_size(px(12.5))
                             .text_color(rgb(0x666d8c))
                             .cursor_pointer()
-                            .hover(|d| d.text_color(rgba(ACCENT2)))
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.brain_jobs.toggle_fold(&key_click);
+                                if this.brain_jobs.is_open(&key_click) {
+                                    this.motion.open_fold(&key_click);
+                                } else {
+                                    this.motion.close_fold(&key_click);
+                                }
                                 cx.notify();
                             }))
                             .child(div().text_color(rgb(0x7f86a3)).child(if detail_open { "▾" } else { "▸" }))
-                            .child("往来内容"),
+                            .child(div().group_hover(req_grp, |d| d.text_color(rgba(ACCENT2))).child("往来内容")),
                     )
-                    .when(detail_open, |d| {
-                        d.child(div().text_size(px(12.)).text_color(rgb(0x666d8c)).child("需求"))
-                            .child(div().px(px(14.)).py(px(11.)).rounded(px(10.)).bg(rgba(0xf6f5fccc)).child(md::render(&md::parse(item.content.trim()), seq, 12.5, 21.25, rgb(0x4a526e).into())))
-                            .when_some(item.last.clone(), |d, last| {
-                                d.child(div().text_size(px(12.)).text_color(rgb(0x666d8c)).child("最近一条"))
-                                    .child(div().px(px(14.)).py(px(11.)).rounded(px(10.)).bg(rgba(0xf6f5fccc)).child(md::render(&md::parse(last.trim()), seq.wrapping_add(1), 12.5, 21.25, rgb(0x4a526e).into())))
-                            })
-                    }),
+                    .children(detail_boxes),
             )
             .child(
                 div()
@@ -1205,18 +1478,37 @@ impl Hub {
         let open = self.brain_jobs.is_open(&key);
         let seq = item.id.bytes().fold(0u64, |h, b| h.wrapping_mul(31).wrapping_add(b as u64));
 
+        let rm_armed = self.brain_jobs.is_rm_armed("requests", std::slice::from_ref(&item.id));
+        let grp = SharedString::from(format!("fold-grp-{key}"));
+
         let summary = div()
             .flex_1()
             .min_w_0()
             .flex()
             .items_center()
             .gap(px(8.))
-            .child(div().flex_1().min_w_0().truncate().text_size(px(12.5)).font_weight(FontWeight::MEDIUM).text_color(rgba(INK)).child(format!("{who}：{title}")))
-            .child(state_pill(label, fg, bg))
-            .child(div().flex_none().text_size(px(11.5)).text_color(rgb(0x7f86a3)).child(when(item.updated_at)))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_size(px(12.5))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(rgba(INK))
+                    .group_hover(grp, |d| d.text_color(rgba(ACCENT2)))
+                    .child(format!("{who}：{title}")),
+            )
+            .when(!rm_armed, |d| {
+                d.child(state_pill(label, fg, bg))
+                    .child(div().flex_none().text_size(px(11.5)).text_color(rgb(0x7f86a3)).child(when(item.updated_at)))
+            })
             .into_any_element();
 
         let body = if open {
+            let content_box = self.job_md_text_box(&format!("req-ended:{}:content", item.id), &item.content, seq, false);
+            let last_box = item.last.as_ref().map(|last| {
+                self.job_md_text_box(&format!("req-ended:{}:last", item.id), last, seq.wrapping_add(1), false)
+            });
             div()
                 .flex()
                 .flex_col()
@@ -1232,10 +1524,10 @@ impl Hub {
                         .child(format!("来回 {} 次", item.rounds)),
                 )
                 .child(div().text_size(px(12.)).text_color(rgb(0x666d8c)).child("需求"))
-                .child(div().px(px(14.)).py(px(11.)).rounded(px(10.)).bg(rgba(0xf6f5fccc)).child(md::render(&md::parse(item.content.trim()), seq, 12.5, 21.25, rgb(0x4a526e).into())))
-                .when_some(item.last.clone(), |d, last| {
+                .child(content_box)
+                .when_some(last_box, |d, lb| {
                     d.child(div().text_size(px(12.)).text_color(rgb(0x666d8c)).child("最近一条"))
-                        .child(div().px(px(14.)).py(px(11.)).rounded(px(10.)).bg(rgba(0xf6f5fccc)).child(md::render(&md::parse(last.trim()), seq.wrapping_add(1), 12.5, 21.25, rgb(0x4a526e).into())))
+                        .child(lb)
                 })
                 .into_any_element()
         } else {
@@ -1299,7 +1591,7 @@ impl Hub {
                 .flex_col()
                 .gap(px(3.))
                 .child(row(format!("{}今日", ld(leader, false, true)), sum_line(&ov.usage.brain_today)))
-                .child(row("累计".into(), sum_line(&ov.usage.brain_total)))
+                .child(row(format!("{}累计", ld(leader, false, true)), sum_line(&ov.usage.brain_total)))
                 .children(members_row)
                 .when_some(ov.usage.context.filter(|&c| c > 0), |d, ctx| {
                     d.child(row(format!("{}上下文", ld(leader, false, true)), format!("{}（截至最近一回合结束）", tokens(ctx))))
@@ -1307,7 +1599,7 @@ impl Hub {
                 .into_any_element()
         };
 
-        section_block("section|usage", "用量", glance, open, body, cx)
+        section_block(&self.motion, "section|usage", "用量", glance, open, body, cx)
     }
 
     fn ledger_section(&self, rows: &[LedgerRow], cx: &mut Context<Self>) -> Option<AnyElement> {
@@ -1375,7 +1667,7 @@ impl Hub {
                 .into_any_element()
         };
 
-        Some(section_block("section|ledger", "项目总账", glance, open, body, cx))
+        Some(section_block(&self.motion, "section|ledger", "项目总账", glance, open, body, cx))
     }
 
     fn plans_section(&mut self, plans: &[PlanDoc], group: &str, leader: &str, cx: &mut Context<Self>) -> AnyElement {
@@ -1404,7 +1696,7 @@ impl Hub {
                 .child(format!(
                     "{}尚未制定计划。较长或较复杂的任务，{}会先在 .tongxi/任务书/ 中编写任务书并随进度勾选，需要长期保留的内容写入 .tongxi/计划.md，均显示在此处。",
                     ld(leader, false, true),
-                    ld(leader, true, true)
+                    ld(leader, false, true)
                 ))
                 .into_any_element()
         } else {
@@ -1423,13 +1715,15 @@ impl Hub {
             div().pt(px(10.)).flex().flex_col().gap(px(8.)).children(rows).into_any_element()
         };
 
-        section_block("section|docs", "计划与任务书", glance, open, body, cx)
+        section_block(&self.motion, "section|docs", "计划与任务书", glance, open, body, cx)
     }
 
     fn plan_doc_row(&mut self, doc: &PlanDoc, group: &str, leader: &str, cx: &mut Context<Self>) -> AnyElement {
         let (done, total, text) = parse_plan_doc_steps(&doc.text);
         let key = format!("plan|{}|{}", if doc.brief { "brief" } else { "plan" }, doc.name);
         let open = self.brain_jobs.is_open(&key);
+        let rm_armed = self.brain_jobs.is_rm_armed("docs", std::slice::from_ref(&doc.file));
+        let grp = SharedString::from(format!("fold-grp-{key}"));
         let seq = doc.file.bytes().fold(0u64, |h, b| h.wrapping_mul(31).wrapping_add(b as u64));
 
         let title = if doc.brief { format!("任务书 · {}", doc.name) } else { "长期计划".into() };
@@ -1439,8 +1733,17 @@ impl Hub {
             .flex()
             .items_center()
             .gap(px(8.))
-            .child(div().min_w_0().truncate().text_size(px(12.5)).font_weight(FontWeight::MEDIUM).text_color(rgba(INK)).child(title))
-            .when(total > 0, |d| {
+            .child(
+                div()
+                    .min_w_0()
+                    .truncate()
+                    .text_size(px(12.5))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(rgba(INK))
+                    .group_hover(grp, |d| d.text_color(rgba(ACCENT2)))
+                    .child(title),
+            )
+            .when(!rm_armed && total > 0, |d| {
                 let all_done = done == total;
                 d.child(state_pill(
                     &format!("{done}/{total}"),
@@ -1448,17 +1751,13 @@ impl Hub {
                     if all_done { 0x4a9f7b21 } else { 0x6c86b621 },
                 ))
             })
-            .child(div().ml_auto().flex_none().text_size(px(11.5)).text_color(rgb(0x7f86a3)).child(format!("{} 更新", when(doc.modified))))
+            .when(!rm_armed, |d| {
+                d.child(div().ml_auto().flex_none().text_size(px(11.5)).text_color(rgb(0x7f86a3)).child(format!("{} 更新", when(doc.modified))))
+            })
             .into_any_element();
 
         let body = if open {
-            div()
-                .px(px(14.))
-                .py(px(11.))
-                .rounded(px(10.))
-                .bg(rgba(0xf6f5fccc))
-                .child(md::render(&md::parse(&text), seq, 12.5, 21.25, rgb(0x4a526e).into()))
-                .into_any_element()
+            self.job_md_text_box(&format!("doc:{}", doc.file), &text, seq, false).into_any_element()
         } else {
             div().into_any_element()
         };
@@ -1471,6 +1770,15 @@ impl Hub {
         let tree = match &job.branch {
             Some(b) => format!("工作树 {b}{}", if job.worktree.is_some() { "" } else { "（已合并或丢弃）" }),
             None => "在项目目录中执行".into(),
+        };
+        let tree_el: AnyElement = if let Some(wt) = job.worktree.as_ref().filter(|w| !w.is_empty()).cloned() {
+            div()
+                .id(SharedString::from(format!("job-wt-{}", job.id)))
+                .child(tree)
+                .tooltip(ui::hover_tip(wt))
+                .into_any_element()
+        } else {
+            div().child(tree).into_any_element()
         };
         let model_effort = match &job.effort {
             Some(e) if !e.is_empty() => format!("{} · {e}", model_text(job.model.as_deref())),
@@ -1489,7 +1797,7 @@ impl Hub {
                     .text_color(rgb(0x7f86a3))
                     .children(timing)
                     .child(model_effort)
-                    .child(tree)
+                    .child(tree_el)
                     .child(format!("任务 {}", job.id.chars().take(8).collect::<String>())),
             )
             .when_some(job.usage.as_ref(), |d, u| {
@@ -1501,7 +1809,7 @@ impl Hub {
             )
     }
 
-    fn live_job_card(&mut self, job: &BrainJob, group: &str, leader: &str, cx: &mut Context<Self>) -> AnyElement {
+    fn live_job_card(&mut self, job: &BrainJob, group: &str, leader: &str, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let (label, _, fg, bg) = job_state_look(job);
         let title = job_title(job);
         let task_key = format!("{}|task", job.id);
@@ -1509,6 +1817,18 @@ impl Hub {
         let has_full = job.content.trim() != title;
         let face = self.agent_face(&job.seat);
         let flashed = self.brain_jobs.flash_job.as_deref() == Some(&job.id);
+        let flash_a = self.motion.flash_alpha(&format!("job:{}", job.id));
+        if flash_a > 0.0 {
+            window.request_animation_frame();
+        }
+        let ring_alpha = if flash_a > 0.0 {
+            (140.0 * flash_a).round() as u32
+        } else if flashed {
+            0x8c
+        } else {
+            0
+        };
+        let ring_spread = if flash_a > 0.0 { 1.0 + 3.0 * flash_a } else { 3.0 };
 
         let stop_key = format!("stop:{}", job.id);
         let armed = self.brain_jobs.armed.contains(&stop_key);
@@ -1575,16 +1895,24 @@ impl Hub {
 
         let elapsed = span(job.created_at, chrono::Local::now().timestamp_millis());
         let key_click = task_key.clone();
+        let task_grp = SharedString::from(format!("task-grp-{}", job.id));
+        let full_task_box = (has_full && task_open).then(|| {
+            let box_el = self.job_plain_text_box(&format!("job-live:{}", job.id), &job.content, false, true);
+            self.motion.apply_fold_in(&task_key, box_el)
+        });
+        let anchor = self.job_jump_anchor(&job.id);
         div()
             .id(SharedString::from(format!("brain-job-{}", job.id)))
+            .relative()
             .rounded(px(12.))
             .bg(rgba(0xffffff4d))
-            .when(flashed, |d| d.shadow(vec![ui::ring(rgba(0xa598d88c).into(), 3.0)]))
+            .when(ring_alpha > 0, |d| d.shadow(vec![ui::ring(rgba((0xa598d8 << 8) | ring_alpha).into(), ring_spread)]))
             .px(px(20.))
             .py(px(16.))
             .flex()
             .flex_col()
             .gap(px(9.))
+            .child(anchor)
             .child(
                 div()
                     .flex()
@@ -1604,23 +1932,26 @@ impl Hub {
                         .child(
                             div()
                                 .id(SharedString::from(format!("job-task-fold-{}", job.id)))
+                                .group(task_grp.clone())
                                 .flex()
                                 .items_center()
                                 .gap(px(8.))
                                 .text_size(px(12.5))
                                 .text_color(rgb(0x666d8c))
                                 .cursor_pointer()
-                                .hover(|d| d.text_color(rgba(ACCENT2)))
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     this.brain_jobs.toggle_fold(&key_click);
+                                    if this.brain_jobs.is_open(&key_click) {
+                                        this.motion.open_fold(&key_click);
+                                    } else {
+                                        this.motion.close_fold(&key_click);
+                                    }
                                     cx.notify();
                                 }))
                                 .child(div().text_color(rgb(0x7f86a3)).child(if task_open { "▾" } else { "▸" }))
-                                .child("任务全文"),
+                                .child(div().group_hover(task_grp, |d| d.text_color(rgba(ACCENT2))).child("任务全文")),
                         )
-                        .when(task_open, |d| {
-                            d.child(div().mt(px(6.)).px(px(14.)).py(px(11.)).rounded(px(10.)).bg(rgba(0xf6f5fccc)).text_size(px(12.5)).line_height(px(21.25)).text_color(rgb(0x4a526e)).child(job.content.trim().to_string()))
-                        }),
+                        .children(full_task_box),
                 )
             })
             .child(self.job_meta_block(job, None, leader))
@@ -1628,7 +1959,7 @@ impl Hub {
             .into_any_element()
     }
 
-    fn ended_jobs_section(&mut self, ended: &[&BrainJob], group: &str, leader: &str, cx: &mut Context<Self>) -> AnyElement {
+    fn ended_jobs_section(&mut self, ended: &[&BrainJob], group: &str, leader: &str, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let latest = ended
             .iter()
             .map(|j| j.finished_at.unwrap_or(j.created_at))
@@ -1636,6 +1967,11 @@ impl Hub {
             .unwrap_or(0);
         let glance = format!("{} 件 · 最近 {}", ended.len(), when(latest));
         let open = self.brain_jobs.is_open("section|ended");
+        let any_flash = self.brain_jobs.flash_job.is_some()
+            || ended.iter().any(|j| self.motion.flash_alpha(&format!("job:{}", j.id)) > 0.0);
+        if any_flash {
+            window.request_animation_frame();
+        }
 
         let body = if !open {
             div().into_any_element()
@@ -1654,43 +1990,74 @@ impl Hub {
             div().pt(px(10.)).flex().flex_col().gap(px(8.)).children(rows).into_any_element()
         };
 
-        section_block("section|ended", "已结束的任务", glance, open, body, cx)
+        section_block(&self.motion, "section|ended", "已结束的任务", glance, open, body, cx)
     }
 
     fn ended_job_row(&mut self, job: &BrainJob, group: &str, leader: &str, cx: &mut Context<Self>) -> AnyElement {
         let (label, _, fg, bg) = job_state_look(job);
         let key = format!("job|{}", job.id);
         let open = self.brain_jobs.is_open(&key);
+        let rm_armed = self.brain_jobs.is_rm_armed("jobs", std::slice::from_ref(&job.id));
+        let grp = SharedString::from(format!("fold-grp-{key}"));
         let flashed = self.brain_jobs.flash_job.as_deref() == Some(&job.id);
+        let flash_a = self.motion.flash_alpha(&format!("job:{}", job.id));
+        let flash_bg_alpha = if flash_a > 0.0 {
+            (51.0 * flash_a).round() as u32
+        } else if flashed {
+            0x33
+        } else {
+            0
+        };
         let end_at = job.finished_at.unwrap_or(job.created_at);
         let seq = job.id.bytes().fold(0u64, |h, b| h.wrapping_mul(31).wrapping_add(b as u64));
 
+        let anchor = self.job_jump_anchor(&job.id);
         let summary = div()
+            .relative()
             .flex_1()
             .min_w_0()
             .flex()
             .items_center()
             .gap(px(8.))
-            .when(flashed, |d| d.bg(rgba(0xa598d833)).rounded(px(6.)).px(px(4.)))
-            .child(div().flex_1().min_w_0().truncate().text_size(px(12.5)).font_weight(FontWeight::MEDIUM).text_color(rgba(INK)).child(format!("{} · {}", job.name, job_title(job))))
-            .child(state_pill(label, fg, bg))
-            .child(div().flex_none().text_size(px(11.5)).text_color(rgb(0x7f86a3)).child(when(end_at)))
+            .when(flash_bg_alpha > 0, |d| d.bg(rgba((0xa598d8 << 8) | flash_bg_alpha)).rounded(px(6.)).px(px(4.)))
+            .child(anchor)
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_size(px(12.5))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(rgba(INK))
+                    .group_hover(grp, |d| d.text_color(rgba(ACCENT2)))
+                    .child(format!("{} · {}", job.name, job_title(job))),
+            )
+            .when(!rm_armed, |d| {
+                d.child(state_pill(label, fg, bg))
+                    .child(div().flex_none().text_size(px(11.5)).text_color(rgb(0x7f86a3)).child(when(end_at)))
+            })
             .into_any_element();
 
         let body = if open {
             let seat = job.seat.clone();
             let group_open = group.to_string();
             let timing = format!("{} 派发 · 用时 {}", when(job.created_at), span(job.created_at, end_at));
+            let content_box = self.job_plain_text_box(&format!("job-ended:{}:content", job.id), &job.content, false, false);
+            let result_box = job
+                .result
+                .as_ref()
+                .filter(|r| !r.is_empty())
+                .map(|res| self.job_md_text_box(&format!("job-ended:{}:result", job.id), res, seq, false));
             div()
                 .flex()
                 .flex_col()
                 .gap(px(8.))
                 .child(self.job_meta_block(job, Some(timing), leader))
                 .child(div().text_size(px(12.)).text_color(rgb(0x666d8c)).child("任务全文"))
-                .child(div().px(px(14.)).py(px(11.)).rounded(px(10.)).bg(rgba(0xf6f5fccc)).text_size(px(12.5)).line_height(px(21.25)).text_color(rgb(0x4a526e)).child(job.content.trim().to_string()))
-                .when_some(job.result.clone().filter(|r| !r.is_empty()), |d, res| {
+                .child(content_box)
+                .when_some(result_box, |d, rb| {
                     d.child(div().text_size(px(12.)).text_color(rgb(0x666d8c)).child("提交的结果"))
-                        .child(div().px(px(14.)).py(px(11.)).rounded(px(10.)).bg(rgba(0xf6f5fccc)).child(md::render(&md::parse(&res), seq, 12.5, 21.25, rgb(0x4a526e).into())))
+                        .child(rb)
                 })
                 .child(div().pt(px(2.)).flex().child(
                     text_button(SharedString::from(format!("ended-open-seat-{}", job.id)), format!("打开 {} 的会话", job.name))
@@ -1709,8 +2076,129 @@ impl Hub {
 
 #[cfg(test)]
 mod tests {
-    use super::{every_text, job_live, job_title, model_text, money, parse_plan_doc_steps, span, tokens};
+    use std::collections::HashSet;
+
+    use super::{
+        brain_jobs_stamp, center_scroll_y, every_text, job_live, job_title, model_text, money,
+        parse_plan_doc_steps, prune_armed, span, tokens, when, BrainJobsState,
+    };
     use crate::types::BrainOverview;
+
+    fn sample_overview() -> BrainOverview {
+        let raw = r#"{
+            "seat": "claude-win-brain",
+            "chat": "chat-brain-1",
+            "waiting": 2,
+            "jobs": [
+                {
+                    "hidden": false,
+                    "id": "job-live-1",
+                    "seat": "codex-win",
+                    "name": "Codex",
+                    "chat": "chat-codex",
+                    "content": "实现布局",
+                    "status": "running",
+                    "created_at": 1700000000000
+                },
+                {
+                    "hidden": false,
+                    "id": "job-done-1",
+                    "seat": "codex-win",
+                    "name": "Codex",
+                    "chat": "chat-codex",
+                    "content": "完成测试",
+                    "status": "done",
+                    "created_at": 1700000000000,
+                    "finished_at": 1700000060000
+                }
+            ],
+            "plans": [
+                { "name": "任务书1", "file": "任务书/任务书1.md", "brief": true, "text": "- [x] done", "modified": 1700000000000 }
+            ],
+            "requests": [
+                { "id": "req-1", "direction": "out", "project": "下游", "status": "open", "rounds": 1, "content": "x", "created_at": 1700000000000, "updated_at": 1700000000000 }
+            ],
+            "watches": [
+                { "id": "w-1", "note": "检查 CI", "every_minutes": 15, "next_at": 1700001000000, "once": false, "status": "active", "fired": 0, "created_at": 1700000000000 }
+            ]
+        }"#;
+        serde_json::from_str(raw).unwrap()
+    }
+
+    #[test]
+    fn center_scroll_math_clamps_properly() {
+        assert_eq!(center_scroll_y(100.0, 40.0, 600.0, 1200.0), 0.0);
+        assert_eq!(center_scroll_y(800.0, 40.0, 600.0, 1200.0), 520.0);
+        assert_eq!(center_scroll_y(1500.0, 40.0, 600.0, 1200.0), 1200.0);
+    }
+
+    #[test]
+    fn open_fold_persist_writes_section_key() {
+        let mut state = BrainJobsState::default();
+        assert!(!state.is_open("section|ended"));
+        state.open_fold_persist("section|ended");
+        assert!(state.is_open("section|ended"));
+        assert!(state.is_rm_armed("jobs", &[]) == false);
+    }
+
+    #[test]
+    fn prunes_stale_armed_keys() {
+        let ov = sample_overview();
+        let mut armed: HashSet<String> = [
+            "stop:job-live-1".to_string(),
+            "stop:job-done-1".to_string(),
+            "stop:missing".to_string(),
+            "cancel:req-1".to_string(),
+            "cancel:req-gone".to_string(),
+            "watch:remove:w-1".to_string(),
+            "watch:remove:w-gone".to_string(),
+            "rm:jobs:job-done-1".to_string(),
+            "rm:jobs:job-done-1,missing".to_string(),
+            "rm:docs:任务书/任务书1.md".to_string(),
+            "rm:docs:gone.md".to_string(),
+        ]
+        .into_iter()
+        .collect();
+        prune_armed(&mut armed, &ov);
+        assert!(armed.contains("stop:job-live-1"));
+        assert!(!armed.contains("stop:job-done-1"));
+        assert!(!armed.contains("stop:missing"));
+        assert!(armed.contains("cancel:req-1"));
+        assert!(!armed.contains("cancel:req-gone"));
+        assert!(armed.contains("watch:remove:w-1"));
+        assert!(!armed.contains("watch:remove:w-gone"));
+        assert!(armed.contains("rm:jobs:job-done-1"));
+        assert!(!armed.contains("rm:jobs:job-done-1,missing"));
+        assert!(armed.contains("rm:docs:任务书/任务书1.md"));
+        assert!(!armed.contains("rm:docs:gone.md"));
+    }
+
+    #[test]
+    fn stamp_dedups_within_minute_and_changes_on_busy_or_minute_tick() {
+        let mut ov = sample_overview();
+        let s1 = brain_jobs_stamp(&ov, false, 60_000);
+        let s2 = brain_jobs_stamp(&ov, false, 65_000);
+        let s3 = brain_jobs_stamp(&ov, false, 120_000);
+        let s_busy = brain_jobs_stamp(&ov, true, 65_000);
+        assert_eq!(s1, s2);
+        assert_ne!(s1, s3);
+        assert_ne!(s1, s_busy);
+
+        // 全部结束且无待机时，分钟变化不再触发刷新
+        ov.jobs.retain(|j| !job_live(j));
+        ov.watches.clear();
+        assert_eq!(
+            brain_jobs_stamp(&ov, false, 60_000),
+            brain_jobs_stamp(&ov, false, 180_000)
+        );
+    }
+
+    #[test]
+    fn formats_chinese_month_day_time() {
+        let formatted = when(1_700_000_000_000);
+        assert!(formatted.contains('月') && formatted.contains('日'));
+        assert!(!formatted.contains('/'));
+    }
 
     #[test]
     fn formatting_helpers_match_ts() {
@@ -1733,11 +2221,12 @@ mod tests {
 
     #[test]
     fn parses_plan_doc_checkboxes() {
-        let md = "# 任务\n- [x] 第一步\n- [ ] 第二步\n1. [X] 第三步";
+        let md = "# 任务\n- [x] 第一步\n-  [ ] 第二步\n* \t[x] 星号\n1.\t[X] 第三步";
         let (done, total, rendered) = parse_plan_doc_steps(md);
-        assert_eq!((done, total), (2, 3));
+        assert_eq!((done, total), (3, 4));
         assert!(rendered.contains("- ☑ 第一步"));
         assert!(rendered.contains("- ☐ 第二步"));
+        assert!(rendered.contains("* ☑ 星号"));
         assert!(rendered.contains("1. ☑ 第三步"));
     }
 

@@ -11,10 +11,10 @@ use gpui_kit::{
 use serde_json::json;
 
 use crate::{
-    md,
+    text::{Kind as TextKind, Paragraph, Span},
     transport::invoke,
     types::Inquiry,
-    ui::{header_button, page_header, primary_button, text_button, title_block, ACCENT2, INK, LINE},
+    ui::{self, header_button, page_header, primary_button, text_button, title_block, ACCENT2, INK, LINE},
     Hub,
 };
 
@@ -32,9 +32,15 @@ pub struct InquiriesState {
     pub card_errors: HashMap<String, String>,
     pub background_open: HashSet<String>,
     pub answered_open: bool,
+    pub focused_input: Option<String>,
     pub scroll: ScrollHandle,
     pub debounce_seq: u64,
     subscriptions: HashMap<String, Subscription>,
+}
+
+/// 窄屏折行断点：与 `styles.css:661` `@media (max-width: 640px)` 对齐（G-049）。
+pub fn is_inquiry_narrow(viewport_width: f32) -> bool {
+    viewport_width <= 640.0
 }
 
 /// 称呼是英文数字开头或结尾时在那一侧补个空格（src/leader.ts ld）。
@@ -89,6 +95,7 @@ impl Hub {
             self.inquiries.submitting.clear();
             self.inquiries.card_errors.clear();
             self.inquiries.background_open.clear();
+            self.inquiries.focused_input = None;
             self.inquiries.load_error = None;
             self.inquiries.loading = true;
             if notify_now {
@@ -157,12 +164,22 @@ impl Hub {
         }
         let state = cx.new(|cx| {
             TextareaState::new(window, cx)
-                .placeholder("填写回答，可补充条件或理由")
+                .placeholder("填写回答，可补充条件或理由；可粘贴或拖入文件")
         });
-        let sub = cx.subscribe_in(&state, window, |_, _, event: &InputEvent, _, cx| {
-            if matches!(event, InputEvent::Change) {
+        let id_owned = id.to_string();
+        let sub = cx.subscribe_in(&state, window, move |this, _, event: &InputEvent, _, cx| match event {
+            InputEvent::Focus => {
+                this.inquiries.focused_input = Some(id_owned.clone());
                 cx.notify();
             }
+            InputEvent::Blur => {
+                if this.inquiries.focused_input.as_deref() == Some(&id_owned) {
+                    this.inquiries.focused_input = None;
+                    cx.notify();
+                }
+            }
+            InputEvent::Change => cx.notify(),
+            _ => {}
         });
         self.inquiries.inputs.insert(id.to_string(), state.clone());
         self.inquiries.subscriptions.insert(id.to_string(), sub);
@@ -203,9 +220,10 @@ impl Hub {
                         this.refresh_inquiries(group_id, cx);
                     }
                     Err(err) => {
-                        this.inquiries.card_errors.insert(inquiry_id, err.clone());
-                        this.toast(err, true, cx);
-                        cx.notify();
+                        let msg = ui::relabel(&err, &this.leader);
+                        this.inquiries.card_errors.insert(inquiry_id, msg.clone());
+                        this.toast(msg, true, cx);
+                        this.refresh_inquiries(group_id, cx);
                     }
                 }
             });
@@ -246,6 +264,7 @@ impl Hub {
         let card_bg = mix_btn_white(btn, 0.14, 0.45);
         let pad = if narrow { 22. } else { 26. };
         let pad_x = if narrow { 22. } else { 32. };
+        let narrow_640 = is_inquiry_narrow(f32::from(window.viewport_size().width));
 
         let mut content = div()
             .id("inquiry-content")
@@ -295,7 +314,7 @@ impl Hub {
                         )
                     })
                     .children(open_items.into_iter().zip(input_entities).map(|(item, (_, input))| {
-                        self.inquiry_card(item, input, &group, &leader, btn, card_bg, narrow, cx)
+                        self.inquiry_card(item, input, &group, &leader, btn, card_bg, narrow_640, cx)
                     }))
                     .when(!answered_items.is_empty(), |d| {
                         d.child(self.answered_section(answered_items, &leader, cx))
@@ -336,18 +355,28 @@ impl Hub {
         let tone_color = if item.reversible { rgb(0x4a9f7b) } else { rgb(0xb5873a) };
         let meanwhile_color = if item.reversible { rgb(0x666d8c) } else { rgb(0xb5873a) };
 
-        let seq = id.bytes().fold(0u64, |h, b| h.wrapping_mul(31).wrapping_add(b as u64));
         let bg_open = self.inquiries.background_open.contains(&id);
         let submitting = self.inquiries.submitting.contains(&id);
         let current_val = input.read(cx).value().trim().to_string();
         let can_submit = !submitting && !current_val.is_empty();
         let card_error = self.inquiries.card_errors.get(&id).cloned();
+        let focused = self.inquiries.focused_input.as_deref() == Some(&id);
 
         let header = div()
             .flex()
             .when(narrow, |d| d.flex_col().gap(px(4.)))
             .when(!narrow, |d| d.items_baseline().justify_between().gap(px(14.)))
-            .child(div().flex_1().min_w_0().child(md::render(&md::parse(&item.question), seq, 14.5, 23.2, rgba(INK).into())))
+            .child(
+                div().flex_1().min_w_0().child(
+                    Paragraph::new(
+                        vec![Span { text: item.question.clone(), kind: TextKind::Plain }],
+                        14.5,
+                        23.2,
+                        rgba(INK).into(),
+                    )
+                    .weight(FontWeight::SEMIBOLD),
+                ),
+            )
             .child(div().flex_none().text_size(px(11.5)).text_color(rgb(0x7f86a3)).child(time_text));
 
         let meanwhile_row = div()
@@ -361,12 +390,30 @@ impl Hub {
 
         let background = (!item.background.is_empty()).then(|| {
             let toggle_id = id.clone();
+            let bg_fold_key = format!("inq-bg-{id}");
+            let bg_group = SharedString::from(format!("inq-bg-grp-{id}"));
+            let bg_body = self.motion.apply_fold_in(
+                &bg_fold_key,
+                div()
+                    .mt(px(6.))
+                    .px(px(13.))
+                    .py(px(10.))
+                    .rounded(px(8.))
+                    .bg(rgba(0xffffff59))
+                    .child(Paragraph::new(
+                        vec![Span { text: item.background.trim().to_string(), kind: TextKind::Plain }],
+                        12.5,
+                        21.25,
+                        rgb(0x59617d).into(),
+                    )),
+            );
             div()
                 .flex()
                 .flex_col()
                 .child(
                     div()
                         .id(SharedString::from(format!("inq-bg-{id}")))
+                        .group(bg_group.clone())
                         .flex()
                         .items_center()
                         .gap(px(8.))
@@ -375,25 +422,18 @@ impl Hub {
                         .cursor_pointer()
                         .hover(|d| d.text_color(rgba(ACCENT2)))
                         .on_click(cx.listener(move |this, _, _, cx| {
-                            if !this.inquiries.background_open.remove(&toggle_id) {
+                            if this.inquiries.background_open.remove(&toggle_id) {
+                                this.motion.close_fold(&format!("inq-bg-{toggle_id}"));
+                            } else {
                                 this.inquiries.background_open.insert(toggle_id.clone());
+                                this.motion.open_fold(&format!("inq-bg-{toggle_id}"));
                             }
                             cx.notify();
                         }))
                         .child(div().text_color(rgb(0x7f86a3)).child(if bg_open { "▾" } else { "▸" }))
-                        .child("提问背景"),
+                        .child(div().group_hover(bg_group, |d| d.text_color(rgba(ACCENT2))).child("提问背景")),
                 )
-                .when(bg_open, |d| {
-                    d.child(
-                        div()
-                            .mt(px(6.))
-                            .px(px(13.))
-                            .py(px(10.))
-                            .rounded(px(8.))
-                            .bg(rgba(0xffffff59))
-                            .child(md::render(&md::parse(&item.background), seq.wrapping_add(1), 12.5, 21.25, rgb(0x59617d).into())),
-                    )
-                })
+                .when(bg_open, |d| d.child(bg_body))
         });
 
         let options = (!item.options.is_empty()).then(|| {
@@ -465,10 +505,32 @@ impl Hub {
                 handled
             });
 
+        let group_drop = group.to_string();
+        let input_drop = input.clone();
+
         let answer_row = div()
+            .id(SharedString::from(format!("inq-form-{id}")))
             .flex()
             .when(narrow, |d| d.flex_col().items_stretch().gap(px(8.)))
             .when(!narrow, |d| d.items_end().gap(px(8.)))
+            .rounded(px(10.))
+            .border_1()
+            .border_color(transparent_black())
+            .drag_over::<ExternalPaths>(|d, _, _, _| {
+                d.border_2()
+                    .border_dashed()
+                    .border_color(rgb(0x8aa0bd))
+                    .bg(rgba(0xffffff66))
+            })
+            .on_drop::<ExternalPaths>(cx.listener(move |this, paths: &ExternalPaths, window, cx| {
+                this.stage_external_paths_for_answer(
+                    group_drop.clone(),
+                    input_drop.clone(),
+                    paths.paths().to_vec(),
+                    window,
+                    cx,
+                );
+            }))
             .child(
                 div()
                     .flex_1()
@@ -479,7 +541,7 @@ impl Hub {
                     .rounded(px(8.))
                     .bg(rgba(0xffffff73))
                     .border_1()
-                    .border_color(rgba(LINE))
+                    .border_color(if focused { btn } else { rgba(LINE).into() })
                     .text_size(px(13.))
                     .text_color(rgb(0x444c66))
                     .child(answer_textarea),
@@ -492,6 +554,7 @@ impl Hub {
                     .gap(px(8.))
                     .child(
                         crate::attachments::attach_button(SharedString::from(format!("inq-attach-{id}")))
+                            .tooltip(ui::hover_tip("添加图片或附件"))
                             .when(submitting, |d| d.opacity(0.55))
                             .when(!submitting, |d| {
                                 d.on_click(cx.listener(move |this, _, window, cx| {
@@ -553,12 +616,53 @@ impl Hub {
     fn answered_section(&mut self, answered: Vec<Inquiry>, leader: &str, cx: &mut Context<Self>) -> AnyElement {
         let open = self.inquiries.answered_open;
         let count = answered.len();
+        let list_el = self.motion.apply_fold_in(
+            "inq-answered",
+            div().mt(px(4.)).flex().flex_col().gap(px(8.)).children(answered.into_iter().map(|item| {
+                let answer_text = match item.answer.as_deref() {
+                    Some(IGNORED_ANSWER) => "已忽略".to_string(),
+                    Some(a) => a.to_string(),
+                    None => String::new(),
+                };
+                let time_part = item.answered_at.map(ago).unwrap_or_default();
+                let delivery = if item.seen {
+                    format!(" · {}已收到", ld(leader, false, true))
+                } else {
+                    format!(" · 待送达{}", ld(leader, true, false))
+                };
+                div()
+                    .rounded(px(12.))
+                    .bg(rgba(0xffffff4d))
+                    .px(px(14.))
+                    .py(px(11.))
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.))
+                    .child(
+                        Paragraph::new(
+                            vec![Span { text: item.question, kind: TextKind::Plain }],
+                            12.5,
+                            20.0,
+                            rgb(0x4f5878).into(),
+                        )
+                        .weight(FontWeight::SEMIBOLD),
+                    )
+                    .child(Paragraph::new(
+                        vec![Span { text: answer_text, kind: TextKind::Plain }],
+                        12.5,
+                        20.0,
+                        rgba(INK).into(),
+                    ))
+                    .child(div().text_size(px(11.5)).text_color(rgb(0x7f86a3)).child(format!("{time_part}{delivery}")))
+            })),
+        );
         div()
             .flex()
             .flex_col()
             .child(
                 div()
                     .id("inquiry-answered-toggle")
+                    .group("inq-ans-grp")
                     .flex()
                     .items_center()
                     .gap(px(10.))
@@ -569,37 +673,17 @@ impl Hub {
                     .hover(|d| d.text_color(rgba(ACCENT2)))
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.inquiries.answered_open = !this.inquiries.answered_open;
+                        if this.inquiries.answered_open {
+                            this.motion.open_fold("inq-answered");
+                        } else {
+                            this.motion.close_fold("inq-answered");
+                        }
                         cx.notify();
                     }))
                     .child(div().text_color(rgb(0x7f86a3)).child(if open { "▾" } else { "▸" }))
-                    .child(format!("已回答（{count}）")),
+                    .child(div().group_hover("inq-ans-grp", |d| d.text_color(rgba(ACCENT2))).child(format!("已回答（{count}）"))),
             )
-            .when(open, |d| {
-                d.child(div().mt(px(4.)).flex().flex_col().gap(px(8.)).children(answered.into_iter().map(|item| {
-                    let answer_text = match item.answer.as_deref() {
-                        Some(IGNORED_ANSWER) => "已忽略".to_string(),
-                        Some(a) => a.to_string(),
-                        None => String::new(),
-                    };
-                    let time_part = item.answered_at.map(ago).unwrap_or_default();
-                    let delivery = if item.seen {
-                        format!(" · {}已收到", ld(leader, false, true))
-                    } else {
-                        format!(" · 待送达{}", ld(leader, true, false))
-                    };
-                    div()
-                        .rounded(px(12.))
-                        .bg(rgba(0xffffff4d))
-                        .px(px(14.))
-                        .py(px(11.))
-                        .flex()
-                        .flex_col()
-                        .gap(px(4.))
-                        .child(div().text_size(px(12.5)).font_weight(FontWeight::SEMIBOLD).text_color(rgb(0x4f5878)).child(item.question))
-                        .child(div().text_size(px(12.5)).text_color(rgba(INK)).child(answer_text))
-                        .child(div().text_size(px(11.5)).text_color(rgb(0x7f86a3)).child(format!("{time_part}{delivery}")))
-                })))
-            })
+            .when(open, |d| d.child(list_el))
             .into_any_element()
     }
 }
@@ -625,6 +709,14 @@ mod tests {
         assert_eq!(ago_from(now, now - 5 * 60_000), "5 分钟前");
         assert_eq!(ago_from(now, now - 3 * 3600_000), "3 小时前");
         assert_eq!(ago_from(now, now - 48 * 3600_000), "2 天前");
+    }
+
+    #[test]
+    fn inquiry_narrow_breakpoint_is_640() {
+        assert!(super::is_inquiry_narrow(640.0));
+        assert!(super::is_inquiry_narrow(480.0));
+        assert!(!super::is_inquiry_narrow(641.0));
+        assert!(!super::is_inquiry_narrow(960.0));
     }
 
     #[test]
