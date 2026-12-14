@@ -914,7 +914,7 @@ impl Hub {
         .detach();
     }
 
-    fn check_app_update_cmd(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn check_app_update_cmd(&mut self, cx: &mut Context<Self>) {
         if self.services.checking_app_update {
             return;
         }

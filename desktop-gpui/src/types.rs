@@ -538,3 +538,34 @@ pub struct AppUpdate {
     pub exe: String,
     pub manifest: String,
 }
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct NativeSession {
+    pub id: String,
+    pub title: Option<String>,
+    pub cwd: Option<String>,
+    pub updated_at: Option<String>,
+    pub occupied_by: Option<String>,
+    pub current: bool,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SessionBinding {
+    pub agent_id: String,
+    /// 固定为 `member`。
+    pub target: String,
+    pub native_session_id: Option<String>,
+    pub native_cwd: Option<String>,
+    pub busy: bool,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct BindingChoice {
+    pub agent_id: String,
+    pub target: String,
+    pub native_session_id: Option<String>,
+    pub native_cwd: Option<String>,
+}

@@ -8,8 +8,11 @@
 mod backdrop;
 mod brain_jobs;
 mod data;
+mod dialogs;
 mod inquiries;
 mod md;
+mod member_panel;
+mod native_sessions;
 mod pages;
 mod plan_graph;
 mod prefs;
@@ -136,6 +139,11 @@ pub struct Hub {
     pub brain_jobs: brain_jobs::BrainJobsState,
     pub services: services_page::ServicesState,
     pub theme_picker: theme_picker::ThemePickerState,
+    pub dialogs: dialogs::DialogsState,
+    pub member_panel: member_panel::MemberPanelState,
+    pub native_sessions: native_sessions::NativeSessionsState,
+    pub archived_filter: bool,
+    pub renaming_conv: Option<(String, Entity<InputState>, String, Subscription)>,
     pub runtimes: HashMap<String, RuntimeSnapshot>,
     pub detail: Option<ConversationDetail>,
     pub room: Option<Room>,
@@ -199,7 +207,10 @@ impl Hub {
         let mut hub = Self {
             agents: Vec::new(), info: AppInfo::default(), leader: "Leader".into(), conversations: Vec::new(), own: OwnAvatars::default(),
             rooms_by_group: HashMap::new(), projects: HashMap::new(), open_inquiries: HashMap::new(), live_brain_jobs: HashMap::new(),
-            inquiries: Default::default(), brain_jobs: Default::default(), services: Default::default(), theme_picker: Default::default(), runtimes: HashMap::new(), detail: None, room: None,
+            inquiries: Default::default(), brain_jobs: Default::default(), services: Default::default(), theme_picker: Default::default(),
+            dialogs: Default::default(), member_panel: Default::default(), native_sessions: Default::default(),
+            archived_filter: false, renaming_conv: None,
+            runtimes: HashMap::new(), detail: None, room: None,
             screen: Screen::Chat, selected: prefs::get("hub.selected"), module: None, expanded: None, filter: Filter::All, booted: false, boot_error: None,
             toast: None, shared: Default::default(), wrapping: Default::default(),
             thumbs, scroller, input, search, sidebar_scroll: ScrollHandle::new(), sidebar_scrolled: false, faces: HashMap::new(),
@@ -291,7 +302,7 @@ impl Hub {
 
     /// 重新取会话列表；项目群顺带取它的成员会话和协作问答数（侧栏要画子栏、「N 问」角标）。
     pub fn refresh_list(&mut self, initial: bool, window: &mut Window, cx: &mut Context<Self>) {
-        let list = invoke::<Vec<Conversation>>(cx, "list_conversations", json!({ "search": "", "archived": false }));
+        let list = invoke::<Vec<Conversation>>(cx, "list_conversations", json!({ "search": "", "archived": self.archived_filter }));
         cx.spawn_in(window, async move |this, cx| {
             let conversations = match list.await { Ok(c) => c, Err(e) => { let _ = this.update(cx, |this, cx| this.toast(e, true, cx)); return; } };
             let groups: Vec<String> = conversations.iter().filter(|c| c.kind == "group").map(|c| c.id.clone()).collect();
@@ -330,6 +341,9 @@ impl Hub {
 
     /// main.ts 的 selectConversation：取详情；项目群按记住的模块（默认团队对话）打开。
     pub fn select_conversation(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
+        if self.member_panel.open && self.member_panel.conversation_id != id {
+            self.close_member_panel(cx);
+        }
         self.switching = Some(Instant::now());
         self.screen = Screen::Chat;
         self.selected = Some(id.clone());
@@ -438,6 +452,16 @@ impl Hub {
                 let _ = this.update(cx, |this, cx| if this.selected.as_deref() == Some(&d.conversation.id) { this.detail = Some(d); cx.notify(); });
             }
         }).detach();
+    }
+
+    /// 打开主题背景弹窗（侧栏底部「主题背景」按钮及外部入口复用）。
+    pub fn open_theme_modal(&mut self, cx: &mut Context<Self>) {
+        self.close_context_menu(cx);
+        self.theme_picker.modal_open = true;
+        if !self.theme_picker.loaded {
+            self.load_custom_backgrounds(cx);
+        }
+        cx.notify();
     }
 
     // ---------- 主题背景（theme_picker.ts） ----------
@@ -583,7 +607,7 @@ impl Render for Hub {
             // □ × 用 Noto Sans SC 会是全角大方块；Chromium 实际落到了 Segoe UI 上，这里也指定它。
             .font_family("Segoe UI").text_size(px(15.)).text_color(rgb(0x666d8c)).hover(|d| d.bg(rgba(0xffffff8c))).child(glyph);
         let main = self.main_area(window, cx);
-        let modal = self.render_services_modals(cx);
+        let overlays = self.render_all_overlays(window, cx);
         let toast = self.toast.clone();
         div().size_full().relative().font_family(SANS).text_size(px(14.)).text_color(rgba(INK))
             .child(img(bg).absolute().top_0().left_0().w(vp.width).h(vp.height))
@@ -594,7 +618,7 @@ impl Render for Hub {
                 .child(window_button("min", "−").on_click(|_, window, _| window.minimize_window()))
                 .child(window_button("max", "□").on_click(|_, window, _| window.zoom_window()))
                 .child(window_button("close", "×").on_click(|_, _, cx| cx.quit())))
-            .children(modal)
+            .children(overlays)
             // 提示条（#toast）：底部居中的玻璃小条，错误是淡红字。
             .when_some(toast, |d, (text, error, _)| d.child(div().absolute().bottom(px(28.)).left_0().right_0().flex().justify_center()
                 .child(div().max_w(px(560.)).px(px(16.)).py(px(9.)).rounded(px(12.)).bg(rgba(0xfbfbffeb)).border_1().border_color(rgba(0xffffffeb))

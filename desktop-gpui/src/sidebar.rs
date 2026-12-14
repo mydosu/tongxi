@@ -1,8 +1,20 @@
 //! 侧栏（main.ts 的 app 骨架 + renderList）。数值取自 Chromium 里跑真实 CSS 的计算样式（tools/gen_ref.py）。
 
-use gpui_kit::{component::input::Input, prelude::FluentBuilder as _, *};
+use gpui_kit::{
+    component::input::{Input, InputEvent, InputState},
+    prelude::FluentBuilder as _,
+    *,
+};
+use serde_json::json;
 
-use crate::{data, text::Paragraph, ui::{self, icon, ACCENT2, INK, LINE}, Filter, Hub, Screen};
+use crate::{
+    data,
+    text::Paragraph,
+    transport::invoke,
+    types::Conversation,
+    ui::{self, icon, ACCENT2, INK, LINE},
+    Filter, Hub, Screen,
+};
 
 /// 侧栏宽：theme.css 默认 252，窗口 ≤1120 时 236。
 pub fn width(window_w: f32) -> f32 { if window_w <= 1120.0 { 236.0 } else { 252.0 } }
@@ -14,12 +26,15 @@ impl Hub {
         // shortcut: 搜索框只按会话标题在本地筛；网页是带 search 参数重新调 list_conversations（也搜消息内容）。
         let visible: Vec<usize> = (0..self.conversations.len()).filter(|&i| {
             let c = &self.conversations[i];
-            (filter == Filter::All || (filter == Filter::Direct) == (c.kind == "direct")) && (query.is_empty() || c.title.to_lowercase().contains(&query))
+            (filter == Filter::All || (filter == Filter::Direct) == (c.kind == "direct"))
+                && (query.is_empty() || c.title.to_lowercase().contains(&query) || c.preview.to_lowercase().contains(&query))
         }).collect();
+        let has_visible = !visible.is_empty();
         let items: Vec<AnyElement> = visible.into_iter().map(|i| self.conversation_row(i, cx)).collect();
         if !self.first_scroll_done() { self.scroll_sidebar_once(window); }
         let connected = self.agents.iter().filter(|a| self.runtimes.get(&a.id).is_some_and(|r| r.connection == "connected")).count();
         let muted = rgb(0x8d949e);
+        let has_update = self.services.app_update.is_some();
         div().w(px(width)).h_full().flex_none().flex().flex_col().pt(px(16.)).px(px(12.)).border_r_1().border_color(rgba(LINE))
             // 顶部：logo、同席 / AGENT HUB、版本号、新建；这一块是拖动窗口的地方。
             .child(div().id("brand").flex().items_center().gap(px(10.)).pt(px(2.)).px(px(6.)).pb(px(16.)).window_control_area(WindowControlArea::Drag)
@@ -28,9 +43,14 @@ impl Hub {
                     // 「同席」：19px 粗体、字间距 3px，120° 渐变字（#4f587f → #8a7cc0）。渐变 GPUI 文字填不了，逐字取渐变上的色。
                     .child(Paragraph::letters("同席", 19., 23.75, 3., FontWeight::BOLD, vec![rgb(0x5a6290).into(), rgb(0x7f74b4).into()]))
                     .child(div().mt(px(6.)).child(Paragraph::letters("AGENT HUB", 8.5, 12., 2.7, FontWeight::NORMAL, vec![rgb(0x898e94).into()]))))
-                .child(div().ml(px(10.)).px(px(5.)).py(px(3.)).rounded(px(5.)).text_size(px(11.)).text_color(rgb(0x8f949b)).child(self.info.version.clone()))
+                .child(div().id("app-version").ml(px(10.)).px(px(5.)).py(px(3.)).rounded(px(5.)).text_size(px(11.))
+                    .text_color(if has_update { self.btn } else { rgb(0x8f949b).into() })
+                    .when(has_update, |d| d.bg(self.btn.opacity(0.14)))
+                    .cursor_pointer().hover(|d| d.bg(rgba(0xffffff8c)))
+                    .on_click(cx.listener(|this, _, _, cx| this.check_app_update_cmd(cx)))
+                    .child(if self.info.version.is_empty() { "…".into() } else { self.info.version.clone() }))
                 .child(div().id("new-conversation").ml_auto().size(px(32.)).rounded(px(9.)).flex().items_center().justify_center().cursor_pointer().hover(|d| d.bg(rgba(0xffffff99)))
-                    .on_click(cx.listener(|this, _, _, cx| this.toast("新建会话的弹窗新桌面版还没做", true, cx)))
+                    .on_click(cx.listener(|this, _, window, cx| this.open_new_conversation(window, cx)))
                     .child(icon("plus", 19., rgb(0x7f74b4)))))
             .child(div().h(px(37.)).flex().items_center().gap(px(7.)).px(px(10.)).rounded(px(12.)).bg(rgba(0xffffff59))
                 .child(icon("search", 15., rgb(0x828891)))
@@ -44,12 +64,21 @@ impl Hub {
                         .on_click(cx.listener(move |this, _, _, cx| { this.filter = f; cx.notify(); })).child(label)
                 })))
             .child(div().mt(px(18.)).mx(px(6.)).mb(px(8.)).flex().items_center().h(px(17.))
-                .child(Paragraph::letters("最近会话", 12., 17., 0.6, FontWeight::NORMAL, vec![muted.into()]))
-                .child(div().id("archive-filter").ml_auto().flex().items_center().gap(px(4.)).px(px(6.)).text_size(px(10.)).text_color(muted).cursor_pointer()
-                    .on_click(cx.listener(|this, _, _, cx| this.toast("归档会话新桌面版还没做", true, cx)))
-                    .child(icon("archive", 13., muted)).child("归档")))
+                .child(Paragraph::letters(if self.archived_filter { "归档会话" } else { "最近会话" }, 12., 17., 0.6, FontWeight::NORMAL, vec![muted.into()]))
+                .child(div().id("archive-filter").ml_auto().flex().items_center().gap(px(4.)).px(px(6.)).py(px(2.)).rounded(px(6.)).text_size(px(10.))
+                    .text_color(if self.archived_filter { rgb(0x4b5373) } else { muted })
+                    .when(self.archived_filter, |d| d.bg(self.btn.opacity(0.14)))
+                    .hover(|d| d.bg(rgba(0xffffff8c)))
+                    .cursor_pointer()
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.archived_filter = !this.archived_filter;
+                        this.refresh_list(false, window, cx);
+                        cx.notify();
+                    }))
+                    .child(icon("archive", 13., if self.archived_filter { Hsla::from(rgb(0x4b5373)) } else { Hsla::from(muted) })).child("归档")))
             .child(div().id("conversations").track_scroll(&self.sidebar_scroll).flex_1().min_h_0().overflow_y_scroll().mx(px(-7.)).px(px(7.)).pt(px(4.)).pb(px(16.))
-                .when(self.booted && self.conversations.is_empty(), |d| d.child(div().px(px(12.)).py(px(20.)).text_size(px(12.)).text_color(muted).child("这里还没有会话")))
+                .when(self.booted && !has_visible, |d| d.child(div().px(px(12.)).py(px(20.)).text_size(px(12.)).text_color(muted)
+                    .child(if self.conversations.is_empty() { "这里还没有会话" } else { "没有匹配的会话" })))
                 .children(items))
             // 底部：成员与服务（数字是已连接的成员数）、主题背景。
             .child(div().mx(px(-12.)).px(px(12.)).pt(px(10.)).pb(px(12.)).border_t_1().border_color(rgba(LINE)).flex().gap(px(6.))
@@ -59,7 +88,7 @@ impl Hub {
                     .child(icon("settings", 19., rgba(INK))).child("成员与服务")
                     .child(div().ml_auto().px(px(6.)).py(px(2.)).rounded(px(5.)).bg(rgba(0xffffff99)).text_size(px(10.)).line_height(px(15.)).text_color(rgb(0x7f8996)).child(connected.to_string())))
                 .child(div().id("theme-link").size(px(38.)).rounded(px(12.)).flex().items_center().justify_center().cursor_pointer().hover(|d| d.bg(rgba(0xffffff8c)))
-                    .on_click(cx.listener(|this, _, _, cx| this.toast("主题背景面板新桌面版还没做", true, cx)))
+                    .on_click(cx.listener(|this, _, _, cx| this.open_theme_modal(cx)))
                     .child(icon("palette", 19., rgb(0x6c6aa8)))))
     }
 
@@ -73,6 +102,51 @@ impl Hub {
         let handle = self.sidebar_scroll.clone();
         let target = (ix + 2).min(self.conversations.len() - 1);
         window.on_next_frame(move |_, _| handle.scroll_to_item(target));
+    }
+
+    /// 启动侧栏会话就地改名（main.ts startInlineRename）。
+    pub fn start_inline_rename(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(conv) = self.conversations.iter().find(|c| c.id == id).cloned() else { return };
+        let original = conv.title.clone();
+        let inp = cx.new(|cx| InputState::new(window, cx).placeholder("会话名称").default_value(original.clone()));
+        let cid = id.clone();
+        let sub = cx.subscribe_in(&inp, window, move |this, _, ev: &InputEvent, window, cx| match ev {
+            InputEvent::PressEnter { .. } => this.commit_inline_rename(cid.clone(), window, cx),
+            InputEvent::Blur => this.commit_inline_rename(cid.clone(), window, cx),
+            _ => {}
+        });
+        self.renaming_conv = Some((id, inp, original, sub));
+        cx.notify();
+    }
+
+    fn commit_inline_rename(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((cur_id, inp, original, _sub)) = self.renaming_conv.take() else { return };
+        if cur_id != id {
+            return;
+        }
+        let next = inp.read(cx).value().trim().to_string();
+        if next.is_empty() || next == original {
+            cx.notify();
+            return;
+        }
+        let task = invoke::<Conversation>(cx, "rename_conversation", json!({ "id": id, "title": next }));
+        cx.spawn_in(window, async move |this, cx| {
+            let res = task.await;
+            let _ = this.update_in(cx, |this, window, cx| match res {
+                Ok(updated) => {
+                    if let Some(c) = this.conversations.iter_mut().find(|c| c.id == updated.id) {
+                        c.title = updated.title.clone();
+                    }
+                    if let Some(d) = this.detail.as_mut().filter(|d| d.conversation.id == updated.id) {
+                        d.conversation.title = updated.title;
+                    }
+                    this.toast("会话名称已更新", false, cx);
+                    this.refresh_list(false, window, cx);
+                }
+                Err(e) => this.toast(e, true, cx),
+            });
+        })
+        .detach();
     }
 
     fn conversation_row(&mut self, i: usize, cx: &mut Context<Self>) -> AnyElement {
@@ -97,13 +171,29 @@ impl Hub {
             c.members.first().and_then(|m| self.agents.iter().find(|a| &a.id == m)).map(|a| a.subtitle.clone()).unwrap_or_default()
         } else { format!("{} 位成员 · 新的讨论", c.members.len()) } };
         let time = (c.message_count > 0).then(|| data::hm(c.updated_at));
+        let renaming_inp = self
+            .renaming_conv
+            .as_ref()
+            .filter(|(rid, _, _, _)| rid == &id)
+            .map(|(_, inp, _, _)| inp.clone());
+        let id_ctx = id.clone();
         let row = div().id(("conv", i)).relative().h(px(60.)).mb(px(1.)).flex().items_center().gap(px(9.)).pl(px(9.)).pr(px(if active { 10. } else { 9. })).rounded(px(12.)).cursor_pointer()
             .when(active, |d| d.bg(self.btn.opacity(0.14)).child(div().absolute().left_0().top(px(13.)).w(px(3.)).h(px(32.)).rounded(px(3.)).bg(self.btn)))
             .when(!active, |d| d.hover(|d| d.bg(rgba(0xffffff66))))
             .on_click({ let id = id.clone(); cx.listener(move |this, _, window, cx| this.select_conversation(id.clone(), window, cx)) })
+            .on_mouse_down(MouseButton::Right, cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                cx.stop_propagation();
+                this.open_conversation_context_menu(id_ctx.clone(), ev.position, cx);
+            }))
             .child(avatar)
             .child(div().flex_1().min_w_0().flex().flex_col()
-                .child(div().text_size(px(13.)).line_height(px(19.)).font_weight(FontWeight::SEMIBOLD).text_color(rgba(INK)).truncate().child(c.title.clone()))
+                .child(match renaming_inp {
+                    Some(inp) => div().id("conv-inline-rename").h(px(22.)).px(px(6.)).rounded(px(5.)).bg(rgba(0xffffffd9)).border_1().border_color(self.btn)
+                        .on_click(|_, _, cx| cx.stop_propagation())
+                        .child(Input::new(&inp).appearance(false).text_size(px(12.5)))
+                        .into_any_element(),
+                    None => div().text_size(px(13.)).line_height(px(19.)).font_weight(FontWeight::SEMIBOLD).text_color(rgba(INK)).truncate().child(c.title.clone()).into_any_element(),
+                })
                 .child(div().mt(px(6.)).text_size(px(12.)).line_height(px(17.)).text_color(rgb(0x8b90a8)).truncate().child(preview)))
             // 右侧：协作问答角标（展开时不显示）+ 最后一条的时间，没有消息时是一个小灰点；展开的项目群这里让给展开钮。
             .when(!expanded, |d| d.child(div().flex_none().flex().flex_col().items_end().gap(px(5.)).text_size(px(12.)).text_color(rgb(0x98a0ab))
