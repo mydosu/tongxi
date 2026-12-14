@@ -2,7 +2,7 @@
 //! installConversationMenu / renderDiscussionControls / showModelSettings) + src/project_ui.ts (bindingDialog)
 //! 的 GPUI 一比一迁移。
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use gpui_kit::{
     component::input::{Input, InputEvent, InputState},
@@ -15,13 +15,23 @@ use serde_json::{json, Value};
 use crate::{
     harness_key,
     inquiries::ld,
-    member_panel::{effort_label, model_providers, panel_secondary_button, selected_provider},
-    native_sessions::{default_coordinator, plain_path, PROJECT_AGENTS},
+    member_panel::{
+        clamp_chars, effort_label, model_providers, selected_provider, should_disable_project_roster,
+    },
+    motion::OverlayKind,
+    native_sessions::{
+        default_coordinator, format_session_when, is_brain, normalize_session_title, plain_path,
+        short_session_id, PROJECT_AGENTS,
+    },
     prefs,
-    services_page::is_desktop_only_error,
-    transport::invoke,
-    types::{Conversation, ConversationDetail, Discussion, Project, RoleChoice, RuntimeSnapshot},
-    ui::{self, icon, primary_button, text_button, ACCENT2, INK, LINE},
+    services_page::remember_pick,
+    snapshot::base_agent,
+    transport::{invoke, supports_desktop_only},
+    types::{
+        BindingChoice, Conversation, ConversationDetail, Discussion, Project, RoleChoice,
+        RuntimeSnapshot,
+    },
+    ui::{self, icon, primary_button, text_button, ModalBackdropGuard, ACCENT2, INK, LINE},
     Filter, Hub, Screen,
 };
 
@@ -29,14 +39,13 @@ use crate::{
 pub enum NewConvKind {
     Direct,
     Group,
-    ProjectGroup,
 }
 
 impl NewConvKind {
     pub fn api_kind(self) -> &'static str {
         match self {
             Self::Direct => "direct",
-            Self::Group | Self::ProjectGroup => "group",
+            Self::Group => "group",
         }
     }
 }
@@ -51,14 +60,11 @@ pub fn folder_basename(path: &str) -> String {
         .to_string()
 }
 
-/// 校验新建会话表单输入并拼装 `create_conversation` 参数。
+/// 校验新建会话表单输入并拼装 `create_conversation` 参数（Q-05：仅私聊/群聊）。
 pub fn validate_and_build_create_args(
     kind: NewConvKind,
     title: &str,
     members: &[String],
-    project_name: &str,
-    project_root: &str,
-    selected_existing_project: Option<&str>,
 ) -> Result<Value, String> {
     let title = title.trim();
     if title.is_empty() {
@@ -73,19 +79,200 @@ pub fn validate_and_build_create_args(
     if kind == NewConvKind::Group && members.len() > 5 {
         return Err("普通群聊最多选择五位成员".into());
     }
-    if kind == NewConvKind::ProjectGroup && selected_existing_project.is_none() {
-        if project_name.trim().is_empty() {
-            return Err("请填写项目名称".into());
-        }
-        if project_root.trim().is_empty() {
-            return Err("请填写或选择项目目录".into());
-        }
-    }
     Ok(json!({
         "title": title,
         "kind": kind.api_kind(),
         "members": members,
     }))
+}
+
+/// 会话模型弹窗里的思考强度标签（G-054：`none|off` 显示为「关闭思考」）。
+pub fn session_effort_label(value: &str) -> &str {
+    match value {
+        "none" | "off" => "关闭思考",
+        _ => effort_label(value),
+    }
+}
+
+/// 切模型或提供商后保留兼容的思考强度（G-054）。
+pub fn retain_compatible_effort(current_effort: &str, new_efforts: &[String]) -> String {
+    if !current_effort.is_empty() && new_efforts.iter().any(|e| e == current_effort) {
+        current_effort.to_string()
+    } else {
+        String::new()
+    }
+}
+
+const DEFAULT_EFFORTS: [&str; 9] = [
+    "none", "off", "minimal", "low", "medium", "high", "xhigh", "max", "ultra",
+];
+
+/// 绑定项目弹窗内「各成员的会话」单行草稿（G-019）。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BindingPickerRow {
+    pub row_key: String,
+    pub agent_id: String,
+    pub is_seat: bool,
+    pub native_session_id: Option<String>,
+    pub native_cwd: Option<String>,
+}
+
+/// 初始化或重排绑定项目弹窗的原生会话挑选行（保留同一成员已添的额外平行会话行）。
+pub fn rebuild_binding_picker_rows(
+    existing: &[BindingPickerRow],
+    members: &[String],
+    coordinator: &str,
+    next_seq: &mut usize,
+) -> Vec<BindingPickerRow> {
+    let mut base_rows: Vec<BindingPickerRow> = Vec::new();
+    if !coordinator.is_empty() {
+        let brain_id = format!("{coordinator}-brain");
+        let prev = existing
+            .iter()
+            .find(|r| !r.is_seat && r.agent_id == brain_id);
+        let key = prev.map(|r| r.row_key.clone()).unwrap_or_else(|| {
+            *next_seq += 1;
+            format!("row-{}", *next_seq)
+        });
+        base_rows.push(BindingPickerRow {
+            row_key: key,
+            agent_id: brain_id,
+            is_seat: false,
+            native_session_id: prev.and_then(|r| r.native_session_id.clone()),
+            native_cwd: prev.and_then(|r| r.native_cwd.clone()),
+        });
+    }
+    for m in members {
+        let prev = existing.iter().find(|r| !r.is_seat && &r.agent_id == m);
+        let key = prev.map(|r| r.row_key.clone()).unwrap_or_else(|| {
+            *next_seq += 1;
+            format!("row-{}", *next_seq)
+        });
+        base_rows.push(BindingPickerRow {
+            row_key: key,
+            agent_id: m.clone(),
+            is_seat: false,
+            native_session_id: prev.and_then(|r| r.native_session_id.clone()),
+            native_cwd: prev.and_then(|r| r.native_cwd.clone()),
+        });
+    }
+
+    let extra_seats: Vec<BindingPickerRow> = existing
+        .iter()
+        .filter(|r| r.is_seat && members.contains(&r.agent_id))
+        .cloned()
+        .collect();
+
+    let mut out = Vec::with_capacity(base_rows.len() + extra_seats.len());
+    for row in base_rows {
+        let aid = row.agent_id.clone();
+        let is_mem = !is_brain(&aid);
+        out.push(row);
+        if is_mem {
+            for s in &extra_seats {
+                if s.agent_id == aid {
+                    out.push(s.clone());
+                }
+            }
+        }
+    }
+    out
+}
+
+/// 在指定成员行之后插入一个额外平行会话（同一成员最多 3 个额外席位，即最多 4 个平行会话）。
+pub fn insert_extra_seat_row(rows: &mut Vec<BindingPickerRow>, after_key: &str, next_seq: &mut usize) -> bool {
+    let Some(idx) = rows.iter().position(|r| r.row_key == after_key) else {
+        return false;
+    };
+    let agent = rows[idx].agent_id.clone();
+    if is_brain(&agent) {
+        return false;
+    }
+    let extra_count = rows
+        .iter()
+        .filter(|r| r.is_seat && r.agent_id == agent)
+        .count();
+    if extra_count >= 3 {
+        return false;
+    }
+    let mut at = idx + 1;
+    while at < rows.len() && rows[at].is_seat && rows[at].agent_id == agent {
+        at += 1;
+    }
+    *next_seq += 1;
+    rows.insert(
+        at,
+        BindingPickerRow {
+            row_key: format!("row-{}", *next_seq),
+            agent_id: agent,
+            is_seat: true,
+            native_session_id: None,
+            native_cwd: None,
+        },
+    );
+    true
+}
+
+/// 白玻璃浮层次按钮（theme.css .secondary，G-067）。
+fn modal_secondary_button(
+    id: impl Into<ElementId>,
+    label: impl Into<SharedString>,
+    disabled: bool,
+) -> Stateful<Div> {
+    div()
+        .id(id)
+        .h(px(34.))
+        .px(px(14.))
+        .rounded(px(9.))
+        .bg(rgba(0xffffff8c))
+        .border_1()
+        .border_color(rgba(LINE))
+        .shadow(vec![BoxShadow {
+            color: rgba(0x464a8214).into(),
+            offset: point(px(0.), px(2.)),
+            blur_radius: px(6.),
+            spread_radius: px(0.),
+            inset: false,
+        }])
+        .flex()
+        .items_center()
+        .justify_center()
+        .gap(px(6.))
+        .text_size(px(12.5))
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(rgb(0x4a5275))
+        .when(disabled, |d| d.opacity(0.5))
+        .when(!disabled, |d| d.cursor_pointer().hover(|d| d.bg(rgba(0xffffffe6))))
+        .child(label.into())
+}
+
+/// 弹窗带前缀 SVG 图标的主按钮（对齐 theme.css .primary + icon）。
+fn modal_primary_icon_button(
+    id: impl Into<ElementId>,
+    btn: Hsla,
+    glyph: &'static str,
+    label: impl Into<SharedString>,
+    disabled: bool,
+) -> Stateful<Div> {
+    let mut hover_bg = btn;
+    hover_bg.l = (hover_bg.l * 0.94).clamp(0.0, 1.0);
+    div()
+        .id(id)
+        .h(px(34.))
+        .px(px(16.))
+        .rounded(px(9.))
+        .bg(btn)
+        .flex()
+        .items_center()
+        .justify_center()
+        .gap(px(7.))
+        .text_size(px(13.))
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(white())
+        .when(disabled, |d| d.opacity(0.42))
+        .when(!disabled, |d| d.cursor_pointer().hover(move |d| d.bg(hover_bg)))
+        .child(icon(glyph, 14., white()))
+        .child(label.into())
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -144,18 +331,8 @@ pub fn discussion_busy(job: Option<&Discussion>) -> bool {
 pub struct NewConversationModal {
     pub kind: NewConvKind,
     pub title_input: Entity<InputState>,
+    pub _title_sub: Subscription,
     pub selected_members: HashSet<String>,
-    /// 项目群专属字段
-    pub projects: Vec<Project>,
-    pub selected_project_id: Option<String>,
-    pub project_dropdown_open: bool,
-    pub project_name_input: Entity<InputState>,
-    pub project_root_input: Entity<InputState>,
-    pub _root_sub: Subscription,
-    pub coordinator: String,
-    pub coordinator_dropdown_open: bool,
-    pub summary_enabled: bool,
-    pub folder_hint: String,
     pub busy: bool,
     pub error: String,
 }
@@ -170,11 +347,17 @@ pub struct ProjectBindingModal {
     pub project_name_input: Entity<InputState>,
     pub project_root_input: Entity<InputState>,
     pub _root_sub: Subscription,
+    pub _name_sub: Subscription,
     pub coordinator: String,
     pub coordinator_dropdown_open: bool,
     pub saved_coordinator: Option<RoleChoice>,
+    pub picker_rows: Vec<BindingPickerRow>,
+    pub row_seq: usize,
+    pub open_picker_dd: Option<String>,
+    pub opened_seats: HashMap<String, Vec<String>>,
     pub summary_enabled: bool,
     pub release_armed: bool,
+    pub picking_folder: bool,
     pub folder_hint: String,
     pub busy: bool,
     pub error: String,
@@ -186,6 +369,7 @@ pub struct ConversationActionsModal {
     pub project_name: String,
     pub summary_enabled: bool,
     pub title_input: Entity<InputState>,
+    pub _title_sub: Subscription,
     pub busy: bool,
     pub error: String,
 }
@@ -217,6 +401,7 @@ pub struct SessionModelModal {
     pub model: String,
     pub effort: String,
     pub open_dropdown: Option<String>,
+    pub connecting: bool,
     pub busy: bool,
     pub error: String,
 }
@@ -239,6 +424,7 @@ pub enum ActiveDialog {
 pub struct DialogsState {
     pub active: Option<ActiveDialog>,
     pub context_menu: Option<ConversationContextMenu>,
+    pub modal_guard: ModalBackdropGuard,
 }
 
 impl Hub {
@@ -256,66 +442,39 @@ impl Hub {
     ) {
         self.close_context_menu(cx);
         let title_input = cx.new(|cx| InputState::new(window, cx).placeholder("例如：框架开发 / 今天的想法"));
-        let project_name_input = cx.new(|cx| InputState::new(window, cx).placeholder("例如：个人工具箱"));
-        let project_root_input =
-            cx.new(|cx| InputState::new(window, cx).placeholder("粘贴项目目录路径，或点「选择…」"));
-        let pname_for_sub = project_name_input.clone();
-        let title_for_sub = title_input.clone();
-        let root_sub = cx.subscribe_in(&project_root_input, window, move |_, state, event: &InputEvent, window, cx| {
-            if matches!(event, InputEvent::Change) {
-                let base = folder_basename(&state.read(cx).value());
-                if !base.is_empty() {
-                    if pname_for_sub.read(cx).value().trim().is_empty() {
-                        pname_for_sub.update(cx, |s, cx| s.set_value(base.clone(), window, cx));
-                    }
-                    if title_for_sub.read(cx).value().trim().is_empty() {
-                        title_for_sub.update(cx, |s, cx| s.set_value(base, window, cx));
+        let title_sub = cx.subscribe_in(&title_input, window, |this, inp, event: &InputEvent, window, cx| {
+            match event {
+                InputEvent::Change => {
+                    let val = inp.read(cx).value().to_string();
+                    if let Some(clamped) = clamp_chars(&val, 80) {
+                        inp.update(cx, |s, cx| s.set_value(clamped, window, cx));
                     }
                 }
+                InputEvent::PressEnter { .. } => {
+                    this.submit_new_conversation(window, cx);
+                }
+                _ => {}
             }
         });
+        title_input.update(cx, |s, cx| s.focus(window, cx));
 
         let selected_members = Self::default_members_for_kind(kind);
-        let members_vec: Vec<String> = selected_members.iter().cloned().collect();
-        let coordinator = default_coordinator(&members_vec, None);
 
         self.dialogs.active = Some(ActiveDialog::NewConversation(NewConversationModal {
             kind,
             title_input,
+            _title_sub: title_sub,
             selected_members,
-            projects: Vec::new(),
-            selected_project_id: None,
-            project_dropdown_open: false,
-            project_name_input,
-            project_root_input,
-            _root_sub: root_sub,
-            coordinator,
-            coordinator_dropdown_open: false,
-            summary_enabled: false,
-            folder_hint: String::new(),
             busy: false,
             error: String::new(),
         }));
         cx.notify();
-
-        let task = invoke::<Vec<Project>>(cx, "list_projects", json!({}));
-        cx.spawn(async move |this, cx| {
-            if let Ok(list) = task.await {
-                let _ = this.update(cx, |this, cx| {
-                    if let Some(ActiveDialog::NewConversation(m)) = this.dialogs.active.as_mut() {
-                        m.projects = list;
-                        cx.notify();
-                    }
-                });
-            }
-        })
-        .detach();
     }
 
     fn default_members_for_kind(kind: NewConvKind) -> HashSet<String> {
         match kind {
             NewConvKind::Direct => ["codex-win"].into_iter().map(String::from).collect(),
-            NewConvKind::Group | NewConvKind::ProjectGroup => ["hermes-win", "codex-win", "dsh-win"]
+            NewConvKind::Group => ["hermes-win", "codex-win", "dsh-win"]
                 .into_iter()
                 .map(String::from)
                 .collect(),
@@ -361,6 +520,11 @@ impl Hub {
             &members,
             saved_coordinator.as_ref().map(|c| c.agent.as_str()),
         );
+        for id in &members {
+            self.load_native_sessions_for(id.clone(), None, false, cx);
+        }
+        let mut row_seq = 0usize;
+        let picker_rows = rebuild_binding_picker_rows(&[], &members, &coordinator, &mut row_seq);
         let summary_enabled = current_project.as_ref().is_some_and(|p| p.summary_enabled);
         let selected_project_id = current_project.as_ref().map(|p| p.id.clone());
 
@@ -372,7 +536,16 @@ impl Hub {
             if matches!(event, InputEvent::Change) && pname_sub.read(cx).value().trim().is_empty() {
                 let base = folder_basename(&state.read(cx).value());
                 if !base.is_empty() {
-                    pname_sub.update(cx, |s, cx| s.set_value(base, window, cx));
+                    let clamped = clamp_chars(&base, 80).unwrap_or(base);
+                    pname_sub.update(cx, |s, cx| s.set_value(clamped, window, cx));
+                }
+            }
+        });
+        let name_sub = cx.subscribe_in(&project_name_input, window, |_, inp, event: &InputEvent, window, cx| {
+            if matches!(event, InputEvent::Change) {
+                let val = inp.read(cx).value().to_string();
+                if let Some(clamped) = clamp_chars(&val, 80) {
+                    inp.update(cx, |s, cx| s.set_value(clamped, window, cx));
                 }
             }
         });
@@ -387,11 +560,17 @@ impl Hub {
             project_name_input,
             project_root_input,
             _root_sub: root_sub,
+            _name_sub: name_sub,
             coordinator,
             coordinator_dropdown_open: false,
             saved_coordinator,
+            picker_rows,
+            row_seq,
+            open_picker_dd: None,
+            opened_seats: HashMap::new(),
             summary_enabled,
             release_armed: false,
+            picking_folder: false,
             folder_hint: String::new(),
             busy: false,
             error: String::new(),
@@ -403,6 +582,7 @@ impl Hub {
         cx.spawn(async move |this, cx| {
             let (projs, det) = (proj_task.await, detail_task.await);
             let _ = this.update(cx, |this, cx| {
+                let mut to_load: Vec<String> = Vec::new();
                 if let Some(ActiveDialog::ProjectBinding(m)) = this.dialogs.active.as_mut() {
                     if m.conversation_id == conv_id {
                         if let Ok(list) = projs {
@@ -416,6 +596,7 @@ impl Hub {
                                 .filter(|id| PROJECT_AGENTS.contains(&id.as_str()))
                                 .cloned()
                                 .collect();
+                            to_load = m.members.clone();
                             m.current_project = d.project.clone();
                             m.saved_coordinator = d.project_coordinator.clone();
                             if m.selected_project_id.is_none() {
@@ -428,9 +609,18 @@ impl Hub {
                                 &m.members,
                                 m.saved_coordinator.as_ref().map(|c| c.agent.as_str()),
                             );
+                            m.picker_rows = rebuild_binding_picker_rows(
+                                &m.picker_rows,
+                                &m.members,
+                                &m.coordinator,
+                                &mut m.row_seq,
+                            );
                         }
                         cx.notify();
                     }
+                }
+                for id in to_load {
+                    this.load_native_sessions_for(id, None, false, cx);
                 }
             });
         })
@@ -476,12 +666,27 @@ impl Hub {
             s.set_value(initial_title, window, cx);
             s
         });
+        let title_sub = cx.subscribe_in(&title_input, window, |this, inp, event: &InputEvent, window, cx| {
+            match event {
+                InputEvent::Change => {
+                    let val = inp.read(cx).value().to_string();
+                    if let Some(clamped) = clamp_chars(&val, 80) {
+                        inp.update(cx, |s, cx| s.set_value(clamped, window, cx));
+                    }
+                }
+                InputEvent::PressEnter { .. } => {
+                    this.submit_rename_from_actions(window, cx);
+                }
+                _ => {}
+            }
+        });
         self.dialogs.active = Some(ActiveDialog::ConversationActions(ConversationActionsModal {
             conversation,
             has_project,
             project_name,
             summary_enabled,
             title_input,
+            _title_sub: title_sub,
             busy: false,
             error: String::new(),
         }));
@@ -594,7 +799,7 @@ impl Hub {
         &mut self,
         conv_id: String,
         agent_id: Option<String>,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         self.close_context_menu(cx);
@@ -602,6 +807,7 @@ impl Hub {
             return;
         };
         if d.project.is_some() {
+            self.open_member_panel(conv_id, window, cx);
             return;
         }
         let chosen_agent = agent_id
@@ -637,6 +843,7 @@ impl Hub {
             model,
             effort,
             open_dropdown: None,
+            connecting: false,
             busy: false,
             error: String::new(),
         }));
@@ -645,6 +852,8 @@ impl Hub {
 
     pub fn close_dialog(&mut self, cx: &mut Context<Self>) {
         self.dialogs.active = None;
+        self.dialogs.modal_guard.clear();
+        self.motion.close_overlay("dialog-modal");
         cx.notify();
     }
 
@@ -709,29 +918,14 @@ impl Hub {
         }
         let kind = m.kind;
         let title = m.title_input.read(cx).value().to_string();
-        let pname = m.project_name_input.read(cx).value().to_string();
-        let proot = m.project_root_input.read(cx).value().to_string();
-        let existing_pid = m.selected_project_id.clone();
-        let coordinator = m.coordinator.clone();
-        let summary_enabled = m.summary_enabled;
-
-        let all_pool: Vec<String> = match kind {
-            NewConvKind::ProjectGroup => PROJECT_AGENTS.iter().map(|s| (*s).to_string()).collect(),
-            _ => self.agents.iter().map(|a| a.id.clone()).collect(),
-        };
-        let members: Vec<String> = all_pool
-            .into_iter()
+        let members: Vec<String> = self
+            .agents
+            .iter()
+            .map(|a| a.id.clone())
             .filter(|id| m.selected_members.contains(id))
             .collect();
 
-        let args = match validate_and_build_create_args(
-            kind,
-            &title,
-            &members,
-            &pname,
-            &proot,
-            existing_pid.as_deref(),
-        ) {
+        let args = match validate_and_build_create_args(kind, &title, &members) {
             Ok(v) => v,
             Err(e) => {
                 m.error = e;
@@ -744,130 +938,46 @@ impl Hub {
         m.error.clear();
         cx.notify();
 
-        if kind == NewConvKind::ProjectGroup {
-            let register_task = if existing_pid.is_none() {
-                Some(invoke::<Project>(
-                    cx,
-                    "register_project",
-                    json!({ "name": pname.trim(), "root": proot.trim() }),
-                ))
-            } else {
-                None
-            };
-            let create_task = invoke::<Conversation>(cx, "create_conversation", args);
-            cx.spawn_in(window, async move |this, cx| {
-                let res: Result<Conversation, String> = async {
-                    let project_id = match (existing_pid, register_task) {
-                        (Some(id), _) => id,
-                        (None, Some(rt)) => rt.await?.id,
-                        _ => return Err("缺少项目信息".into()),
-                    };
-                    let conv = create_task.await?;
-                    // 建群后立刻绑定项目、摘要和主脑
-                    let bind_res = this
-                        .update(cx, |_, cx| {
-                            invoke::<()>(
-                                cx,
-                                "bind_project",
-                                json!({ "conversationId": conv.id, "projectId": project_id }),
-                            )
-                        })
-                        .map_err(|_| "窗口已关闭".to_string())?
-                        .await;
-                    bind_res?;
-
-                    if summary_enabled {
-                        let sum_res = this
-                            .update(cx, |_, cx| {
-                                invoke::<Project>(
-                                    cx,
-                                    "set_project_summary",
-                                    json!({ "projectId": project_id, "enabled": true }),
-                                )
-                            })
-                            .map_err(|_| "窗口已关闭".to_string())?
-                            .await;
-                        sum_res?;
-                    }
-
-                    if !coordinator.is_empty() {
-                        let coord_res = this
-                            .update(cx, |_, cx| {
-                                invoke::<ConversationDetail>(
-                                    cx,
-                                    "set_project_coordinator",
-                                    json!({
-                                        "conversationId": conv.id,
-                                        "coordinator": { "agent": coordinator, "model": null, "effort": null },
-                                    }),
-                                )
-                            })
-                            .map_err(|_| "窗口已关闭".to_string())?
-                            .await;
-                        coord_res?;
-                    }
-                    Ok(conv)
+        let task = invoke::<Conversation>(cx, "create_conversation", args);
+        cx.spawn_in(window, async move |this, cx| {
+            let res = task.await;
+            let _ = this.update_in(cx, |this, window, cx| match res {
+                Ok(conv) => {
+                    this.close_dialog(cx);
+                    this.archived_filter = false;
+                    this.filter = Filter::All;
+                    this.search.update(cx, |s, cx| s.set_value("", window, cx));
+                    this.refresh_list(false, window, cx);
+                    this.select_conversation(conv.id, window, cx);
+                    this.toast("新的会话已创建", false, cx);
                 }
-                .await;
-
-                let _ = this.update_in(cx, |this, window, cx| match res {
-                    Ok(conv) => {
-                        this.dialogs.active = None;
-                        this.archived_filter = false;
-                        this.filter = Filter::All;
-                        this.search.update(cx, |s, cx| s.set_value("", window, cx));
-                        this.refresh_list(false, window, cx);
-                        this.select_conversation(conv.id, window, cx);
-                        this.toast("新的项目群已创建", false, cx);
+                Err(e) => {
+                    let msg = ui::relabel(&e, &this.leader);
+                    if let Some(ActiveDialog::NewConversation(m)) = this.dialogs.active.as_mut() {
+                        m.busy = false;
+                        m.error = msg;
                     }
-                    Err(e) => {
-                        if let Some(ActiveDialog::NewConversation(m)) = this.dialogs.active.as_mut() {
-                            m.busy = false;
-                            m.error = e;
-                        }
-                        cx.notify();
-                    }
-                });
-            })
-            .detach();
-        } else {
-            let task = invoke::<Conversation>(cx, "create_conversation", args);
-            cx.spawn_in(window, async move |this, cx| {
-                let res = task.await;
-                let _ = this.update_in(cx, |this, window, cx| match res {
-                    Ok(conv) => {
-                        this.dialogs.active = None;
-                        this.archived_filter = false;
-                        this.filter = Filter::All;
-                        this.search.update(cx, |s, cx| s.set_value("", window, cx));
-                        this.refresh_list(false, window, cx);
-                        this.select_conversation(conv.id, window, cx);
-                        this.toast("新的会话已创建", false, cx);
-                    }
-                    Err(e) => {
-                        if let Some(ActiveDialog::NewConversation(m)) = this.dialogs.active.as_mut() {
-                            m.busy = false;
-                            m.error = e;
-                        }
-                        cx.notify();
-                    }
-                });
-            })
-            .detach();
-        }
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
     }
 
-    fn pick_folder_for_dialog(&mut self, for_binding: bool, window: &mut Window, cx: &mut Context<Self>) {
-        let start = match self.dialogs.active.as_ref() {
-            Some(ActiveDialog::NewConversation(m)) if !for_binding => {
-                Some(m.project_root_input.read(cx).value().trim().to_string())
-            }
-            Some(ActiveDialog::ProjectBinding(m)) if for_binding => {
-                Some(m.project_root_input.read(cx).value().trim().to_string())
-            }
-            _ => None,
+    fn pick_folder_for_binding_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !supports_desktop_only(cx) {
+            return;
         }
-        .filter(|s| !s.is_empty());
+        let Some(ActiveDialog::ProjectBinding(m)) = self.dialogs.active.as_mut() else {
+            return;
+        };
+        if m.picking_folder || m.busy {
+            return;
+        }
+        m.picking_folder = true;
+        let start = Some(m.project_root_input.read(cx).value().trim().to_string())
+            .filter(|s| !s.is_empty());
+        cx.notify();
 
         let task = invoke::<Option<String>>(
             cx,
@@ -877,29 +987,24 @@ impl Hub {
         cx.spawn_in(window, async move |this, cx| {
             let res = task.await;
             let _ = this.update_in(cx, |this, window, cx| {
-                match res {
-                    Ok(Some(path)) => match this.dialogs_mut_root(for_binding) {
-                        Some((root_inp, name_inp, hint)) => {
-                            *hint = String::new();
-                            root_inp.update(cx, |s, cx| s.set_value(path.clone(), window, cx));
-                            if name_inp.read(cx).value().trim().is_empty() {
+                let leader = this.leader.clone();
+                if let Some(ActiveDialog::ProjectBinding(m)) = this.dialogs.active.as_mut() {
+                    m.picking_folder = false;
+                    match res {
+                        Ok(Some(path)) => {
+                            m.folder_hint.clear();
+                            m.project_root_input.update(cx, |s, cx| s.set_value(path.clone(), window, cx));
+                            if m.project_name_input.read(cx).value().trim().is_empty() {
                                 let base = folder_basename(&path);
                                 if !base.is_empty() {
-                                    name_inp.update(cx, |s, cx| s.set_value(base, window, cx));
+                                    let clamped = clamp_chars(&base, 80).unwrap_or(base);
+                                    m.project_name_input.update(cx, |s, cx| s.set_value(clamped, window, cx));
                                 }
                             }
                         }
-                        None => {}
-                    },
-                    Ok(None) => {}
-                    Err(e) => {
-                        let msg = if is_desktop_only_error(&e) {
-                            "桌面系统选文件夹将在进程内核心接通后支持，请直接手填项目目录路径。".to_string()
-                        } else {
-                            e
-                        };
-                        if let Some((_, _, hint)) = this.dialogs_mut_root(for_binding) {
-                            *hint = msg;
+                        Ok(None) => {}
+                        Err(e) => {
+                            m.folder_hint = ui::relabel(&e, &leader);
                         }
                     }
                 }
@@ -909,23 +1014,26 @@ impl Hub {
         .detach();
     }
 
-    fn dialogs_mut_root(
-        &mut self,
-        for_binding: bool,
-    ) -> Option<(Entity<InputState>, Entity<InputState>, &mut String)> {
-        match self.dialogs.active.as_mut()? {
-            ActiveDialog::NewConversation(m) if !for_binding => Some((
-                m.project_root_input.clone(),
-                m.project_name_input.clone(),
-                &mut m.folder_hint,
-            )),
-            ActiveDialog::ProjectBinding(m) if for_binding => Some((
-                m.project_root_input.clone(),
-                m.project_name_input.clone(),
-                &mut m.folder_hint,
-            )),
-            _ => None,
-        }
+    fn connect_member_from_binding_modal(&mut self, base: String, cx: &mut Context<Self>) {
+        let task = invoke::<RuntimeSnapshot>(cx, format!("connect_{}", harness_key(&base)), json!({}));
+        cx.spawn(async move |this, cx| {
+            let res = task.await;
+            let _ = this.update(cx, |this, cx| match res {
+                Ok(snap) => {
+                    let name = this.global_name(&base);
+                    this.adopt_runtime(&base, snap, cx);
+                    this.load_native_sessions_for(base, None, true, cx);
+                    this.toast(format!("{name} 已连接"), false, cx);
+                    cx.notify();
+                }
+                Err(e) => {
+                    remember_pick(&base, true);
+                    this.toast(ui::relabel(&e, &this.leader), true, cx);
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
     }
 
     fn submit_project_binding(&mut self, unbind: bool, window: &mut Window, cx: &mut Context<Self>) {
@@ -945,6 +1053,8 @@ impl Hub {
         let had_members = !m.members.is_empty();
         let choosing_new_or_different =
             m.current_project.as_ref().is_none_or(|cp| selected_pid.as_deref() != Some(cp.id.as_str()));
+        let picker_rows = m.picker_rows.clone();
+        let existing_opened = m.opened_seats.clone();
 
         if !unbind && selected_pid.is_none() && (pname.is_empty() || proot.is_empty()) {
             m.error = "请填写项目名称和项目目录".into();
@@ -967,62 +1077,141 @@ impl Hub {
         };
 
         cx.spawn_in(window, async move |this, cx| {
-            let res: Result<(), String> = async {
+            enum BindOutcome {
+                Ok,
+                PartialSessionErr(String, HashMap<String, Vec<String>>),
+                Err(String),
+            }
+            let outcome: BindOutcome = async {
                 let project_id = if unbind {
                     None
                 } else if let Some(pid) = selected_pid {
                     Some(pid)
                 } else if let Some(rt) = reg_task {
-                    Some(rt.await?.id)
+                    match rt.await {
+                        Ok(p) => Some(p.id),
+                        Err(e) => return BindOutcome::Err(e),
+                    }
                 } else {
                     None
                 };
-                this.update(cx, |_, cx| {
+
+                let bind_fut = match this.update(cx, |_, cx| {
                     invoke::<()>(
                         cx,
                         "bind_project",
                         json!({ "conversationId": cid, "projectId": project_id }),
                     )
-                })
-                .map_err(|_| "窗口已关闭".to_string())?
-                .await?;
+                }) {
+                    Ok(t) => t,
+                    Err(_) => return BindOutcome::Err("窗口已关闭".into()),
+                };
+                if let Err(e) = bind_fut.await {
+                    return BindOutcome::Err(e);
+                }
 
                 if let Some(pid) = project_id {
-                    this.update(cx, |_, cx| {
+                    let sum_fut = match this.update(cx, |_, cx| {
                         invoke::<Project>(
                             cx,
                             "set_project_summary",
                             json!({ "projectId": pid, "enabled": summary_enabled }),
                         )
-                    })
-                    .map_err(|_| "窗口已关闭".to_string())?
-                    .await?;
+                    }) {
+                        Ok(t) => t,
+                        Err(_) => return BindOutcome::Err("窗口已关闭".into()),
+                    };
+                    if let Err(e) = sum_fut.await {
+                        return BindOutcome::Err(e);
+                    }
 
-                    if choosing_new_or_different && had_members && !coordinator.is_empty() {
-                        let same = saved_coord.as_ref().is_some_and(|c| c.agent == coordinator);
-                        let choice = RoleChoice {
-                            agent: coordinator,
-                            model: if same { saved_coord.as_ref().and_then(|c| c.model.clone()) } else { None },
-                            effort: if same { saved_coord.as_ref().and_then(|c| c.effort.clone()) } else { None },
-                        };
-                        this.update(cx, |_, cx| {
-                            invoke::<ConversationDetail>(
-                                cx,
-                                "set_project_coordinator",
-                                json!({ "conversationId": cid, "coordinator": choice }),
-                            )
-                        })
-                        .map_err(|_| "窗口已关闭".to_string())?
-                        .await?;
+                    if choosing_new_or_different && had_members {
+                        let mut opened = existing_opened;
+                        let session_res: Result<(), String> = async {
+                            if !coordinator.is_empty() {
+                                let same = saved_coord.as_ref().is_some_and(|c| c.agent == coordinator);
+                                let choice = RoleChoice {
+                                    agent: coordinator,
+                                    model: if same { saved_coord.as_ref().and_then(|c| c.model.clone()) } else { None },
+                                    effort: if same { saved_coord.as_ref().and_then(|c| c.effort.clone()) } else { None },
+                                };
+                                this.update(cx, |_, cx| {
+                                    invoke::<ConversationDetail>(
+                                        cx,
+                                        "set_project_coordinator",
+                                        json!({ "conversationId": cid, "coordinator": choice }),
+                                    )
+                                })
+                                .map_err(|_| "窗口已关闭".to_string())?
+                                .await?;
+                            }
+
+                            let mut bindings: Vec<BindingChoice> = Vec::with_capacity(picker_rows.len());
+                            let mut used: HashMap<String, usize> = HashMap::new();
+                            for row in &picker_rows {
+                                let agent_id = if row.is_seat {
+                                    let idx = used.get(&row.agent_id).copied().unwrap_or(0);
+                                    used.insert(row.agent_id.clone(), idx + 1);
+                                    let existing_id = opened
+                                        .get(&row.agent_id)
+                                        .and_then(|pool| pool.get(idx))
+                                        .cloned();
+                                    if let Some(sid) = existing_id {
+                                        sid
+                                    } else {
+                                        let aid = row.agent_id.clone();
+                                        let sid = this
+                                            .update(cx, |_, cx| {
+                                                invoke::<String>(
+                                                    cx,
+                                                    "add_project_seat",
+                                                    json!({
+                                                        "conversationId": cid,
+                                                        "agentId": aid,
+                                                        "label": Value::Null,
+                                                    }),
+                                                )
+                                            })
+                                            .map_err(|_| "窗口已关闭".to_string())?
+                                            .await?;
+                                        opened.entry(row.agent_id.clone()).or_default().push(sid.clone());
+                                        sid
+                                    }
+                                } else {
+                                    row.agent_id.clone()
+                                };
+                                bindings.push(BindingChoice {
+                                    agent_id,
+                                    target: "member".into(),
+                                    native_session_id: row.native_session_id.clone(),
+                                    native_cwd: row.native_cwd.clone(),
+                                });
+                            }
+
+                            this.update(cx, |_, cx| {
+                                invoke::<Vec<crate::types::SessionBinding>>(
+                                    cx,
+                                    "bind_project_sessions",
+                                    json!({ "conversationId": cid, "bindings": bindings }),
+                                )
+                            })
+                            .map_err(|_| "窗口已关闭".to_string())?
+                            .await?;
+                            Ok(())
+                        }
+                        .await;
+                        if let Err(e) = session_res {
+                            return BindOutcome::PartialSessionErr(e, opened);
+                        }
                     }
                 }
-                Ok(())
+                BindOutcome::Ok
             }
             .await;
 
-            let _ = this.update_in(cx, |this, window, cx| match res {
-                Ok(()) => {
-                    this.dialogs.active = None;
+            let _ = this.update_in(cx, |this, window, cx| match outcome {
+                BindOutcome::Ok => {
+                    this.close_dialog(cx);
                     this.refresh_list(false, window, cx);
                     if this.selected.as_deref() == Some(&cid) && this.screen == Screen::Chat {
                         this.select_conversation(cid.clone(), window, cx);
@@ -1032,10 +1221,25 @@ impl Hub {
                     }
                     this.toast("项目绑定已更新", false, cx);
                 }
-                Err(e) => {
+                BindOutcome::PartialSessionErr(e, opened) => {
+                    // 项目已经绑上：刷新背后的界面，弹窗留着改完再保存（重复绑定无副作用）。
+                    this.refresh_list(false, window, cx);
+                    if this.selected.as_deref() == Some(&cid) && this.screen == Screen::Chat {
+                        this.select_conversation(cid.clone(), window, cx);
+                    }
+                    let msg = ui::relabel(&format!("项目已绑定，但会话绑定未完成：{e}"), &this.leader);
+                    if let Some(ActiveDialog::ProjectBinding(m)) = this.dialogs.active.as_mut() {
+                        m.opened_seats = opened;
+                        m.busy = false;
+                        m.error = msg;
+                    }
+                    cx.notify();
+                }
+                BindOutcome::Err(e) => {
+                    let msg = ui::relabel(&e, &this.leader);
                     if let Some(ActiveDialog::ProjectBinding(m)) = this.dialogs.active.as_mut() {
                         m.busy = false;
-                        m.error = e;
+                        m.error = msg;
                     }
                     cx.notify();
                 }
@@ -1065,6 +1269,7 @@ impl Hub {
         cx.spawn_in(window, async move |this, cx| {
             let res = task.await;
             let _ = this.update_in(cx, |this, window, cx| {
+                let leader = this.leader.clone();
                 if let Some(ActiveDialog::ProjectBinding(m)) = this.dialogs.active.as_mut() {
                     m.busy = false;
                     m.release_armed = false;
@@ -1072,13 +1277,15 @@ impl Hub {
                         Ok(list) => {
                             m.projects = list;
                             m.selected_project_id = None;
+                            m.summary_enabled = false;
                             if let Some(rel) = released {
                                 let root = plain_path(&rel.root).to_string();
                                 m.project_root_input.update(cx, |s, cx| s.set_value(root, window, cx));
                             }
                             m.error.clear();
+                            m.project_name_input.update(cx, |s, cx| s.focus(window, cx));
                         }
-                        Err(e) => m.error = e,
+                        Err(e) => m.error = ui::relabel(&e, &leader),
                     }
                     cx.notify();
                 }
@@ -1110,7 +1317,7 @@ impl Hub {
             let res = task.await;
             let _ = this.update_in(cx, |this, window, cx| match res {
                 Ok(_) => {
-                    this.dialogs.active = None;
+                    this.close_dialog(cx);
                     this.refresh_list(false, window, cx);
                     if this.selected.as_deref() == Some(&cid) && this.screen == Screen::Chat {
                         this.select_conversation(cid, window, cx);
@@ -1118,9 +1325,10 @@ impl Hub {
                     this.toast("会话名称已更新", false, cx);
                 }
                 Err(e) => {
+                    let msg = ui::relabel(&e, &this.leader);
                     if let Some(ActiveDialog::ConversationActions(m)) = this.dialogs.active.as_mut() {
                         m.busy = false;
-                        m.error = e;
+                        m.error = msg;
                     }
                     cx.notify();
                 }
@@ -1146,8 +1354,8 @@ impl Hub {
             let res = task.await;
             let _ = this.update_in(cx, |this, window, cx| match res {
                 Ok(()) => {
-                    prefs::set(&format!("hub.draft.{cid}"), "");
-                    this.dialogs.active = None;
+                    prefs::remove(&format!("hub.draft.{cid}"));
+                    this.close_dialog(cx);
                     if this.member_panel.conversation_id == cid {
                         this.close_member_panel(cx);
                     }
@@ -1155,7 +1363,7 @@ impl Hub {
                         this.detail = None;
                         this.room = None;
                         this.selected = None;
-                        prefs::set("hub.selected", "");
+                        prefs::remove("hub.selected");
                         let next_id = this
                             .conversations
                             .iter()
@@ -1171,16 +1379,18 @@ impl Hub {
                     this.toast("会话已删除", false, cx);
                 }
                 Err(e) => {
-                    if e.contains("会话不存在") {
-                        this.dialogs.active = None;
+                    let msg = ui::relabel(&e, &this.leader);
+                    if msg.contains("会话不存在") {
+                        this.close_dialog(cx);
                         this.refresh_list(false, window, cx);
                         this.toast("会话已不存在，已从列表移除", false, cx);
                         return;
                     }
                     if let Some(ActiveDialog::DeleteConfirm(m)) = this.dialogs.active.as_mut() {
                         m.busy = false;
-                        m.error = e;
+                        m.error = msg.clone();
                     }
+                    this.toast(msg, true, cx);
                     cx.notify();
                 }
             });
@@ -1221,14 +1431,24 @@ impl Hub {
             })
             .collect();
         cx.spawn(async move |this, cx| {
+            let mut failed: Vec<(String, String)> = Vec::new();
             for (id, t) in tasks {
-                if let Ok(snap) = t.await {
-                    let _ = this.update(cx, |this, cx| {
-                        this.adopt_runtime(&id, snap, cx);
-                    });
+                match t.await {
+                    Ok(snap) => {
+                        let _ = this.update(cx, |this, cx| {
+                            this.adopt_runtime(&id, snap, cx);
+                        });
+                    }
+                    Err(e) => failed.push((id, e)),
                 }
             }
             let _ = this.update(cx, |this, cx| {
+                if let Some((_first_id, first_err)) = failed.first() {
+                    for (id, _) in &failed {
+                        remember_pick(id, true);
+                    }
+                    this.toast(ui::relabel(first_err, &this.leader), true, cx);
+                }
                 if let Some(ActiveDialog::GroupDiscussion(m)) = this.dialogs.active.as_mut() {
                     m.connecting = false;
                 }
@@ -1256,6 +1476,7 @@ impl Hub {
         cx.spawn(async move |this, cx| {
             let res = task.await;
             let _ = this.update(cx, |this, cx| {
+                let leader = this.leader.clone();
                 if let Some(ActiveDialog::GroupDiscussion(m)) = this.dialogs.active.as_mut() {
                     m.busy = false;
                     match res {
@@ -1263,7 +1484,7 @@ impl Hub {
                             m.discussion = Some(d.clone());
                             this.adopt_discussion(d, cx);
                         }
-                        Err(e) => m.error = e,
+                        Err(e) => m.error = ui::relabel(&e, &leader),
                     }
                 }
                 cx.notify();
@@ -1306,7 +1527,7 @@ impl Hub {
             let _ = this.update_in(cx, |this, window, cx| match res {
                 Ok(_) => {
                     let name = this.member_name(&aid);
-                    this.dialogs.active = None;
+                    this.close_dialog(cx);
                     if this.selected.as_deref() == Some(&cid) && this.screen == Screen::Chat {
                         this.select_conversation(cid, window, cx);
                     }
@@ -1320,9 +1541,10 @@ impl Hub {
                     );
                 }
                 Err(e) => {
+                    let msg = ui::relabel(&e, &this.leader);
                     if let Some(ActiveDialog::SessionModel(m)) = this.dialogs.active.as_mut() {
                         m.busy = false;
-                        m.error = e;
+                        m.error = msg;
                     }
                     cx.notify();
                 }
@@ -1466,7 +1688,7 @@ impl Hub {
     }
 
     fn render_modal_shell(
-        &self,
+        &mut self,
         id: &'static str,
         max_w: f32,
         title: String,
@@ -1474,76 +1696,53 @@ impl Hub {
         body: AnyElement,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        div()
-            .id(id)
-            .absolute()
-            .inset_0()
-            .occlude()
-            .bg(rgba(0x403e6433))
-            .flex()
-            .items_center()
-            .justify_center()
-            .p(px(24.))
-            .on_click(cx.listener(|this, _, _, cx| this.close_dialog(cx)))
-            .child(
-                div()
-                    .id(SharedString::from(format!("{id}-card")))
-                    .w_full()
-                    .max_w(px(max_w))
-                    .max_h(px(680.))
-                    .overflow_y_scroll()
-                    .rounded(px(18.))
-                    .bg(rgba(0xfbfbffeb))
-                    .border_1()
-                    .border_color(rgba(LINE))
-                    .shadow(vec![BoxShadow {
-                        color: rgba(0x464a821a).into(),
-                        offset: point(px(0.), px(12.)),
-                        blur_radius: px(32.),
-                        spread_radius: px(0.),
-                        inset: false,
-                    }])
-                    .p(px(26.))
-                    .flex()
-                    .flex_col()
-                    .gap(px(14.))
-                    .on_click(|_, _, cx| cx.stop_propagation())
-                    .child(
-                        div()
-                            .flex()
-                            .items_start()
-                            .justify_between()
-                            .gap(px(10.))
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .flex()
-                                    .flex_col()
-                                    .gap(px(4.))
-                                    .child(div().text_size(px(18.)).font_weight(FontWeight::SEMIBOLD).text_color(rgba(INK)).child(title))
-                                    .child(div().text_size(px(12.)).text_color(rgb(0x666d8c)).child(subtitle)),
-                            )
-                            .child(
-                                div()
-                                    .id(SharedString::from(format!("{id}-close")))
-                                    .size(px(30.))
-                                    .flex_none()
-                                    .rounded(px(8.))
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .text_size(px(16.))
-                                    .text_color(rgb(0x666d8c))
-                                    .cursor_pointer()
-                                    .hover(|d| d.bg(rgba(0xffffffcc)))
-                                    .on_click(cx.listener(|this, _, _, cx| this.close_dialog(cx)))
-                                    .child("×"),
-                            ),
-                    )
-                    .child(body),
-            )
-            .into_any_element()
+        self.motion.open_overlay("dialog-modal", OverlayKind::Modal);
+        let frame = self.motion.overlay_frame("dialog-modal");
+        let guard = self.dialogs.modal_guard.clone();
+        let inner_body = div()
+            .id(SharedString::from(format!("{id}-body")))
+            .on_click(cx.listener(|this, _, _, cx| {
+                let mut changed = false;
+                match this.dialogs.active.as_mut() {
+                    Some(ActiveDialog::ProjectBinding(m)) => {
+                        if m.project_dropdown_open || m.coordinator_dropdown_open || m.open_picker_dd.is_some() {
+                            m.project_dropdown_open = false;
+                            m.coordinator_dropdown_open = false;
+                            m.open_picker_dd = None;
+                            changed = true;
+                        }
+                    }
+                    Some(ActiveDialog::GroupDiscussion(m)) => {
+                        if m.rounds_open {
+                            m.rounds_open = false;
+                            changed = true;
+                        }
+                    }
+                    Some(ActiveDialog::SessionModel(m)) => {
+                        if m.open_dropdown.take().is_some() {
+                            changed = true;
+                        }
+                    }
+                    _ => {}
+                }
+                if changed {
+                    cx.notify();
+                }
+            }))
+            .child(body);
+        let animated_body = self.motion.apply_modal_in("dialog-modal", inner_body);
+
+        ui::modal_shell(
+            id,
+            max_w,
+            title,
+            subtitle,
+            frame.backdrop_alpha,
+            guard,
+            animated_body.into_any_element(),
+            cx.listener(|this, _, _, cx| this.close_dialog(cx)),
+        )
+        .into_any_element()
     }
 
     fn render_new_conversation_modal(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
@@ -1555,16 +1754,7 @@ impl Hub {
         let busy = m.busy;
         let err = m.error.clone();
         let title_input = m.title_input.clone();
-        let project_name_input = m.project_name_input.clone();
-        let project_root_input = m.project_root_input.clone();
         let selected_members = m.selected_members.clone();
-        let selected_pid = m.selected_project_id.clone();
-        let projects = m.projects.clone();
-        let coordinator = m.coordinator.clone();
-        let summary_enabled = m.summary_enabled;
-        let folder_hint = m.folder_hint.clone();
-        let proj_dd_open = m.project_dropdown_open;
-        let coord_dd_open = m.coordinator_dropdown_open;
 
         let kind_tabs = div()
             .p(px(3.))
@@ -1574,8 +1764,7 @@ impl Hub {
             .gap(px(4.))
             .children([
                 (NewConvKind::Direct, "chat", "私聊"),
-                (NewConvKind::Group, "group", "普通群聊"),
-                (NewConvKind::ProjectGroup, "settings", "项目群"),
+                (NewConvKind::Group, "group", "群聊"),
             ].into_iter().enumerate().map(|(i, (k, ic, lbl))| {
                 let on = kind == k;
                 div()
@@ -1607,8 +1796,6 @@ impl Hub {
                             if m.kind != k {
                                 m.kind = k;
                                 m.selected_members = Self::default_members_for_kind(k);
-                                let members_vec: Vec<String> = m.selected_members.iter().cloned().collect();
-                                m.coordinator = default_coordinator(&members_vec, None);
                                 m.error.clear();
                             }
                             cx.notify();
@@ -1618,15 +1805,7 @@ impl Hub {
                     .child(lbl)
             }));
 
-        let member_pool: Vec<crate::types::Agent> = if kind == NewConvKind::ProjectGroup {
-            PROJECT_AGENTS
-                .iter()
-                .filter_map(|id| self.agents.iter().find(|a| &a.id == id).cloned())
-                .collect()
-        } else {
-            self.agents.clone()
-        };
-
+        let member_pool = self.agents.clone();
         let faces: Vec<_> = member_pool
             .iter()
             .map(|agent| self.agent_face(&agent.id))
@@ -1640,15 +1819,14 @@ impl Hub {
                 let aid = agent.id.clone();
                 div()
                     .id(("new-conv-member", i))
-                    .px(px(10.))
-                    .py(px(8.))
-                    .rounded(px(10.))
-                    .bg(if checked { btn.opacity(0.14) } else { rgba(0xffffff73).into() })
-                    .border_1()
-                    .border_color(if checked { btn.opacity(0.4) } else { rgba(LINE).into() })
+                    .px(px(8.))
+                    .py(px(6.))
+                    .rounded(px(9.))
+                    .bg(if checked { btn.opacity(0.14) } else { transparent_black() })
+                    .hover(|d| d.bg(rgba(0xffffff80)))
                     .flex()
                     .items_center()
-                    .gap(px(10.))
+                    .gap(px(9.))
                     .cursor_pointer()
                     .on_click(cx.listener(move |this, _, _, cx| {
                         if let Some(ActiveDialog::NewConversation(m)) = this.dialogs.active.as_mut() {
@@ -1659,10 +1837,6 @@ impl Hub {
                                 m.selected_members.remove(&aid);
                             } else {
                                 m.selected_members.insert(aid.clone());
-                            }
-                            let cur: Vec<String> = m.selected_members.iter().cloned().collect();
-                            if !m.selected_members.contains(&m.coordinator) {
-                                m.coordinator = default_coordinator(&cur, None);
                             }
                             cx.notify();
                         }
@@ -1677,19 +1851,9 @@ impl Hub {
                             .items_center()
                             .justify_center()
                             .when(checked, |d| d.child(div().size(px(8.)).rounded_full().bg(btn)))
+                            .into_any_element()
                     } else {
-                        div()
-                            .size(px(15.))
-                            .rounded(px(4.))
-                            .border_1()
-                            .border_color(if checked { btn } else { rgb(0xb0b7c8).into() })
-                            .bg(if checked { btn } else { transparent_black() })
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .text_size(px(10.))
-                            .text_color(white())
-                            .when(checked, |d| d.child("✓"))
+                        ui::checkbox(("new-conv-cb", i), checked, btn, false).into_any_element()
                     })
                     .child(ui::face(&face, 28., 8., 1.))
                     .child(
@@ -1706,276 +1870,9 @@ impl Hub {
             })
             .collect();
 
-        let project_extra = if kind == NewConvKind::ProjectGroup {
-            let selected_proj_name = selected_pid
-                .as_ref()
-                .and_then(|pid| projects.iter().find(|p| &p.id == pid))
-                .map(|p| p.name.clone())
-                .unwrap_or_else(|| "登记新项目".into());
-            let selected_proj_root = selected_pid
-                .as_ref()
-                .and_then(|pid| projects.iter().find(|p| &p.id == pid))
-                .map(|p| plain_path(&p.root).to_string());
-            let checked_list: Vec<String> = PROJECT_AGENTS
-                .iter()
-                .filter(|id| selected_members.contains(**id))
-                .map(|s| (*s).to_string())
-                .collect();
-            let coord_name = if coordinator.is_empty() {
-                "请选择主脑".into()
-            } else {
-                self.global_name(&coordinator)
-            };
-
-            Some(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(10.))
-                    .child(
-                        div()
-                            .relative()
-                            .flex()
-                            .flex_col()
-                            .gap(px(4.))
-                            .child(div().text_size(px(12.)).text_color(rgb(0x666d8c)).child("项目绑定"))
-                            .child(
-                                div()
-                                    .id("new-proj-choice")
-                                    .h(px(34.))
-                                    .px(px(10.))
-                                    .rounded(px(8.))
-                                    .bg(rgba(0xffffff73))
-                                    .border_1()
-                                    .border_color(rgba(LINE))
-                                    .flex()
-                                    .items_center()
-                                    .justify_between()
-                                    .text_size(px(12.5))
-                                    .text_color(rgba(INK))
-                                    .cursor_pointer()
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        if let Some(ActiveDialog::NewConversation(m)) = this.dialogs.active.as_mut() {
-                                            m.project_dropdown_open = !m.project_dropdown_open;
-                                            m.coordinator_dropdown_open = false;
-                                            cx.notify();
-                                        }
-                                    }))
-                                    .child(selected_proj_name)
-                                    .child(div().text_size(px(11.)).text_color(rgba(ACCENT2)).child("⌄")),
-                            )
-                            .when(proj_dd_open, |d| {
-                                d.child(
-                                    div()
-                                        .p(px(4.))
-                                        .rounded(px(10.))
-                                        .bg(rgba(0xfbfbfffa))
-                                        .border_1()
-                                        .border_color(rgba(LINE))
-                                        .flex()
-                                        .flex_col()
-                                        .child(
-                                            div()
-                                                .id("new-proj-opt-new")
-                                                .px(px(8.))
-                                                .py(px(6.))
-                                                .rounded(px(6.))
-                                                .text_size(px(12.))
-                                                .cursor_pointer()
-                                                .hover(|d| d.bg(rgba(0xa598d81f)))
-                                                .on_click(cx.listener(|this, _, _, cx| {
-                                                    if let Some(ActiveDialog::NewConversation(m)) = this.dialogs.active.as_mut() {
-                                                        m.selected_project_id = None;
-                                                        m.project_dropdown_open = false;
-                                                    }
-                                                    cx.notify();
-                                                }))
-                                                .child("登记新项目"),
-                                        )
-                                        .children(projects.iter().enumerate().map(|(idx, pr)| {
-                                            let pid = pr.id.clone();
-                                            div()
-                                                .id(("new-proj-opt", idx))
-                                                .px(px(8.))
-                                                .py(px(6.))
-                                                .rounded(px(6.))
-                                                .text_size(px(12.))
-                                                .cursor_pointer()
-                                                .hover(|d| d.bg(rgba(0xa598d81f)))
-                                                .on_click(cx.listener(move |this, _, _, cx| {
-                                                    if let Some(ActiveDialog::NewConversation(m)) = this.dialogs.active.as_mut() {
-                                                        m.selected_project_id = Some(pid.clone());
-                                                        m.project_dropdown_open = false;
-                                                    }
-                                                    cx.notify();
-                                                }))
-                                                .child(format!("{} · {}", pr.name, plain_path(&pr.root)))
-                                        })),
-                                )
-                            }),
-                    )
-                    .when_some(selected_proj_root, |d, root| {
-                        d.child(div().text_size(px(11.5)).text_color(rgb(0x8a90a8)).child(format!("目录：{root}")))
-                    })
-                    .when(selected_pid.is_none(), |d| {
-                        d.child(
-                            div()
-                                .flex()
-                                .flex_col()
-                                .gap(px(4.))
-                                .child(div().text_size(px(12.)).text_color(rgb(0x666d8c)).child("项目名称"))
-                                .child(
-                                    div()
-                                        .h(px(34.))
-                                        .px(px(10.))
-                                        .rounded(px(8.))
-                                        .bg(rgba(0xffffff73))
-                                        .border_1()
-                                        .border_color(rgba(LINE))
-                                        .flex()
-                                        .items_center()
-                                        .child(div().flex_1().min_w_0().child(Input::new(&project_name_input).appearance(false).text_size(px(12.5)))),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .flex()
-                                .flex_col()
-                                .gap(px(4.))
-                                .child(div().text_size(px(12.)).text_color(rgb(0x666d8c)).child("项目目录"))
-                                .child(
-                                    div()
-                                        .flex()
-                                        .items_center()
-                                        .gap(px(6.))
-                                        .child(
-                                            div()
-                                                .flex_1()
-                                                .min_w_0()
-                                                .h(px(34.))
-                                                .px(px(10.))
-                                                .rounded(px(8.))
-                                                .bg(rgba(0xffffff73))
-                                                .border_1()
-                                                .border_color(rgba(LINE))
-                                                .flex()
-                                                .items_center()
-                                                .child(div().flex_1().min_w_0().child(Input::new(&project_root_input).appearance(false).text_size(px(12.5)))),
-                                        )
-                                        .child(
-                                            panel_secondary_button("new-conv-pick-folder", btn, "选择…", busy)
-                                                .h(px(34.))
-                                                .on_click(cx.listener(|this, _, window, cx| {
-                                                    this.pick_folder_for_dialog(false, window, cx);
-                                                })),
-                                        ),
-                                )
-                                .when(!folder_hint.is_empty(), |d| {
-                                    d.child(div().text_size(px(11.5)).text_color(rgb(0x9a6d28)).child(folder_hint))
-                                }),
-                        )
-                    })
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap(px(4.))
-                            .child(div().text_size(px(12.)).text_color(rgb(0x666d8c)).child(format!("{}由谁当", ld(&self.leader, false, true))))
-                            .child(
-                                div()
-                                    .id("new-proj-coord")
-                                    .h(px(34.))
-                                    .px(px(10.))
-                                    .rounded(px(8.))
-                                    .bg(rgba(0xffffff73))
-                                    .border_1()
-                                    .border_color(rgba(LINE))
-                                    .flex()
-                                    .items_center()
-                                    .justify_between()
-                                    .text_size(px(12.5))
-                                    .text_color(rgba(INK))
-                                    .cursor_pointer()
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        if let Some(ActiveDialog::NewConversation(m)) = this.dialogs.active.as_mut() {
-                                            m.coordinator_dropdown_open = !m.coordinator_dropdown_open;
-                                            m.project_dropdown_open = false;
-                                            cx.notify();
-                                        }
-                                    }))
-                                    .child(coord_name)
-                                    .child(div().text_size(px(11.)).text_color(rgba(ACCENT2)).child("⌄")),
-                            )
-                            .when(coord_dd_open, |d| {
-                                d.child(
-                                    div()
-                                        .p(px(4.))
-                                        .rounded(px(10.))
-                                        .bg(rgba(0xfbfbfffa))
-                                        .border_1()
-                                        .border_color(rgba(LINE))
-                                        .flex()
-                                        .flex_col()
-                                        .children(checked_list.into_iter().enumerate().map(|(idx, id)| {
-                                            let name = self.global_name(&id);
-                                            div()
-                                                .id(("new-proj-coord-opt", idx))
-                                                .px(px(8.))
-                                                .py(px(6.))
-                                                .rounded(px(6.))
-                                                .text_size(px(12.))
-                                                .cursor_pointer()
-                                                .hover(|d| d.bg(rgba(0xa598d81f)))
-                                                .on_click(cx.listener(move |this, _, _, cx| {
-                                                    if let Some(ActiveDialog::NewConversation(m)) = this.dialogs.active.as_mut() {
-                                                        m.coordinator = id.clone();
-                                                        m.coordinator_dropdown_open = false;
-                                                    }
-                                                    cx.notify();
-                                                }))
-                                                .child(name)
-                                        })),
-                                )
-                            }),
-                    )
-                    .child(
-                        div()
-                            .id("new-proj-summary")
-                            .flex()
-                            .items_center()
-                            .gap(px(8.))
-                            .cursor_pointer()
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                if let Some(ActiveDialog::NewConversation(m)) = this.dialogs.active.as_mut() {
-                                    m.summary_enabled = !m.summary_enabled;
-                                    cx.notify();
-                                }
-                            }))
-                            .child(
-                                div()
-                                    .size(px(15.))
-                                    .rounded(px(4.))
-                                    .border_1()
-                                    .border_color(if summary_enabled { btn } else { rgb(0xb0b7c8).into() })
-                                    .bg(if summary_enabled { btn } else { transparent_black() })
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .text_size(px(10.))
-                                    .text_color(white())
-                                    .when(summary_enabled, |d| d.child("✓")),
-                            )
-                            .child(div().text_size(px(12.)).text_color(rgba(INK)).child("将此项目开发摘要共享给陪伴")),
-                    ),
-            )
-        } else {
-            None
-        };
-
         let member_hint = match kind {
             NewConvKind::Direct => "选择一位成员",
-            NewConvKind::Group => "选择一至五位成员（同一成员在项目里多开的会话也算成员）",
-            NewConvKind::ProjectGroup => "选择参与项目的成员（至少一位）",
+            NewConvKind::Group => "选择成员，或留作普通群聊",
         };
 
         let body = div()
@@ -2002,7 +1899,6 @@ impl Hub {
                             .child(div().flex_1().min_w_0().child(Input::new(&title_input).appearance(false).text_size(px(13.)))),
                     ),
             )
-            .children(project_extra)
             .child(
                 div()
                     .flex()
@@ -2016,7 +1912,7 @@ impl Hub {
                             .overflow_y_scroll()
                             .flex()
                             .flex_col()
-                            .gap(px(6.))
+                            .gap(px(4.))
                             .children(member_rows),
                     ),
             )
@@ -2032,12 +1928,16 @@ impl Hub {
                     .gap(px(12.))
                     .child(div().text_size(px(11.5)).text_color(rgb(0x8a90a8)).child("现有会话与私人记忆保持独立"))
                     .child(
-                        primary_button("new-conv-submit", btn, if busy { "创建中…" } else { "创建会话" }, busy)
-                            .h(px(34.))
-                            .rounded(px(8.))
-                            .when(!busy, |d| {
-                                d.on_click(cx.listener(|this, _, window, cx| this.submit_new_conversation(window, cx)))
-                            }),
+                        modal_primary_icon_button(
+                            "new-conv-submit",
+                            btn,
+                            "arrow",
+                            if busy { "创建中…" } else { "创建会话" },
+                            busy,
+                        )
+                        .when(!busy, |d| {
+                            d.on_click(cx.listener(|this, _, window, cx| this.submit_new_conversation(window, cx)))
+                        }),
                     ),
             )
             .into_any_element();
@@ -2052,12 +1952,14 @@ impl Hub {
         ))
     }
 
-    fn render_project_binding_modal(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+    fn render_project_binding_modal(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let Some(ActiveDialog::ProjectBinding(m)) = self.dialogs.active.as_ref() else {
             return None;
         };
         let btn = self.btn;
         let busy = m.busy;
+        let picking = m.picking_folder;
+        let can_pick_folder = supports_desktop_only(cx);
         let err = m.error.clone();
         let projects = m.projects.clone();
         let selected_pid = m.selected_project_id.clone();
@@ -2066,9 +1968,13 @@ impl Hub {
         let coord_open = m.coordinator_dropdown_open;
         let coordinator = m.coordinator.clone();
         let members = m.members.clone();
+        let picker_rows = m.picker_rows.clone();
+        let open_picker_dd = m.open_picker_dd.clone();
         let summary_enabled = m.summary_enabled;
         let release_armed = m.release_armed;
         let folder_hint = m.folder_hint.clone();
+        let proj_name_input = m.project_name_input.clone();
+        let proj_root_input = m.project_root_input.clone();
 
         let selected_label = selected_pid
             .as_ref()
@@ -2082,8 +1988,355 @@ impl Hub {
             .or_else(|| current_proj.as_ref().filter(|cp| selected_pid.as_deref() == Some(cp.id.as_str())))
             .map(|p| plain_path(&p.root).to_string())
             .unwrap_or_default();
-        let can_release = selected_pid.is_some()
-            && current_proj.as_ref().is_none_or(|cp| selected_pid.as_deref() != Some(cp.id.as_str()));
+        let choosing = current_proj
+            .as_ref()
+            .is_none_or(|cp| selected_pid.as_deref() != Some(cp.id.as_str()));
+        let can_release = selected_pid.is_some() && choosing;
+
+        let proj_menu_content = div()
+            .flex()
+            .flex_col()
+            .gap(px(1.))
+            .child(
+                div()
+                    .id("bind-proj-opt-new")
+                    .px(px(8.))
+                    .py(px(6.))
+                    .rounded(px(6.))
+                    .text_size(px(12.))
+                    .text_color(if selected_pid.is_none() { rgba(INK) } else { rgb(0x4b5373).into() })
+                    .when(selected_pid.is_none(), |d| d.bg(btn.opacity(0.14)))
+                    .cursor_pointer()
+                    .hover(move |d| d.bg(btn.opacity(0.10)))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        cx.stop_propagation();
+                        if let Some(ActiveDialog::ProjectBinding(m)) = this.dialogs.active.as_mut() {
+                            m.selected_project_id = None;
+                            m.summary_enabled = false;
+                            m.release_armed = false;
+                            m.project_dropdown_open = false;
+                        }
+                        cx.notify();
+                    }))
+                    .child("登记新项目"),
+            )
+            .children(projects.into_iter().enumerate().map(|(idx, pr)| {
+                let pid = pr.id.clone();
+                let se = pr.summary_enabled;
+                let selected = selected_pid.as_deref() == Some(pid.as_str());
+                div()
+                    .id(("bind-proj-opt", idx))
+                    .px(px(8.))
+                    .py(px(6.))
+                    .rounded(px(6.))
+                    .text_size(px(12.))
+                    .text_color(if selected { rgba(INK) } else { rgb(0x4b5373).into() })
+                    .when(selected, |d| d.bg(btn.opacity(0.14)))
+                    .cursor_pointer()
+                    .hover(move |d| d.bg(btn.opacity(0.10)))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        if let Some(ActiveDialog::ProjectBinding(m)) = this.dialogs.active.as_mut() {
+                            m.selected_project_id = Some(pid.clone());
+                            m.summary_enabled = se;
+                            m.release_armed = false;
+                            m.project_dropdown_open = false;
+                        }
+                        cx.notify();
+                    }))
+                    .child(pr.name)
+            }))
+            .into_any_element();
+
+        let coord_menu_content = div()
+            .flex()
+            .flex_col()
+            .gap(px(1.))
+            .children(members.iter().cloned().enumerate().map(|(idx, id)| {
+                let name = self.global_name(&id);
+                let selected = id == coordinator;
+                div()
+                    .id(("bind-coord-opt", idx))
+                    .px(px(8.))
+                    .py(px(6.))
+                    .rounded(px(6.))
+                    .text_size(px(12.))
+                    .text_color(if selected { rgba(INK) } else { rgb(0x4b5373).into() })
+                    .when(selected, |d| d.bg(btn.opacity(0.14)))
+                    .cursor_pointer()
+                    .hover(move |d| d.bg(btn.opacity(0.10)))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        if let Some(ActiveDialog::ProjectBinding(m)) = this.dialogs.active.as_mut() {
+                            m.coordinator = id.clone();
+                            m.coordinator_dropdown_open = false;
+                            m.picker_rows = rebuild_binding_picker_rows(
+                                &m.picker_rows,
+                                &m.members,
+                                &m.coordinator,
+                                &mut m.row_seq,
+                            );
+                        }
+                        cx.notify();
+                    }))
+                    .child(name)
+            }))
+            .into_any_element();
+
+        // 构造「各成员的会话」列表行（G-019）
+        let leader = self.leader.clone();
+        let mut seat_ordinals: HashMap<String, usize> = HashMap::new();
+        let extra_counts: HashMap<String, usize> = {
+            let mut counts = HashMap::new();
+            for r in &picker_rows {
+                if r.is_seat {
+                    *counts.entry(r.agent_id.clone()).or_insert(0) += 1;
+                }
+            }
+            counts
+        };
+
+        let picker_row_els: Vec<AnyElement> = picker_rows
+            .iter()
+            .map(|row| {
+                let rkey = row.row_key.clone();
+                let aid = row.agent_id.clone();
+                let base = base_agent(&aid).to_string();
+                let brain_row = is_brain(&aid);
+                let name = self.global_name(&base);
+                let row_title = if brain_row {
+                    format!("{} · {name}", ld(&leader, false, true))
+                } else if row.is_seat {
+                    let n = seat_ordinals.entry(aid.clone()).or_insert(0);
+                    *n += 1;
+                    format!("{name}（额外会话 #{}）", *n)
+                } else {
+                    name
+                };
+                let dd_key = format!("bind-sess-{rkey}");
+                let dd_is_open = open_picker_dd.as_deref() == Some(dd_key.as_str());
+                let sessions = self.native_sessions.lists.get(&base).cloned().unwrap_or_default();
+                let loading = self.native_sessions.loading.contains(&base);
+                let load_err = self.native_sessions.errors.get(&base).cloned();
+
+                let selected_id = row.native_session_id.clone().unwrap_or_default();
+                let selected_label = if selected_id.is_empty() {
+                    "新建会话".to_string()
+                } else if let Some(s) = sessions.iter().find(|s| s.id == selected_id) {
+                    format!(
+                        "{} · {} · {}",
+                        normalize_session_title(s.title.as_deref()),
+                        format_session_when(s.updated_at.as_deref()),
+                        short_session_id(&s.id)
+                    )
+                } else {
+                    format!("当前绑定 · {}（列表里未找到）", short_session_id(&selected_id))
+                };
+
+                let mut menu_opts: Vec<(Option<String>, Option<String>, String)> =
+                    vec![(None, None, "新建会话".to_string())];
+                for s in &sessions {
+                    let lbl = format!(
+                        "{} · {} · {}",
+                        normalize_session_title(s.title.as_deref()),
+                        format_session_when(s.updated_at.as_deref()),
+                        short_session_id(&s.id)
+                    );
+                    menu_opts.push((Some(s.id.clone()), s.cwd.clone(), lbl));
+                }
+                if !selected_id.is_empty() && !sessions.iter().any(|s| s.id == selected_id) {
+                    menu_opts.push((
+                        Some(selected_id.clone()),
+                        row.native_cwd.clone(),
+                        format!("当前绑定 · {}（列表里未找到）", short_session_id(&selected_id)),
+                    ));
+                }
+
+                let note_el: AnyElement = if let Some(e) = load_err {
+                    let base_c = base.clone();
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.))
+                        .child(div().flex_1().min_w_0().text_size(px(11.)).text_color(rgb(0x8a90a8)).truncate().child(ui::relabel(&e, &leader)))
+                        .child(
+                            text_button(SharedString::from(format!("bind-modal-conn-{rkey}")), "连接后读取")
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.connect_member_from_binding_modal(base_c.clone(), cx);
+                                })),
+                        )
+                        .into_any_element()
+                } else if loading {
+                    div().text_size(px(11.)).text_color(rgb(0x8a90a8)).child("正在读取已有会话…").into_any_element()
+                } else {
+                    div()
+                        .text_size(px(11.))
+                        .text_color(rgb(0x8a90a8))
+                        .child(if sessions.is_empty() {
+                            "这位成员还没有可列出的会话，将新建".to_string()
+                        } else {
+                            format!("{} 个已有会话 · 只续接，不改动原会话设置", sessions.len())
+                        })
+                        .into_any_element()
+                };
+
+                let can_add_seat = !brain_row && !row.is_seat && extra_counts.get(&aid).copied().unwrap_or(0) < 3;
+                let rkey_plus = rkey.clone();
+                let rkey_drop = rkey.clone();
+                let rkey_toggle = dd_key.clone();
+                let rkey_pick = rkey.clone();
+
+                let mut head = div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(6.))
+                    .child(div().text_size(px(12.)).font_weight(FontWeight::MEDIUM).text_color(rgba(INK)).child(row_title));
+                if !brain_row && !row.is_seat {
+                    head = head.child(
+                        div()
+                            .id(SharedString::from(format!("seat-plus-{rkey}")))
+                            .size(px(22.))
+                            .rounded(px(6.))
+                            .border_1()
+                            .border_color(rgba(LINE))
+                            .bg(rgba(0xffffff8c))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_size(px(13.))
+                            .text_color(rgb(0x4a5275))
+                            .when(!can_add_seat || busy, |d| d.opacity(0.4))
+                            .tooltip(ui::hover_tip("给这位成员多开一个平行会话（最多 4 个）"))
+                            .when(can_add_seat && !busy, |d| {
+                                d.cursor_pointer().hover(|d| d.bg(rgba(0xffffffe6))).on_click(cx.listener(
+                                    move |this, _, _, cx| {
+                                        if let Some(ActiveDialog::ProjectBinding(m)) = this.dialogs.active.as_mut() {
+                                            insert_extra_seat_row(&mut m.picker_rows, &rkey_plus, &mut m.row_seq);
+                                        }
+                                        cx.notify();
+                                    },
+                                ))
+                            })
+                            .child("＋"),
+                    );
+                } else if row.is_seat {
+                    head = head.child(
+                        div()
+                            .id(SharedString::from(format!("seat-drop-{rkey}")))
+                            .size(px(22.))
+                            .rounded(px(6.))
+                            .border_1()
+                            .border_color(rgba(LINE))
+                            .bg(rgba(0xffffff8c))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_size(px(13.))
+                            .text_color(rgb(0x8a90a8))
+                            .tooltip(ui::hover_tip("移除这个额外会话"))
+                            .when(!busy, |d| {
+                                d.cursor_pointer().hover(|d| d.bg(rgba(0xffffffe6))).on_click(cx.listener(
+                                    move |this, _, _, cx| {
+                                        if let Some(ActiveDialog::ProjectBinding(m)) = this.dialogs.active.as_mut() {
+                                            m.picker_rows.retain(|r| r.row_key != rkey_drop);
+                                            if m.open_picker_dd.as_deref() == Some(format!("bind-sess-{rkey_drop}").as_str()) {
+                                                m.open_picker_dd = None;
+                                            }
+                                        }
+                                        cx.notify();
+                                    },
+                                ))
+                            })
+                            .child("×"),
+                    );
+                }
+
+                let menu_content = div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(1.))
+                    .children(menu_opts.into_iter().enumerate().map(|(idx, (sid, scwd, lbl))| {
+                        let is_sel = sid.as_deref().unwrap_or("") == selected_id;
+                        let rkey_p = rkey_pick.clone();
+                        div()
+                            .id(SharedString::from(format!("bind-sess-opt-{rkey_p}-{idx}")))
+                            .px(px(8.))
+                            .py(px(6.))
+                            .rounded(px(6.))
+                            .text_size(px(12.))
+                            .text_color(if is_sel { rgba(INK) } else { rgb(0x4b5373).into() })
+                            .when(is_sel, |d| d.bg(btn.opacity(0.14)))
+                            .cursor_pointer()
+                            .hover(move |d| d.bg(btn.opacity(0.10)))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                if let Some(ActiveDialog::ProjectBinding(m)) = this.dialogs.active.as_mut() {
+                                    if let Some(item) = m.picker_rows.iter_mut().find(|r| r.row_key == rkey_p) {
+                                        item.native_session_id = sid.clone();
+                                        item.native_cwd = scwd.clone();
+                                    }
+                                    m.open_picker_dd = None;
+                                }
+                                cx.notify();
+                            }))
+                            .child(lbl)
+                    }))
+                    .into_any_element();
+
+                div()
+                    .relative()
+                    .p(px(8.))
+                    .rounded(px(8.))
+                    .bg(rgba(0xffffff59))
+                    .flex()
+                    .flex_col()
+                    .gap(px(5.))
+                    .child(head)
+                    .child(
+                        div()
+                            .id(SharedString::from(format!("bind-sess-trigger-{rkey}")))
+                            .h(px(32.))
+                            .px(px(10.))
+                            .rounded(px(8.))
+                            .bg(rgba(0xffffff73))
+                            .border_1()
+                            .border_color(if dd_is_open { btn.into() } else { rgba(LINE) })
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .text_size(px(12.))
+                            .text_color(rgba(INK))
+                            .cursor_pointer()
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                if let Some(ActiveDialog::ProjectBinding(m)) = this.dialogs.active.as_mut() {
+                                    m.project_dropdown_open = false;
+                                    m.coordinator_dropdown_open = false;
+                                    m.open_picker_dd = if m.open_picker_dd.as_deref() == Some(rkey_toggle.as_str()) {
+                                        None
+                                    } else {
+                                        Some(rkey_toggle.clone())
+                                    };
+                                }
+                                cx.notify();
+                            }))
+                            .child(div().flex_1().min_w_0().truncate().child(selected_label))
+                            .child(div().text_size(px(11.)).text_color(rgba(ACCENT2)).child("⌄")),
+                    )
+                    .when(dd_is_open, |d| {
+                        d.child(ui::dropdown_overlay(
+                            SharedString::from(format!("bind-sess-menu-{rkey}")),
+                            72.,
+                            320.,
+                            210.,
+                            menu_content,
+                        ))
+                    })
+                    .child(note_el)
+                    .into_any_element()
+            })
+            .collect();
 
         let body = div()
             .flex()
@@ -2091,6 +2344,7 @@ impl Hub {
             .gap(px(12.))
             .child(
                 div()
+                    .relative()
                     .flex()
                     .flex_col()
                     .gap(px(4.))
@@ -2103,7 +2357,7 @@ impl Hub {
                             .rounded(px(8.))
                             .bg(rgba(0xffffff73))
                             .border_1()
-                            .border_color(rgba(LINE))
+                            .border_color(if dd_open { btn.into() } else { rgba(LINE) })
                             .flex()
                             .items_center()
                             .justify_between()
@@ -2111,9 +2365,11 @@ impl Hub {
                             .text_color(rgba(INK))
                             .cursor_pointer()
                             .on_click(cx.listener(|this, _, _, cx| {
+                                cx.stop_propagation();
                                 if let Some(ActiveDialog::ProjectBinding(m)) = this.dialogs.active.as_mut() {
                                     m.project_dropdown_open = !m.project_dropdown_open;
                                     m.coordinator_dropdown_open = false;
+                                    m.open_picker_dd = None;
                                     cx.notify();
                                 }
                             }))
@@ -2121,58 +2377,7 @@ impl Hub {
                             .child(div().text_size(px(11.)).text_color(rgba(ACCENT2)).child("⌄")),
                     )
                     .when(dd_open, |d| {
-                        d.child(
-                            div()
-                                .p(px(4.))
-                                .rounded(px(10.))
-                                .bg(rgba(0xfbfbfffa))
-                                .border_1()
-                                .border_color(rgba(LINE))
-                                .flex()
-                                .flex_col()
-                                .child(
-                                    div()
-                                        .id("bind-proj-opt-new")
-                                        .px(px(8.))
-                                        .py(px(6.))
-                                        .rounded(px(6.))
-                                        .text_size(px(12.))
-                                        .cursor_pointer()
-                                        .hover(|d| d.bg(rgba(0xa598d81f)))
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            if let Some(ActiveDialog::ProjectBinding(m)) = this.dialogs.active.as_mut() {
-                                                m.selected_project_id = None;
-                                                m.summary_enabled = false;
-                                                m.release_armed = false;
-                                                m.project_dropdown_open = false;
-                                            }
-                                            cx.notify();
-                                        }))
-                                        .child("登记新项目"),
-                                )
-                                .children(projects.into_iter().enumerate().map(|(idx, pr)| {
-                                    let pid = pr.id.clone();
-                                    let se = pr.summary_enabled;
-                                    div()
-                                        .id(("bind-proj-opt", idx))
-                                        .px(px(8.))
-                                        .py(px(6.))
-                                        .rounded(px(6.))
-                                        .text_size(px(12.))
-                                        .cursor_pointer()
-                                        .hover(|d| d.bg(rgba(0xa598d81f)))
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            if let Some(ActiveDialog::ProjectBinding(m)) = this.dialogs.active.as_mut() {
-                                                m.selected_project_id = Some(pid.clone());
-                                                m.summary_enabled = se;
-                                                m.release_armed = false;
-                                                m.project_dropdown_open = false;
-                                            }
-                                            cx.notify();
-                                        }))
-                                        .child(pr.name)
-                                })),
-                        )
+                        d.child(ui::dropdown_overlay("bind-proj-menu", 58., 320., 220., proj_menu_content))
                     }),
             )
             .when(selected_pid.is_none(), |d| {
@@ -2192,7 +2397,7 @@ impl Hub {
                                 .border_color(rgba(LINE))
                                 .flex()
                                 .items_center()
-                                .child(div().flex_1().min_w_0().child(Input::new(&m.project_name_input).appearance(false).text_size(px(12.5)))),
+                                .child(div().flex_1().min_w_0().child(Input::new(&proj_name_input).appearance(false).text_size(px(12.5)))),
                         ),
                 )
                 .child(
@@ -2218,15 +2423,23 @@ impl Hub {
                                         .border_color(rgba(LINE))
                                         .flex()
                                         .items_center()
-                                        .child(div().flex_1().min_w_0().child(Input::new(&m.project_root_input).appearance(false).text_size(px(12.5)))),
+                                        .child(div().flex_1().min_w_0().child(Input::new(&proj_root_input).appearance(false).text_size(px(12.5)))),
                                 )
-                                .child(
-                                    panel_secondary_button("bind-pick-folder", btn, "选择…", busy)
-                                        .h(px(34.))
-                                        .on_click(cx.listener(|this, _, window, cx| {
-                                            this.pick_folder_for_dialog(true, window, cx);
-                                        })),
-                                ),
+                                .when(can_pick_folder, |d| {
+                                    d.child(
+                                        modal_secondary_button(
+                                            "bind-pick-folder",
+                                            if picking { "选择中…" } else { "选择…" },
+                                            busy || picking,
+                                        )
+                                        .tooltip(ui::hover_tip("选择项目目录"))
+                                        .when(!busy && !picking, |d| {
+                                            d.on_click(cx.listener(|this, _, window, cx| {
+                                                this.pick_folder_for_binding_dialog(window, cx);
+                                            }))
+                                        }),
+                                    )
+                                }),
                         )
                         .when(!folder_hint.is_empty(), |d| {
                             d.child(div().text_size(px(11.5)).text_color(rgb(0x9a6d28)).child(folder_hint))
@@ -2247,6 +2460,7 @@ impl Hub {
                                     "bind-release-proj",
                                     if release_armed { "再点一次确认解除" } else { "解除登记" },
                                 )
+                                .tooltip(ui::hover_tip("把这个项目从目录上解开、从列表里拿掉；归档群的聊天和协作历史保留"))
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     this.release_selected_project_cmd(window, cx);
                                 })),
@@ -2254,7 +2468,7 @@ impl Hub {
                         }),
                 )
             })
-            .when(!members.is_empty(), |d| {
+            .when(choosing && !members.is_empty(), |d| {
                 let cname = if coordinator.is_empty() {
                     "选择主脑".into()
                 } else {
@@ -2262,96 +2476,105 @@ impl Hub {
                 };
                 d.child(
                     div()
+                        .p(px(10.))
+                        .rounded(px(10.))
+                        .bg(rgba(0xffffff59))
                         .flex()
                         .flex_col()
-                        .gap(px(4.))
-                        .child(div().text_size(px(12.)).text_color(rgb(0x666d8c)).child(format!("{}由谁当", ld(&self.leader, false, true))))
+                        .gap(px(10.))
+                        .child(div().text_size(px(12.)).font_weight(FontWeight::SEMIBOLD).text_color(rgba(INK)).child("各成员的会话"))
                         .child(
                             div()
-                                .id("bind-coord-choice")
-                                .h(px(34.))
-                                .px(px(10.))
-                                .rounded(px(8.))
-                                .bg(rgba(0xffffff73))
-                                .border_1()
-                                .border_color(rgba(LINE))
+                                .relative()
                                 .flex()
-                                .items_center()
-                                .justify_between()
-                                .text_size(px(12.5))
-                                .text_color(rgba(INK))
-                                .cursor_pointer()
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    if let Some(ActiveDialog::ProjectBinding(m)) = this.dialogs.active.as_mut() {
-                                        m.coordinator_dropdown_open = !m.coordinator_dropdown_open;
-                                        m.project_dropdown_open = false;
-                                        cx.notify();
-                                    }
-                                }))
-                                .child(cname)
-                                .child(div().text_size(px(11.)).text_color(rgba(ACCENT2)).child("⌄")),
-                        )
-                        .when(coord_open, |d| {
-                            d.child(
-                                div()
-                                    .p(px(4.))
-                                    .rounded(px(10.))
-                                    .bg(rgba(0xfbfbfffa))
-                                    .border_1()
-                                    .border_color(rgba(LINE))
-                                    .flex()
-                                    .flex_col()
-                                    .children(members.into_iter().enumerate().map(|(idx, id)| {
-                                        let name = self.global_name(&id);
-                                        div()
-                                            .id(("bind-coord-opt", idx))
-                                            .px(px(8.))
-                                            .py(px(6.))
-                                            .rounded(px(6.))
-                                            .text_size(px(12.))
-                                            .cursor_pointer()
-                                            .hover(|d| d.bg(rgba(0xa598d81f)))
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                if let Some(ActiveDialog::ProjectBinding(m)) = this.dialogs.active.as_mut() {
-                                                    m.coordinator = id.clone();
-                                                    m.coordinator_dropdown_open = false;
-                                                }
+                                .flex_col()
+                                .gap(px(4.))
+                                .child(div().text_size(px(12.)).text_color(rgb(0x666d8c)).child(format!("{}由谁当", ld(&leader, false, true))))
+                                .child(
+                                    div()
+                                        .id("bind-coord-choice")
+                                        .h(px(34.))
+                                        .px(px(10.))
+                                        .rounded(px(8.))
+                                        .bg(rgba(0xffffff73))
+                                        .border_1()
+                                        .border_color(if coord_open { btn.into() } else { rgba(LINE) })
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .text_size(px(12.5))
+                                        .text_color(rgba(INK))
+                                        .cursor_pointer()
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            cx.stop_propagation();
+                                            if let Some(ActiveDialog::ProjectBinding(m)) = this.dialogs.active.as_mut() {
+                                                m.coordinator_dropdown_open = !m.coordinator_dropdown_open;
+                                                m.project_dropdown_open = false;
+                                                m.open_picker_dd = None;
                                                 cx.notify();
-                                            }))
-                                            .child(name)
-                                    })),
-                            )
-                        }),
+                                            }
+                                        }))
+                                        .child(cname)
+                                        .child(div().text_size(px(11.)).text_color(rgba(ACCENT2)).child("⌄")),
+                                )
+                                .when(coord_open, |d| {
+                                    d.child(ui::dropdown_overlay("bind-coord-menu", 58., 280., 200., coord_menu_content))
+                                }),
+                        )
+                        .child(
+                            div()
+                                .id("bind-session-list")
+                                .max_h(px(340.))
+                                .overflow_y_scroll()
+                                .flex()
+                                .flex_col()
+                                .gap(px(8.))
+                                .children(picker_row_els),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(11.5))
+                                .line_height(px(17.))
+                                .text_color(rgb(0x8a90a8))
+                                .child(format!(
+                                    "可以让成员（含{}）续接它们自己已有的原生会话；保持「新建会话」则由成员新开。点「＋」给同一成员再开一个平行的会话（模型可同可不同），{}会把它们当作不同成员派活。项目开始后也能在成员面板里切换。",
+                                    ld(&leader, true, false),
+                                    ld(&leader, false, true)
+                                )),
+                        ),
                 )
             })
             .child(
                 div()
-                    .id("bind-proj-summary")
                     .flex()
-                    .items_center()
-                    .gap(px(8.))
-                    .cursor_pointer()
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        if let Some(ActiveDialog::ProjectBinding(m)) = this.dialogs.active.as_mut() {
-                            m.summary_enabled = !m.summary_enabled;
-                            cx.notify();
-                        }
-                    }))
+                    .flex_col()
+                    .gap(px(4.))
                     .child(
                         div()
-                            .size(px(15.))
-                            .rounded(px(4.))
-                            .border_1()
-                            .border_color(if summary_enabled { btn } else { rgb(0xb0b7c8).into() })
-                            .bg(if summary_enabled { btn } else { transparent_black() })
+                            .id("bind-proj-summary")
                             .flex()
                             .items_center()
-                            .justify_center()
-                            .text_size(px(10.))
-                            .text_color(white())
-                            .when(summary_enabled, |d| d.child("✓")),
+                            .gap(px(8.))
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                if let Some(ActiveDialog::ProjectBinding(m)) = this.dialogs.active.as_mut() {
+                                    m.summary_enabled = !m.summary_enabled;
+                                    cx.notify();
+                                }
+                            }))
+                            .child(ui::checkbox("bind-proj-summary-cb", summary_enabled, btn, false))
+                            .child(div().text_size(px(12.)).text_color(rgba(INK)).child(format!("将此项目开发摘要共享给{}", self.member_name("albion-wsl")))),
                     )
-                    .child(div().text_size(px(12.)).text_color(rgba(INK)).child(format!("将此项目开发摘要共享给{}", self.member_name("albion-wsl")))),
+                    .child(
+                        div()
+                            .text_size(px(11.5))
+                            .line_height(px(17.))
+                            .text_color(rgb(0x8a90a8))
+                            .child(format!(
+                                "默认关闭。开启后只共享{}在项目群里发的进展摘要，从之后的消息开始生效；已经说过或已经提交的内容不会被撤回。",
+                                ld(&leader, true, true)
+                            )),
+                    ),
             )
             .when(!err.is_empty(), |d| {
                 d.child(div().text_size(px(12.)).text_color(rgb(0xad6659)).child(err))
@@ -2364,7 +2587,7 @@ impl Hub {
                     .justify_between()
                     .gap(px(10.))
                     .child(if current_proj.is_some() {
-                        text_button("bind-proj-unbind", "解除绑定")
+                        modal_secondary_button("bind-proj-unbind", "解除绑定", busy)
                             .when(!busy, |d| {
                                 d.on_click(cx.listener(|this, _, window, cx| {
                                     this.submit_project_binding(true, window, cx);
@@ -2381,7 +2604,7 @@ impl Hub {
                     .child(
                         primary_button("bind-proj-submit", btn, if busy { "保存中…" } else { "绑定项目" }, busy)
                             .h(px(34.))
-                            .rounded(px(8.))
+                            .rounded(px(9.))
                             .when(!busy, |d| {
                                 d.on_click(cx.listener(|this, _, window, cx| {
                                     this.submit_project_binding(false, window, cx);
@@ -2395,13 +2618,13 @@ impl Hub {
             "project-binding-modal",
             560.,
             "绑定项目".into(),
-            "为当前群聊选择唯一项目目录。若目录还没有 Git 仓库，同席会创建本地仓库和安全基线提交，不会推送。".into(),
+            "为当前群聊选择唯一项目目录。若目录还没有 Git 仓库，同席会创建本地仓库和安全基线提交，不会推送。绑定后直接在群里交流与开发。".into(),
             body,
             cx,
         ))
     }
 
-    fn render_conversation_actions_modal(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+    fn render_conversation_actions_modal(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let Some(ActiveDialog::ConversationActions(m)) = self.dialogs.active.as_ref() else {
             return None;
         };
@@ -2411,31 +2634,35 @@ impl Hub {
         let is_group = conv.kind == "group";
         let busy = m.busy;
         let err = m.error.clone();
+        let project_busy = should_disable_project_roster(
+            self.discussions_latest.as_ref(),
+            &self.live_brain_jobs,
+            &cid,
+        );
 
-        let action_row = |id: &'static str, glyph: &'static str, title: String, note: String, danger: bool| {
-            div()
+        let action_row = |id: &'static str, glyph: &'static str, title: String, note: String, danger: bool, disabled: bool| {
+            let color = if danger { rgb(0xb08271).into() } else { rgba(INK) };
+            let mut row = div()
                 .id(id)
                 .px(px(12.))
                 .py(px(10.))
                 .rounded(px(10.))
-                .bg(rgba(0xffffff73))
-                .border_1()
-                .border_color(rgba(LINE))
+                .bg(transparent_black())
                 .flex()
                 .items_center()
-                .gap(px(10.))
-                .cursor_pointer()
-                .hover(|d| d.bg(rgba(0xffffffb3)))
-                .child(icon(glyph, 16., if danger { rgb(0xb08271).into() } else { rgba(INK) }))
-                .child(div().text_size(px(13.)).text_color(if danger { rgb(0xb08271) } else { rgba(INK) }).child(title))
+                .gap(px(10.));
+            if disabled {
+                row = row.opacity(0.45);
+            } else {
+                row = row.cursor_pointer().hover(|d| d.bg(rgba(0xffffff80)));
+            }
+            row.child(icon(glyph, 16., color))
+                .child(div().text_size(px(13.)).text_color(color).child(title))
                 .child(div().ml_auto().text_size(px(11.5)).text_color(rgb(0x8a90a8)).child(note))
         };
 
         let cid_bind = cid.clone();
         let cid_mem = cid.clone();
-        let cid_disc = cid.clone();
-        let cid_ns = cid.clone();
-        let cid_model = cid.clone();
         let conv_arch = conv.clone();
         let cid_del = cid.clone();
 
@@ -2447,37 +2674,34 @@ impl Hub {
                 div()
                     .flex()
                     .flex_col()
-                    .gap(px(6.))
+                    .gap(px(8.))
                     .child(div().text_size(px(12.)).text_color(rgb(0x666d8c)).child("会话名称"))
                     .child(
                         div()
+                            .h(px(36.))
+                            .px(px(10.))
+                            .rounded(px(8.))
+                            .bg(rgba(0xffffff73))
+                            .border_1()
+                            .border_color(rgba(LINE))
                             .flex()
                             .items_center()
-                            .gap(px(8.))
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .h(px(36.))
-                                    .px(px(10.))
-                                    .rounded(px(8.))
-                                    .bg(rgba(0xffffff73))
-                                    .border_1()
-                                    .border_color(rgba(LINE))
-                                    .flex()
-                                    .items_center()
-                                    .child(div().flex_1().min_w_0().child(Input::new(&m.title_input).appearance(false).text_size(px(13.)))),
-                            )
-                            .child(
-                                primary_button("actions-save-name", btn, if busy { "保存中…" } else { "保存名称" }, busy)
-                                    .h(px(36.))
-                                    .rounded(px(8.))
-                                    .when(!busy, |d| {
-                                        d.on_click(cx.listener(|this, _, window, cx| {
-                                            this.submit_rename_from_actions(window, cx);
-                                        }))
-                                    }),
-                            ),
+                            .child(div().flex_1().min_w_0().child(Input::new(&m.title_input).appearance(false).text_size(px(13.)))),
+                    )
+                    .child(
+                        modal_primary_icon_button(
+                            "actions-save-name",
+                            btn,
+                            "edit",
+                            if busy { "保存中…" } else { "保存名称" },
+                            busy,
+                        )
+                        .w_full()
+                        .when(!busy, |d| {
+                            d.on_click(cx.listener(|this, _, window, cx| {
+                                this.submit_rename_from_actions(window, cx);
+                            }))
+                        }),
                     ),
             )
             .when(!err.is_empty(), |d| {
@@ -2485,81 +2709,42 @@ impl Hub {
             })
             .child(div().h(px(1.)).my(px(4.)).bg(rgba(LINE)))
             .when(is_group, |d| {
-                d.child(
-                    action_row(
-                        "act-bind-proj",
-                        "settings",
-                        if m.has_project { "项目目录与开发摘要".into() } else { "选择项目目录".into() },
-                        if m.has_project {
-                            format!(
-                                "{} · 摘要{}",
-                                m.project_name,
-                                if m.summary_enabled { "已共享" } else { "未共享" }
-                            )
-                        } else {
-                            "还没绑定".into()
-                        },
-                        false,
-                    )
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.dialogs.active = None;
+                let mut proj_row = action_row(
+                    "act-bind-proj",
+                    "folder",
+                    if m.has_project { "项目目录与开发摘要".into() } else { "选择项目目录".into() },
+                    if project_busy {
+                        "跑任务或讨论中，完事后再换".into()
+                    } else if m.has_project {
+                        format!(
+                            "{} · 摘要{}",
+                            m.project_name,
+                            if m.summary_enabled { "已共享" } else { "未共享" }
+                        )
+                    } else {
+                        "还没绑定".into()
+                    },
+                    false,
+                    project_busy,
+                );
+                if !project_busy {
+                    proj_row = proj_row.on_click(cx.listener(move |this, _, window, cx| {
+                        this.close_dialog(cx);
                         this.open_project_binding(cid_bind.clone(), window, cx);
-                    })),
-                )
-                .child(
+                    }));
+                }
+                d.child(proj_row).child(
                     action_row(
                         "act-members",
                         "group",
                         "管理群聊成员".into(),
                         format!("{} 位成员", conv.members.len()),
                         false,
+                        false,
                     )
                     .on_click(cx.listener(move |this, _, window, cx| {
-                        this.dialogs.active = None;
+                        this.close_dialog(cx);
                         this.open_member_panel(cid_mem.clone(), window, cx);
-                    })),
-                )
-                .when(!m.has_project, |d| {
-                    d.child(
-                        action_row(
-                            "act-discussion",
-                            "chat",
-                            "群聊讨论设置".into(),
-                            "参与成员与轮次".into(),
-                            false,
-                        )
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            this.dialogs.active = None;
-                            this.open_group_discussion_modal(cid_disc.clone(), window, cx);
-                        })),
-                    )
-                })
-            })
-            .when(!is_group, |d| {
-                d.child(
-                    action_row(
-                        "act-native-sessions",
-                        "history",
-                        "接入原生会话".into(),
-                        "续接成员已有会话".into(),
-                        false,
-                    )
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.dialogs.active = None;
-                        this.open_native_sessions(cid_ns.clone(), window, cx);
-                    })),
-                )
-                .child(
-                    action_row(
-                        "act-session-model",
-                        "settings",
-                        "会话模型设置".into(),
-                        "模型与思考强度".into(),
-                        false,
-                    )
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.dialogs.active = None;
-                        this.open_session_model_modal(cid_model.clone(), None, window, cx);
                     })),
                 )
             })
@@ -2570,19 +2755,21 @@ impl Hub {
                     if conv.archived { "恢复会话".into() } else { "归档会话".into() },
                     if conv.archived { "回到最近会话".into() } else { "保留全部历史".into() },
                     false,
+                    false,
                 )
                 .on_click(cx.listener(move |this, _, window, cx| {
-                    this.dialogs.active = None;
+                    this.close_dialog(cx);
                     this.toggle_archive_conversation(conv_arch.clone(), window, cx);
                 })),
             )
             .child(
                 action_row(
                     "act-delete",
-                    "more",
+                    "close",
                     "删除会话".into(),
                     "删除前会再次确认".into(),
                     true,
+                    false,
                 )
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.open_delete_confirm(cid_del.clone(), cx);
@@ -2600,7 +2787,7 @@ impl Hub {
         ))
     }
 
-    fn render_delete_confirm_modal(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+    fn render_delete_confirm_modal(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let Some(ActiveDialog::DeleteConfirm(m)) = self.dialogs.active.as_ref() else {
             return None;
         };
@@ -2612,7 +2799,7 @@ impl Hub {
             .flex()
             .flex_col()
             .gap(px(14.))
-            .child(div().text_size(px(13.)).text_color(rgb(0x666d8c)).child("此操作不可撤销。其他会话保持独立。"))
+            .child(div().text_size(px(12.5)).text_color(rgb(0xad8b77)).child("此操作不可撤销。其他会话保持独立。"))
             .when(!err.is_empty(), |d| {
                 d.child(div().text_size(px(12.)).text_color(rgb(0xad6659)).child(err))
             })
@@ -2620,28 +2807,28 @@ impl Hub {
                 div()
                     .flex()
                     .items_center()
-                    .justify_end()
+                    .justify_between()
                     .gap(px(10.))
                     .child(
-                        panel_secondary_button("del-cancel", self.btn, "保留会话", busy)
-                            .h(px(34.))
-                            .on_click(cx.listener(|this, _, _, cx| this.close_dialog(cx))),
+                        modal_secondary_button("del-cancel", "保留会话", busy)
+                            .when(!busy, |d| d.on_click(cx.listener(|this, _, _, cx| this.close_dialog(cx)))),
                     )
                     .child(
                         div()
                             .id("del-confirm")
                             .h(px(34.))
                             .px(px(16.))
-                            .rounded(px(8.))
-                            .bg(rgb(0xc65b4b))
+                            .rounded(px(9.))
+                            .bg(rgb(0xa36a58))
                             .flex()
                             .items_center()
                             .text_size(px(12.5))
+                            .font_weight(FontWeight::MEDIUM)
                             .text_color(white())
                             .when(busy, |d| d.opacity(0.55))
                             .when(!busy, |d| {
                                 d.cursor_pointer()
-                                    .hover(|d| d.bg(rgb(0xb24e3f)))
+                                    .hover(|d| d.bg(rgb(0x935d4c)))
                                     .on_click(cx.listener(|this, _, window, cx| this.confirm_delete_cmd(window, cx)))
                             })
                             .child(if busy { "删除中…" } else { "确认删除" }),
@@ -2651,7 +2838,7 @@ impl Hub {
 
         Some(self.render_modal_shell(
             "delete-confirm-modal",
-            440.,
+            480.,
             "删除这个会话？".into(),
             format!(
                 "“{}”中的 {} 条本地消息和会话映射将被删除。",
@@ -2768,20 +2955,7 @@ impl Hub {
                             }
                         }))
                     })
-                    .child(
-                        div()
-                            .size(px(15.))
-                            .rounded(px(4.))
-                            .border_1()
-                            .border_color(if checked { btn } else { rgb(0xb0b7c8).into() })
-                            .bg(if checked { btn } else { transparent_black() })
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .text_size(px(10.))
-                            .text_color(white())
-                            .when(checked, |d| d.child("✓")),
-                    )
+                    .child(ui::checkbox(("disc-member-cb", i), checked, btn, busy_disc))
                     .child(ui::face(&face, 24., 7., 1.))
                     .child(div().text_size(px(12.5)).text_color(rgba(INK)).child(name))
                     .child(
@@ -2796,6 +2970,49 @@ impl Hub {
             .collect();
 
         let cid_rounds = cid.clone();
+        let rounds_menu = div()
+            .flex()
+            .flex_col()
+            .gap(px(1.))
+            .children([1u32, 2, 3].into_iter().map(|r| {
+                let cid_r = cid_rounds.clone();
+                let is_sel = rounds == r;
+                div()
+                    .id(("disc-round-opt", r as usize))
+                    .px(px(8.))
+                    .py(px(6.))
+                    .rounded(px(6.))
+                    .text_size(px(12.))
+                    .text_color(if is_sel { rgba(INK) } else { rgb(0x4b5373).into() })
+                    .when(is_sel, |d| d.bg(btn.opacity(0.14)))
+                    .cursor_pointer()
+                    .hover(move |d| d.bg(btn.opacity(0.10)))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        if let Some(ActiveDialog::GroupDiscussion(m)) = this.dialogs.active.as_mut() {
+                            m.rounds = r;
+                            m.rounds_open = false;
+                            let ordered: Vec<String> = m
+                                .members
+                                .iter()
+                                .filter(|x| m.participants.contains(*x))
+                                .cloned()
+                                .collect();
+                            save_discussion_prefs(
+                                &cid_r,
+                                &DiscussionPrefs {
+                                    participants: ordered,
+                                    rounds: r,
+                                },
+                            );
+                            this.sync_chat_discussion_from_prefs(&cid_r);
+                            cx.notify();
+                        }
+                    }))
+                    .child(format!("{r} 轮"))
+            }))
+            .into_any_element();
+
         let body = div()
             .flex()
             .flex_col()
@@ -2804,6 +3021,7 @@ impl Hub {
             .child(div().flex().flex_col().gap(px(6.)).children(rows))
             .child(
                 div()
+                    .relative()
                     .flex()
                     .flex_col()
                     .gap(px(4.))
@@ -2816,7 +3034,7 @@ impl Hub {
                             .rounded(px(8.))
                             .bg(rgba(0xffffff73))
                             .border_1()
-                            .border_color(rgba(LINE))
+                            .border_color(if rounds_open { btn.into() } else { rgba(LINE) })
                             .flex()
                             .items_center()
                             .justify_between()
@@ -2824,6 +3042,7 @@ impl Hub {
                             .text_color(rgba(INK))
                             .when(!busy_disc, |d| {
                                 d.cursor_pointer().on_click(cx.listener(|this, _, _, cx| {
+                                    cx.stop_propagation();
                                     if let Some(ActiveDialog::GroupDiscussion(m)) = this.dialogs.active.as_mut() {
                                         m.rounds_open = !m.rounds_open;
                                         cx.notify();
@@ -2834,49 +3053,7 @@ impl Hub {
                             .child(div().text_size(px(11.)).text_color(rgba(ACCENT2)).child("⌄")),
                     )
                     .when(rounds_open && !busy_disc, |d| {
-                        d.child(
-                            div()
-                                .p(px(4.))
-                                .rounded(px(10.))
-                                .bg(rgba(0xfbfbfffa))
-                                .border_1()
-                                .border_color(rgba(LINE))
-                                .flex()
-                                .flex_col()
-                                .children([1u32, 2, 3].into_iter().map(|r| {
-                                    let cid_r = cid_rounds.clone();
-                                    div()
-                                        .id(("disc-round-opt", r as usize))
-                                        .px(px(8.))
-                                        .py(px(6.))
-                                        .rounded(px(6.))
-                                        .text_size(px(12.))
-                                        .cursor_pointer()
-                                        .hover(|d| d.bg(rgba(0xa598d81f)))
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            if let Some(ActiveDialog::GroupDiscussion(m)) = this.dialogs.active.as_mut() {
-                                                m.rounds = r;
-                                                m.rounds_open = false;
-                                                let ordered: Vec<String> = m
-                                                    .members
-                                                    .iter()
-                                                    .filter(|x| m.participants.contains(*x))
-                                                    .cloned()
-                                                    .collect();
-                                                save_discussion_prefs(
-                                                    &cid_r,
-                                                    &DiscussionPrefs {
-                                                        participants: ordered,
-                                                        rounds: r,
-                                                    },
-                                                );
-                                                this.sync_chat_discussion_from_prefs(&cid_r);
-                                                cx.notify();
-                                            }
-                                        }))
-                                        .child(format!("{r} 轮"))
-                                })),
-                        )
+                        d.child(ui::dropdown_overlay("disc-rounds-menu", 58., 240., 160., rounds_menu))
                     }),
             )
             .child(
@@ -2898,9 +3075,8 @@ impl Hub {
                     .justify_between()
                     .gap(px(8.))
                     .child(
-                        panel_secondary_button(
+                        modal_secondary_button(
                             "disc-connect-btn",
-                            btn,
                             if connecting {
                                 "正在连接…"
                             } else if all_ready {
@@ -2921,14 +3097,16 @@ impl Hub {
                             .gap(px(8.))
                             .when(busy_disc, |d| {
                                 d.child(
-                                    panel_secondary_button("disc-cancel-btn", btn, "停止讨论", cancel_busy)
-                                        .on_click(cx.listener(|this, _, _, cx| this.cancel_discussion_cmd(cx))),
+                                    modal_secondary_button("disc-cancel-btn", "停止讨论", cancel_busy)
+                                        .when(!cancel_busy, |d| {
+                                            d.on_click(cx.listener(|this, _, _, cx| this.cancel_discussion_cmd(cx)))
+                                        }),
                                 )
                             })
                             .child(
                                 primary_button("disc-done-btn", btn, "完成", false)
-                                    .h(px(32.))
-                                    .rounded(px(8.))
+                                    .h(px(34.))
+                                    .rounded(px(9.))
                                     .on_click(cx.listener(|this, _, _, cx| this.close_dialog(cx))),
                             ),
                     ),
@@ -2945,7 +3123,7 @@ impl Hub {
         ))
     }
 
-    fn render_session_model_modal(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+    fn render_session_model_modal(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let Some(ActiveDialog::SessionModel(m)) = self.dialogs.active.as_ref() else {
             return None;
         };
@@ -2957,38 +3135,40 @@ impl Hub {
         let inherited = rt.and_then(|r| r.default_model.clone());
         let providers = model_providers(&models);
         let open_dd = m.open_dropdown.clone();
+        let connecting = m.connecting;
         let busy = m.busy;
         let archived = m.archived;
         let err = m.error.clone();
+
+        let efforts_for_model = |models_list: &[crate::types::ModelOption], target_id: &str| -> Vec<String> {
+            models_list
+                .iter()
+                .find(|item| item.id == target_id)
+                .map(|item| item.efforts.clone())
+                .unwrap_or_else(|| DEFAULT_EFFORTS.iter().map(|s| (*s).to_string()).collect())
+        };
 
         let selected_for_effort = if m.model.is_empty() {
             inherited.as_deref().unwrap_or("")
         } else {
             m.model.as_str()
         };
-        let efforts: Vec<String> = models
-            .iter()
-            .find(|item| item.id == selected_for_effort)
-            .map(|item| item.efforts.clone())
-            .unwrap_or_else(|| {
-                ["none", "low", "medium", "high", "xhigh"]
-                    .into_iter()
-                    .map(String::from)
-                    .collect()
-            });
+        let efforts = efforts_for_model(&models, selected_for_effort);
+
+        let default_model_label = match &inherited {
+            Some(dm) => {
+                let dn = models
+                    .iter()
+                    .find(|x| &x.id == dm)
+                    .map(|x| if x.name.is_empty() { x.id.clone() } else { x.name.clone() })
+                    .unwrap_or_else(|| dm.clone());
+                format!("沿用本机默认 · {dn}")
+            }
+            None => "沿用本机默认".into(),
+        };
 
         let model_label = if m.model.is_empty() {
-            match &inherited {
-                Some(dm) => {
-                    let dn = models
-                        .iter()
-                        .find(|x| &x.id == dm)
-                        .map(|x| if x.name.is_empty() { x.id.clone() } else { x.name.clone() })
-                        .unwrap_or_else(|| dm.clone());
-                    format!("沿用本机默认 · {dn}")
-                }
-                None => "沿用本机默认".into(),
-            }
+            default_model_label.clone()
         } else {
             models
                 .iter()
@@ -3000,16 +3180,47 @@ impl Hub {
         let effort_lbl = if m.effort.is_empty() {
             "沿用默认强度".into()
         } else {
-            effort_label(&m.effort).into()
+            session_effort_label(&m.effort).into()
         };
 
         let dd_select = |key: &'static str,
                          title: &'static str,
                          val_label: String,
+                         current_val: String,
                          options: Vec<(String, String)>,
                          on_pick: std::rc::Rc<dyn Fn(&mut Hub, String)>| {
             let open = open_dd.as_deref() == Some(key);
+            let menu_content = div()
+                .flex()
+                .flex_col()
+                .gap(px(1.))
+                .children(options.into_iter().enumerate().map(|(idx, (v, l))| {
+                    let cb = on_pick.clone();
+                    let is_sel = v == current_val;
+                    div()
+                        .id(SharedString::from(format!("sm-opt-{key}-{idx}")))
+                        .px(px(8.))
+                        .py(px(6.))
+                        .rounded(px(6.))
+                        .text_size(px(12.))
+                        .text_color(if is_sel { rgba(INK) } else { rgb(0x4b5373).into() })
+                        .when(is_sel, |d| d.bg(btn.opacity(0.14)))
+                        .cursor_pointer()
+                        .hover(move |d| d.bg(btn.opacity(0.10)))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            cb(this, v.clone());
+                            if let Some(ActiveDialog::SessionModel(m)) = this.dialogs.active.as_mut() {
+                                m.open_dropdown = None;
+                            }
+                            cx.notify();
+                        }))
+                        .child(l)
+                }))
+                .into_any_element();
+
             div()
+                .relative()
                 .flex()
                 .flex_col()
                 .gap(px(4.))
@@ -3022,7 +3233,7 @@ impl Hub {
                         .rounded(px(8.))
                         .bg(rgba(0xffffff73))
                         .border_1()
-                        .border_color(rgba(LINE))
+                        .border_color(if open { btn.into() } else { rgba(LINE) })
                         .flex()
                         .items_center()
                         .justify_between()
@@ -3030,6 +3241,7 @@ impl Hub {
                         .text_color(rgba(INK))
                         .cursor_pointer()
                         .on_click(cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
                             if let Some(ActiveDialog::SessionModel(m)) = this.dialogs.active.as_mut() {
                                 m.open_dropdown = if m.open_dropdown.as_deref() == Some(key) {
                                     None
@@ -3043,38 +3255,13 @@ impl Hub {
                         .child(div().text_size(px(11.)).text_color(rgba(ACCENT2)).child("⌄")),
                 )
                 .when(open, |d| {
-                    d.child(
-                        div()
-                            .id(SharedString::from(format!("sm-dd-menu-{key}")))
-                            .max_h(px(200.))
-                            .overflow_y_scroll()
-                            .p(px(4.))
-                            .rounded(px(10.))
-                            .bg(rgba(0xfbfbfffa))
-                            .border_1()
-                            .border_color(rgba(LINE))
-                            .flex()
-                            .flex_col()
-                            .children(options.into_iter().enumerate().map(|(idx, (v, l))| {
-                                let cb = on_pick.clone();
-                                div()
-                                    .id(SharedString::from(format!("sm-opt-{key}-{idx}")))
-                                    .px(px(8.))
-                                    .py(px(6.))
-                                    .rounded(px(6.))
-                                    .text_size(px(12.))
-                                    .cursor_pointer()
-                                    .hover(|d| d.bg(rgba(0xa598d81f)))
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        cb(this, v.clone());
-                                        if let Some(ActiveDialog::SessionModel(m)) = this.dialogs.active.as_mut() {
-                                            m.open_dropdown = None;
-                                        }
-                                        cx.notify();
-                                    }))
-                                    .child(l)
-                            })),
-                    )
+                    d.child(ui::dropdown_overlay(
+                        SharedString::from(format!("sm-dd-menu-{key}")),
+                        58.,
+                        280.,
+                        200.,
+                        menu_content,
+                    ))
                 })
         };
 
@@ -3083,7 +3270,7 @@ impl Hub {
             .iter()
             .map(|id| (id.clone(), self.member_name(id)))
             .collect();
-        let mut model_opts: Vec<(String, String)> = vec![(String::new(), "沿用本机默认".into())];
+        let mut model_opts: Vec<(String, String)> = vec![(String::new(), default_model_label)];
         for item in &models {
             if providers.len() <= 1
                 || item.provider_id.as_deref().unwrap_or("__default__") == m.provider
@@ -3094,12 +3281,21 @@ impl Hub {
                 ));
             }
         }
+        if !m.model.is_empty() && !model_opts.iter().any(|(id, _)| id == &m.model) {
+            model_opts.push((
+                m.model.clone(),
+                format!("{} · 当前目录不可用", m.model),
+            ));
+        }
         let effort_opts: Vec<(String, String)> =
             std::iter::once((String::new(), "沿用默认强度".into()))
                 .chain(
                     efforts
                         .into_iter()
-                        .map(|e| (e.clone(), effort_label(&e).to_string())),
+                        .map(|e| {
+                            let lbl = session_effort_label(&e).to_string();
+                            (e, lbl)
+                        }),
                 )
                 .collect();
 
@@ -3115,6 +3311,7 @@ impl Hub {
                     "agent",
                     "会话成员",
                     self.member_name(&aid),
+                    aid.clone(),
                     member_opts,
                     std::rc::Rc::new(|this, val| {
                         let cid = match this.dialogs.active.as_ref() {
@@ -3123,7 +3320,7 @@ impl Hub {
                         };
                         if let Some(d) = this.detail.as_ref().filter(|d| d.conversation.id == cid) {
                             let s = d.sessions.iter().find(|s| s.agent_id == val).cloned().unwrap_or_default();
-                            let base = crate::snapshot::base_agent(&val);
+                            let base = base_agent(&val);
                             let models = this.runtimes.get(base).map(|r| r.models.clone()).unwrap_or_default();
                             let def = this.runtimes.get(base).and_then(|r| r.default_model.clone());
                             let prov = selected_provider(&models, s.model.as_deref().or(def.as_deref()));
@@ -3151,12 +3348,30 @@ impl Hub {
                     "provider",
                     "提供商",
                     p_name,
+                    m.provider.clone(),
                     p_opts,
                     std::rc::Rc::new(|this, val| {
+                        let (base, next_model, cur_effort) = match this.dialogs.active.as_ref() {
+                            Some(ActiveDialog::SessionModel(m)) => {
+                                let base = base_agent(&m.agent_id).to_string();
+                                (base, String::new(), m.effort.clone())
+                            }
+                            _ => return,
+                        };
+                        let rt = this.runtimes.get(&base);
+                        let models = rt.map(|r| r.models.as_slice()).unwrap_or(&[]);
+                        let inherited = rt.and_then(|r| r.default_model.as_deref()).unwrap_or("");
+                        let target = if next_model.is_empty() { inherited } else { next_model.as_str() };
+                        let next_efforts = models
+                            .iter()
+                            .find(|item| item.id == target)
+                            .map(|item| item.efforts.clone())
+                            .unwrap_or_else(|| DEFAULT_EFFORTS.iter().map(|s| (*s).to_string()).collect());
+                        let kept_effort = retain_compatible_effort(&cur_effort, &next_efforts);
                         if let Some(ActiveDialog::SessionModel(m)) = this.dialogs.active.as_mut() {
                             m.provider = val;
                             m.model.clear();
-                            m.effort.clear();
+                            m.effort = kept_effort;
                         }
                     }),
                 ))
@@ -3165,11 +3380,29 @@ impl Hub {
                 "model",
                 "模型",
                 model_label,
+                m.model.clone(),
                 model_opts,
                 std::rc::Rc::new(|this, val| {
+                    let (base, cur_effort) = match this.dialogs.active.as_ref() {
+                        Some(ActiveDialog::SessionModel(m)) => (
+                            base_agent(&m.agent_id).to_string(),
+                            m.effort.clone(),
+                        ),
+                        _ => return,
+                    };
+                    let rt = this.runtimes.get(&base);
+                    let models = rt.map(|r| r.models.as_slice()).unwrap_or(&[]);
+                    let inherited = rt.and_then(|r| r.default_model.as_deref()).unwrap_or("");
+                    let target = if val.is_empty() { inherited } else { val.as_str() };
+                    let next_efforts = models
+                        .iter()
+                        .find(|item| item.id == target)
+                        .map(|item| item.efforts.clone())
+                        .unwrap_or_else(|| DEFAULT_EFFORTS.iter().map(|s| (*s).to_string()).collect());
+                    let kept_effort = retain_compatible_effort(&cur_effort, &next_efforts);
                     if let Some(ActiveDialog::SessionModel(m)) = this.dialogs.active.as_mut() {
                         m.model = val;
-                        m.effort.clear();
+                        m.effort = kept_effort;
                     }
                 }),
             ))
@@ -3177,6 +3410,7 @@ impl Hub {
                 "effort",
                 "思考强度",
                 effort_lbl,
+                m.effort.clone(),
                 effort_opts,
                 std::rc::Rc::new(|this, val| {
                     if let Some(ActiveDialog::SessionModel(m)) = this.dialogs.active.as_mut() {
@@ -3195,17 +3429,31 @@ impl Hub {
                             .flex_1()
                             .min_w_0()
                             .text_size(px(11.5))
+                            .line_height(px(17.))
                             .text_color(rgb(0x8a90a8))
                             .child(if connected {
                                 "选项来自本机成员模型目录；从下一条消息开始使用。"
                             } else {
-                                "连接成员后可读取模型目录；当前设置只保存到本机会话。"
+                                "如果这个会话还没连过，选模型时可能看不到目录；可以直接「连接并读取模型」，也可以只保存配置，连接后再核对。"
                             }),
                     )
                     .when(!connected, |d| {
                         d.child(
-                            panel_secondary_button("sm-connect-btn", btn, "连接并读取模型", false)
-                                .on_click(cx.listener(move |_this, _, window, cx| {
+                            modal_secondary_button(
+                                "sm-connect-btn",
+                                if connecting { "正在连接…" } else { "连接并读取模型" },
+                                connecting || busy,
+                            )
+                            .when(!connecting && !busy, |d| {
+                                d.on_click(cx.listener(move |this, _, window, cx| {
+                                    if let Some(ActiveDialog::SessionModel(m)) = this.dialogs.active.as_mut() {
+                                        if m.connecting {
+                                            return;
+                                        }
+                                        m.connecting = true;
+                                        m.error.clear();
+                                    }
+                                    cx.notify();
                                     let task = invoke::<RuntimeSnapshot>(
                                         cx,
                                         format!("connect_{}", harness_key(&aid_conn)),
@@ -3214,16 +3462,30 @@ impl Hub {
                                     let aid_c = aid_conn.clone();
                                     let cid_c = cid_reopen.clone();
                                     cx.spawn_in(window, async move |this, cx| {
-                                        if let Ok(snap) = task.await {
-                                            let _ = this.update_in(cx, |this, window, cx| {
-                                                let base = crate::snapshot::base_agent(&aid_c).to_string();
-                                                this.adopt_runtime(&base, snap, cx);
-                                                this.open_session_model_modal(cid_c, Some(aid_c), window, cx);
-                                            });
-                                        }
+                                        let res = task.await;
+                                        let _ = this.update_in(cx, |this, window, cx| {
+                                            let base = base_agent(&aid_c).to_string();
+                                            match res {
+                                                Ok(snap) => {
+                                                    this.adopt_runtime(&base, snap, cx);
+                                                    this.open_session_model_modal(cid_c, Some(aid_c), window, cx);
+                                                }
+                                                Err(e) => {
+                                                    remember_pick(&base, true);
+                                                    let msg = ui::relabel(&e, &this.leader);
+                                                    if let Some(ActiveDialog::SessionModel(m)) = this.dialogs.active.as_mut() {
+                                                        m.connecting = false;
+                                                        m.error = msg.clone();
+                                                    }
+                                                    this.toast(msg, true, cx);
+                                                    cx.notify();
+                                                }
+                                            }
+                                        });
                                     })
                                     .detach();
-                                })),
+                                }))
+                            }),
                         )
                     }),
             )
@@ -3237,24 +3499,30 @@ impl Hub {
                     .justify_end()
                     .gap(px(8.))
                     .child(
-                        panel_secondary_button("sm-reset-btn", btn, "恢复默认", busy)
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                if let Some(ActiveDialog::SessionModel(m)) = this.dialogs.active.as_mut() {
-                                    m.model.clear();
-                                    m.effort.clear();
-                                }
-                                cx.notify();
-                            })),
-                    )
-                    .child(
-                        primary_button("sm-save-btn", btn, if busy { "保存中…" } else { "保存设置" }, busy || archived)
-                            .h(px(34.))
-                            .rounded(px(8.))
-                            .when(!busy && !archived, |d| {
-                                d.on_click(cx.listener(|this, _, window, cx| {
-                                    this.save_session_model_cmd(window, cx);
+                        modal_secondary_button("sm-reset-btn", "恢复默认", busy)
+                            .when(!busy, |d| {
+                                d.on_click(cx.listener(|this, _, _, cx| {
+                                    if let Some(ActiveDialog::SessionModel(m)) = this.dialogs.active.as_mut() {
+                                        m.model.clear();
+                                        m.effort.clear();
+                                    }
+                                    cx.notify();
                                 }))
                             }),
+                    )
+                    .child(
+                        modal_primary_icon_button(
+                            "sm-save-btn",
+                            btn,
+                            "check",
+                            if busy { "保存中…" } else { "保存设置" },
+                            busy || archived,
+                        )
+                        .when(!busy && !archived, |d| {
+                            d.on_click(cx.listener(|this, _, window, cx| {
+                                this.save_session_model_cmd(window, cx);
+                            }))
+                        }),
                     ),
             )
             .into_any_element();
@@ -3273,8 +3541,9 @@ impl Hub {
 #[cfg(test)]
 mod tests {
     use super::{
-        discussion_busy, folder_basename, load_discussion_prefs, validate_and_build_create_args,
-        NewConvKind,
+        discussion_busy, folder_basename, insert_extra_seat_row, load_discussion_prefs,
+        rebuild_binding_picker_rows, retain_compatible_effort, session_effort_label,
+        validate_and_build_create_args, NewConvKind,
     };
     use crate::types::Discussion;
 
@@ -3292,7 +3561,6 @@ mod tests {
         assert!(!discussion_busy(None));
         assert_eq!(NewConvKind::Direct.api_kind(), "direct");
         assert_eq!(NewConvKind::Group.api_kind(), "group");
-        assert_eq!(NewConvKind::ProjectGroup.api_kind(), "group");
     }
 
     #[test]
@@ -3301,18 +3569,12 @@ mod tests {
             NewConvKind::Direct,
             "  ",
             &["codex-win".into()],
-            "",
-            "",
-            None,
         )
         .is_err());
         assert!(validate_and_build_create_args(
             NewConvKind::Direct,
             "私聊",
             &["codex-win".into(), "claude-win".into()],
-            "",
-            "",
-            None,
         )
         .is_err());
 
@@ -3320,9 +3582,6 @@ mod tests {
             NewConvKind::Direct,
             " 代码评审 ",
             &["codex-win".into()],
-            "",
-            "",
-            None,
         )
         .unwrap();
         assert_eq!(direct["title"], "代码评审");
@@ -3333,35 +3592,43 @@ mod tests {
             NewConvKind::Group,
             "架构讨论",
             &["hermes-win".into(), "codex-win".into()],
-            "",
-            "",
-            None,
         )
         .unwrap();
         assert_eq!(group["kind"], "group");
         assert_eq!(group["members"].as_array().unwrap().len(), 2);
 
-        assert!(validate_and_build_create_args(
-            NewConvKind::ProjectGroup,
-            "同席",
-            &["claude-win".into()],
-            "",
-            r"D:\AI\tongxi",
-            None,
-        )
-        .is_err());
+        let too_many: Vec<String> = (0..6).map(|i| format!("a{i}")).collect();
+        assert!(validate_and_build_create_args(NewConvKind::Group, "太多", &too_many).is_err());
+    }
 
-        let proj = validate_and_build_create_args(
-            NewConvKind::ProjectGroup,
-            "同席",
-            &["claude-win".into(), "codex-win".into()],
-            "tongxi",
-            r"D:\AI\tongxi",
-            None,
-        )
-        .unwrap();
-        assert_eq!(proj["kind"], "group");
-        assert_eq!(proj["members"].as_array().unwrap().len(), 2);
+    #[test]
+    fn binding_picker_rows_preserve_and_cap_extra_seats() {
+        let members = vec!["claude-win".to_string(), "codex-win".to_string()];
+        let mut seq = 0usize;
+        let mut rows = rebuild_binding_picker_rows(&[], &members, "claude-win", &mut seq);
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[0].agent_id, "claude-win-brain");
+
+        let codex_key = rows[2].row_key.clone();
+        for _ in 0..3 {
+            assert!(insert_extra_seat_row(&mut rows, &codex_key, &mut seq));
+        }
+        assert!(!insert_extra_seat_row(&mut rows, &codex_key, &mut seq));
+        assert_eq!(rows.iter().filter(|r| r.is_seat && r.agent_id == "codex-win").count(), 3);
+
+        let rebuilt = rebuild_binding_picker_rows(&rows, &members, "codex-win", &mut seq);
+        assert_eq!(rebuilt[0].agent_id, "codex-win-brain");
+        assert_eq!(rebuilt.iter().filter(|r| r.is_seat && r.agent_id == "codex-win").count(), 3);
+    }
+
+    #[test]
+    fn session_effort_helpers_preserve_compatible_values() {
+        assert_eq!(session_effort_label("none"), "关闭思考");
+        assert_eq!(session_effort_label("off"), "关闭思考");
+        assert_eq!(session_effort_label("high"), "高");
+        let supported = vec!["low".into(), "high".into()];
+        assert_eq!(retain_compatible_effort("high", &supported), "high");
+        assert_eq!(retain_compatible_effort("xhigh", &supported), "");
     }
 
     #[test]
