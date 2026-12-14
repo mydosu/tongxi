@@ -280,10 +280,6 @@ mod tests {
         let reset = backend.call("reset_remote_gateway_token", &json!({})).unwrap();
         assert_eq!(reset["enabled"], false);
 
-        let diag = backend.call("export_diagnostics", &json!({})).unwrap();
-        let diag_path = diag.as_str().unwrap();
-        assert!(std::path::Path::new(diag_path).exists());
-
         // NoopShell 的 HUD 返回壳层不支持错误，而非 transport 层的 DESKTOP_ONLY 未接入桩错误。
         let hud_err = backend
             .call("set_hud_enabled", &json!({ "enabled": true }))

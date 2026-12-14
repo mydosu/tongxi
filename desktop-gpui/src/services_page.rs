@@ -185,8 +185,20 @@ pub fn is_desktop_only_error(err: &str) -> bool {
     err.contains("桌面专属") || err.contains("新桌面版还没做")
 }
 
+pub fn should_auto_connect_boot(
+    info_autoconnect: Option<bool>,
+    env_autoconnect: Option<&str>,
+    pref_autoconnect: Option<&str>,
+) -> bool {
+    info_autoconnect != Some(false)
+        && env_autoconnect != Some("0")
+        && pref_autoconnect != Some("0")
+}
+
 pub fn auto_connect_enabled() -> bool {
-    prefs::get(AUTO_CONNECT_KEY).as_deref() != Some("0")
+    let env_val = std::env::var("AGENT_HUB_AUTOCONNECT").ok();
+    let pref_val = prefs::get(AUTO_CONNECT_KEY);
+    should_auto_connect_boot(None, env_val.as_deref(), pref_val.as_deref())
 }
 
 pub fn set_auto_connect(on: bool) {
@@ -413,9 +425,19 @@ impl Hub {
     /// G-002：桌面启动完成后的后台扫描、按 `hub.autoConnectPicks` 静默接入及 `hub.onboarded` 首次引导实现。
     #[allow(dead_code)]
     pub(crate) fn auto_connect_on_boot_impl(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let do_auto = auto_connect_enabled();
-        let scan_t = do_auto.then(|| invoke::<Vec<AgentEnv>>(cx, "scan_agents", json!({})));
-        let comp_t = do_auto.then(|| invoke::<CompanionView>(cx, "companion_config", json!({})));
+        let env_val = std::env::var("AGENT_HUB_AUTOCONNECT").ok();
+        let pref_val = prefs::get(AUTO_CONNECT_KEY);
+        let do_auto = should_auto_connect_boot(
+            self.info.autoconnect,
+            env_val.as_deref(),
+            pref_val.as_deref(),
+        );
+        if !do_auto {
+            // 环境变量/core 禁用自动接入（如测试实例设了 AGENT_HUB_AUTOCONNECT=0）时，绝不静默连真实成员。
+            return;
+        }
+        let scan_t = Some(invoke::<Vec<AgentEnv>>(cx, "scan_agents", json!({})));
+        let comp_t = Some(invoke::<CompanionView>(cx, "companion_config", json!({})));
 
         cx.spawn_in(window, async move |this, cx| {
             if let Some(scan_task) = scan_t {
@@ -3379,5 +3401,14 @@ mod tests {
         assert!(validate_companion_fields("陪伴", None, "", None).is_err());
         let long_name = "名".repeat(21);
         assert!(validate_companion_fields(&long_name, None, "http://127.0.0.1", None).is_err());
+
+        // 自动接入闸门：AGENT_HUB_AUTOCONNECT=0 或 app_info.autoconnect=false 均必须阻断自动接入。
+        use super::should_auto_connect_boot;
+        assert!(should_auto_connect_boot(Some(true), None, None));
+        assert!(should_auto_connect_boot(None, None, Some("1")));
+        assert!(!should_auto_connect_boot(Some(false), None, Some("1")));
+        assert!(!should_auto_connect_boot(Some(true), Some("0"), Some("1")));
+        assert!(!should_auto_connect_boot(None, Some("0"), None));
+        assert!(!should_auto_connect_boot(Some(true), None, Some("0")));
     }
 }

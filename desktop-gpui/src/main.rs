@@ -103,6 +103,40 @@ pub fn resolve_escape_action(s: EscapeSnapshot) -> EscAction {
     }
 }
 
+fn modal_dropdown_open(
+    dialog: Option<&dialogs::ActiveDialog>,
+    companion: Option<&services_page::CompanionDraft>,
+) -> bool {
+    let dialog_dd = match dialog {
+        Some(dialogs::ActiveDialog::ProjectBinding(m)) => {
+            m.project_dropdown_open || m.coordinator_dropdown_open || m.open_picker_dd.is_some()
+        }
+        Some(dialogs::ActiveDialog::GroupDiscussion(m)) => m.rounds_open,
+        Some(dialogs::ActiveDialog::SessionModel(m)) => m.open_dropdown.is_some(),
+        _ => false,
+    };
+    dialog_dd || companion.is_some_and(|m| m.key_dropdown_open)
+}
+
+fn close_modal_dropdowns(
+    dialog: Option<&mut dialogs::ActiveDialog>,
+    companion: Option<&mut services_page::CompanionDraft>,
+) {
+    match dialog {
+        Some(dialogs::ActiveDialog::ProjectBinding(m)) => {
+            m.project_dropdown_open = false;
+            m.coordinator_dropdown_open = false;
+            m.open_picker_dd = None;
+        }
+        Some(dialogs::ActiveDialog::GroupDiscussion(m)) => m.rounds_open = false,
+        Some(dialogs::ActiveDialog::SessionModel(m)) => m.open_dropdown = None,
+        _ => {}
+    }
+    if let Some(m) = companion {
+        m.key_dropdown_open = false;
+    }
+}
+
 #[derive(Clone, Debug, Default, serde::Deserialize)]
 #[serde(default)]
 struct CliHandoffItem {
@@ -1628,6 +1662,10 @@ impl Hub {
                 if let Some(draft) = self.member_panel.project_draft.as_mut() {
                     draft.open_dropdown = None;
                 }
+                close_modal_dropdowns(
+                    self.dialogs.active.as_mut(),
+                    self.services.companion_modal.as_mut(),
+                );
                 cx.stop_propagation();
                 cx.notify();
             }
@@ -1677,7 +1715,11 @@ impl Hub {
             || self.services.hermes_dropdown_open
             || self.brain_jobs.plan.history_open
             || self.chat.as_ref().is_some_and(|c| c.model_open || c.discussion_open)
-            || self.member_panel.project_draft.as_ref().is_some_and(|d| d.open_dropdown.is_some());
+            || self.member_panel.project_draft.as_ref().is_some_and(|d| d.open_dropdown.is_some())
+            || modal_dropdown_open(
+                self.dialogs.active.as_ref(),
+                self.services.companion_modal.as_ref(),
+            );
         let modal_open = self.theme_picker.modal_open
             || self.services.app_update_modal.is_some()
             || self.services.companion_modal.is_some()
@@ -2366,9 +2408,10 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::{
-        decide_backdrop_action, parse_args, resolve_escape_action, should_apply_generation,
-        BackdropAction, EscAction, EscapeSnapshot,
+        close_modal_dropdowns, decide_backdrop_action, modal_dropdown_open, parse_args,
+        resolve_escape_action, should_apply_generation, BackdropAction, EscAction, EscapeSnapshot,
     };
+    use crate::dialogs;
 
     #[test]
     fn cli_mode_selection_keeps_gateway_and_snapshot_while_defaulting_to_in_process() {
@@ -2443,6 +2486,50 @@ mod tests {
         assert_eq!(resolve_escape_action(stop), EscAction::StopActiveReply);
 
         assert_eq!(resolve_escape_action(EscapeSnapshot::default()), EscAction::None);
+    }
+
+    #[test]
+    fn modal_dropdown_esc_closes_dropdown_before_modal() {
+        let mut group_dialog = Some(dialogs::ActiveDialog::GroupDiscussion(dialogs::GroupDiscussionModal {
+            conversation_id: "c1".into(),
+            members: vec![],
+            participants: std::collections::HashSet::new(),
+            rounds: 2,
+            rounds_open: true,
+            discussion: None,
+            connecting: false,
+            busy: false,
+            error: String::new(),
+        }));
+        let snap = EscapeSnapshot {
+            inline_renaming: false,
+            transient_menu_open: modal_dropdown_open(group_dialog.as_ref(), None),
+            modal_open: group_dialog.is_some(),
+            member_panel_open: false,
+            active_reply_busy: true,
+        };
+        assert_eq!(resolve_escape_action(snap), EscAction::CloseTransientMenu);
+        close_modal_dropdowns(group_dialog.as_mut(), None);
+        assert!(!modal_dropdown_open(group_dialog.as_ref(), None));
+        assert!(group_dialog.is_some(), "关闭下拉时不得顺手关掉整个弹窗");
+
+        let mut model_dialog = Some(dialogs::ActiveDialog::SessionModel(dialogs::SessionModelModal {
+            conversation_id: "c2".into(),
+            members: vec![],
+            archived: false,
+            agent_id: "a1".into(),
+            provider: String::new(),
+            model: String::new(),
+            effort: String::new(),
+            open_dropdown: Some("model".into()),
+            connecting: false,
+            busy: false,
+            error: String::new(),
+        }));
+        assert!(modal_dropdown_open(model_dialog.as_ref(), None));
+        close_modal_dropdowns(model_dialog.as_mut(), None);
+        assert!(!modal_dropdown_open(model_dialog.as_ref(), None));
+        assert!(model_dialog.is_some());
     }
 
     #[test]
