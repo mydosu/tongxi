@@ -695,8 +695,8 @@ impl Hub {
     ) -> AnyElement {
         let pct = (value / 100.0).clamp(0.0, 1.0);
         let btn = self.btn;
-        let fill_color = crate::inquiries::mix_btn_white(btn, 55.0, 1.0);
-        let thumb_border = crate::inquiries::mix_btn_white(btn, 70.0, 1.0);
+        let fill_color = crate::inquiries::mix_btn_white(btn, 0.55, 1.0);
+        let thumb_border = crate::inquiries::mix_btn_white(btn, 0.70, 1.0);
         let focus_handle = if is_veil {
             self.theme_picker
                 .veil_focus

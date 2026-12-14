@@ -78,6 +78,7 @@ pub fn ago_from(now_ms: i64, at_ms: i64) -> String {
 
 /// CSS `color-mix(in srgb, btn P%, rgb(255 255 255 / white_alpha))`。
 pub fn mix_btn_white(btn: Hsla, btn_pct: f32, white_alpha: f32) -> Hsla {
+    debug_assert!((0.0..=1.0).contains(&btn_pct), "mix_btn_white 收比例 0..1，不收百分数: {btn_pct}");
     let b = Rgba::from(btn);
     let p1 = btn_pct.clamp(0.0, 1.0);
     let p2 = 1.0 - p1;

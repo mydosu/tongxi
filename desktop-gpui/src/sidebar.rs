@@ -1376,8 +1376,6 @@ mod tests {
         let bg = mix(0.14);
         assert!((bg.a - 0.527).abs() < 0.01, "alpha {}", bg.a);
         assert!(bg.r > 0.8, "r {}", bg.r);
-        // 传百分数会被 clamp 成实心
-        assert_eq!(mix(14.0).a, 1.0);
     }
 
     fn vecs(xs: &[&str]) -> Vec<String> {
