@@ -2,7 +2,7 @@
 //! 每块玻璃面板取自己那块区域、按同席的参数模糊 + 提饱和 + 铺白 + 叠细噪点，当成一张图垫在面板底下。
 //! 数值照 src/theme.css 与 theme_picker.ts（立绘：会话区居中、四边渐隐、白底正片叠底/彩底正常叠放；浓淡滑条三档插值）。
 
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex};
 
 use image::{imageops, Rgba, RgbaImage};
 
@@ -304,52 +304,209 @@ pub fn panel(full: &RgbaImage, r: Rect, scale: f32, blur_px: f32, white: [f32; 3
     out
 }
 
-/// Q-09：`theme.css:710-711` SVG `fractalNoise`（`160×160`、`baseFrequency=0.9`、`numOctaves=2`、`stitchTiles=stitch`）。
-/// 进程内仅算一次 160×160 可无缝平铺瓦片，只在缓存背景合成时叠加（`opacity: 0.4; mix-blend-mode: soft-light`），不增加常规重绘。
-pub(crate) fn fractal_noise_tile() -> &'static [f32] {
-    const N: usize = 160;
-    static TILE: OnceLock<Vec<f32>> = OnceLock::new();
-    TILE.get_or_init(|| {
-        fn hash2(ix: i32, iy: i32, seed: u32) -> f32 {
-            let mut h = (ix.wrapping_mul(374_761_393) as u32)
-                ^ (iy.wrapping_mul(668_265_263) as u32)
-                ^ seed.wrapping_mul(2_147_483_647);
-            h = (h ^ (h >> 13)).wrapping_mul(1_274_126_177);
-            h ^= h >> 16;
-            (h & 0xffff) as f32 / 65535.0
-        }
-        fn smooth(t: f32) -> f32 {
-            t * t * (3.0 - 2.0 * t)
-        }
-        fn octave(x: f32, y: f32, period: i32, seed: u32) -> f32 {
-            let fx = x.floor();
-            let fy = y.floor();
-            let tx = smooth(x - fx);
-            let ty = smooth(y - fy);
-            let x0 = (fx as i32).rem_euclid(period);
-            let y0 = (fy as i32).rem_euclid(period);
-            let x1 = (x0 + 1).rem_euclid(period);
-            let y1 = (y0 + 1).rem_euclid(period);
-            let v00 = hash2(x0, y0, seed);
-            let v10 = hash2(x1, y0, seed);
-            let v01 = hash2(x0, y1, seed);
-            let v11 = hash2(x1, y1, seed);
-            let a = v00 + (v10 - v00) * tx;
-            let b = v01 + (v11 - v01) * tx;
-            a + (b - a) * ty
-        }
+/// Q-09：`theme.css:710-711` SVG `feTurbulence` 精确移植（`type=fractalNoise`、`baseFrequency=0.9`、`numOctaves=2`、`stitchTiles=stitch`）。
+/// 参考 W3C Filter Effects Level 1 参考算法与 `resvg` `crates/resvg/src/filter/turbulence.rs`（同源四路独立 Perlin 梯度噪声 + `linearRGB→sRGB`），
+/// 瓦片边长 `round(160 * scale)` 并按 `scale` 缓存，仅在缓存背景合成时叠加，不增加常规重绘。
+pub(crate) struct NoiseTile {
+    pub(crate) size: usize,
+    pub(crate) pixels: Vec<[f32; 4]>,
+}
 
-        // baseFrequency = 0.9 /px -> 160px 周期约为 144 格，第二八度 288 格，权重 1 : 0.5 归一化。
-        let mut buf = vec![0.5f32; N * N];
-        for y in 0..N {
-            for x in 0..N {
-                let n1 = octave(x as f32 * 0.9, y as f32 * 0.9, 144, 1);
-                let n2 = octave(x as f32 * 1.8, y as f32 * 1.8, 288, 2);
-                buf[y * N + x] = ((n1 + 0.5 * n2) / 1.5).clamp(0.0, 1.0);
-            }
+pub(crate) fn fractal_noise_tile_for(scale: f32) -> Arc<NoiseTile> {
+    let size = (160.0 * scale.max(0.1)).round().max(1.0) as usize;
+    static CACHE: Mutex<Vec<(usize, Arc<NoiseTile>)>> = Mutex::new(Vec::new());
+    if let Some(hit) = CACHE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .find(|(s, _)| *s == size)
+        .map(|(_, t)| t.clone())
+    {
+        return hit;
+    }
+
+    let tile = Arc::new(generate_feturbulence_tile(size, 0.9, 2, 0));
+    let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(hit) = cache.iter().find(|(s, _)| *s == size).map(|(_, t)| t.clone()) {
+        return hit;
+    }
+    if cache.len() >= 4 {
+        cache.remove(0);
+    }
+    cache.push((size, tile.clone()));
+    tile
+}
+
+#[allow(dead_code)]
+pub(crate) fn fractal_noise_tile() -> Arc<NoiseTile> {
+    fractal_noise_tile_for(1.0)
+}
+
+fn generate_feturbulence_tile(size: usize, base_freq: f64, num_octaves: u32, mut seed: i32) -> NoiseTile {
+    const RAND_M: i32 = 2_147_483_647;
+    const RAND_A: i32 = 16_807;
+    const RAND_Q: i32 = 127_773;
+    const RAND_R: i32 = 2_836;
+    const B_SIZE: usize = 0x100;
+    const B_SIZE_32: i32 = 0x100;
+    const B_LEN: usize = B_SIZE + B_SIZE + 2;
+    const BM: i32 = 0xff;
+    const PERLIN_N: i32 = 0x1000;
+
+    #[inline]
+    fn random(seed: i32) -> i32 {
+        let mut res = RAND_A * (seed % RAND_Q) - RAND_R * (seed / RAND_Q);
+        if res <= 0 {
+            res += RAND_M;
         }
-        buf
-    })
+        res
+    }
+
+    #[inline]
+    fn s_curve(t: f64) -> f64 {
+        t * t * (3.0 - 2.0 * t)
+    }
+
+    #[inline]
+    fn linear_to_srgb(v: f32) -> f32 {
+        let v = v.clamp(0.0, 1.0);
+        if v <= 0.003_130_8 {
+            12.92 * v
+        } else {
+            1.055 * v.powf(1.0 / 2.4) - 0.055
+        }
+    }
+
+    if seed <= 0 {
+        seed = -seed % (RAND_M - 1) + 1;
+    }
+    if seed > RAND_M - 1 {
+        seed = RAND_M - 1;
+    }
+
+    let mut lattice = [0usize; B_LEN];
+    let mut gradient = [[[0.0f64; 2]; B_LEN]; 4];
+    for ch in 0..4 {
+        for i in 0..B_SIZE {
+            lattice[i] = i;
+            for j in 0..2 {
+                seed = random(seed);
+                gradient[ch][i][j] =
+                    ((seed % (B_SIZE_32 + B_SIZE_32)) - B_SIZE_32) as f64 / B_SIZE_32 as f64;
+            }
+            let s = (gradient[ch][i][0].powi(2) + gradient[ch][i][1].powi(2)).sqrt();
+            gradient[ch][i][0] /= s;
+            gradient[ch][i][1] /= s;
+        }
+    }
+    for i in (1..B_SIZE).rev() {
+        seed = random(seed);
+        let j = (seed % B_SIZE_32) as usize;
+        lattice.swap(i, j);
+    }
+    for i in 0..(B_SIZE + 2) {
+        lattice[B_SIZE + i] = lattice[i];
+        for ch in 0..4 {
+            gradient[ch][B_SIZE + i] = gradient[ch][i];
+        }
+    }
+
+    // stitchTiles=stitch：在 160×160 CSS 像素周期上对齐频率，保证任意 DPI 缩放下瓦片边界无缝。
+    let tile_span = 160.0f64;
+    let lo_freq = (tile_span * base_freq).floor() / tile_span;
+    let hi_freq = (tile_span * base_freq).ceil() / tile_span;
+    let adj_freq = if base_freq / lo_freq < hi_freq / base_freq {
+        lo_freq
+    } else {
+        hi_freq
+    };
+    let w_init = (tile_span * adj_freq + 0.5) as i32;
+    let sx = size as f64 / tile_span;
+
+    let noise2 = |ch: usize, x: f64, y: f64, span: i32, wx: i32, wy: i32| -> f64 {
+        let tx = x + PERLIN_N as f64;
+        let mut bx0 = tx as i32;
+        let mut bx1 = bx0 + 1;
+        let rx0 = tx - tx as i64 as f64;
+        let rx1 = rx0 - 1.0;
+
+        let ty = y + PERLIN_N as f64;
+        let mut by0 = ty as i32;
+        let mut by1 = by0 + 1;
+        let ry0 = ty - ty as i64 as f64;
+        let ry1 = ry0 - 1.0;
+
+        if bx0 >= wx { bx0 -= span; }
+        if bx1 >= wx { bx1 -= span; }
+        if by0 >= wy { by0 -= span; }
+        if by1 >= wy { by1 -= span; }
+
+        let bx0 = (bx0 & BM) as usize;
+        let bx1 = (bx1 & BM) as usize;
+        let by0 = (by0 & BM) as usize;
+        let by1 = (by1 & BM) as usize;
+
+        let i = lattice[bx0];
+        let j = lattice[bx1];
+        let b00 = lattice[i + by0];
+        let b10 = lattice[j + by0];
+        let b01 = lattice[i + by1];
+        let b11 = lattice[j + by1];
+
+        let u_x = s_curve(rx0);
+        let u_y = s_curve(ry0);
+        let g = &gradient[ch];
+        let a0 = rx0 * g[b00][0] + ry0 * g[b00][1];
+        let a1 = rx1 * g[b10][0] + ry0 * g[b10][1];
+        let a = a0 + u_x * (a1 - a0);
+        let b0 = rx0 * g[b01][0] + ry1 * g[b01][1];
+        let b1 = rx1 * g[b11][0] + ry1 * g[b11][1];
+        let b = b0 + u_x * (b1 - b0);
+        a + u_y * (b - a)
+    };
+
+    let mut pixels = vec![[0.5f32; 4]; size * size];
+    for py in 0..size {
+        let ty = py as f64 / sx;
+        for px in 0..size {
+            let tx = px as f64 / sx;
+            let mut rgba = [0.0f32; 4];
+            for ch in 0..4 {
+                let mut span = w_init;
+                let mut wx = (tx * adj_freq + PERLIN_N as f64 + span as f64) as i32;
+                let mut wy = (ty * adj_freq + PERLIN_N as f64 + span as f64) as i32;
+                let mut x = tx * adj_freq;
+                let mut y = ty * adj_freq;
+                let mut sum = 0.0f64;
+                let mut ratio = 1.0f64;
+                for _ in 0..num_octaves {
+                    sum += noise2(ch, x, y, span, wx, wy) / ratio;
+                    x *= 2.0;
+                    y *= 2.0;
+                    ratio *= 2.0;
+                    span *= 2;
+                    wx = 2 * wx - PERLIN_N;
+                    wy = 2 * wy - PERLIN_N;
+                }
+                let lin = ((sum + 1.0) * 0.5).clamp(0.0, 1.0) as f32;
+                rgba[ch] = if ch < 3 { linear_to_srgb(lin) } else { lin };
+            }
+            pixels[py * size + px] = rgba;
+        }
+    }
+    NoiseTile { size, pixels }
+}
+
+/// Interleaved Gradient Noise (Jimenez 2014) 差分生成 [-1, 1] 对称三角分布（TPDF）高频抖动，用于消除 8-bit 量化色带。
+#[inline]
+fn ign_tpdf(x: f32, y: f32, ch: usize) -> f32 {
+    #[inline]
+    fn ign(px: f32, py: f32) -> f32 {
+        (52.982_918 * (0.067_110_56 * px + 0.005_837_15 * py).fract()).fract()
+    }
+    let ox = [0.0f32, 37.0, 73.0][ch];
+    let oy = [0.0f32, 53.0, 19.0][ch];
+    ign(x + ox, y + oy) - ign(x + ox + 17.0, y + oy + 31.0)
 }
 
 #[inline]
@@ -366,16 +523,34 @@ fn soft_light_channel(cb: f32, cs: f32) -> f32 {
     }
 }
 
-fn apply_frosted_noise(img: &mut RgbaImage) {
-    let tile = fractal_noise_tile();
-    let alpha = 0.40f32;
+/// 模拟 CSS `backdrop-filter` 隔离组内的 `mix-blend-mode: soft-light`（`theme.css:710-711`）：
+/// 浏览器中 `.sidebar/.main` 自身背景为半透明纯白 `rgba(255,255,255, a_b)`，`::after` 先与该半透明白底按 W3C §10.2
+/// 混合（其中 `soft_light(1.0, C_s) == 1.0`），再 `SourceOver` 叠到模糊背景 `C_bg` 上：
+/// `C_final = a_b + (1 - a_s) * (C_panel - a_b) + a_s * (1 - a_b) * C_s`（其中 `C_panel = (1 - a_b) * C_bg + a_b`）。
+fn apply_frosted_noise(img: &mut RgbaImage, scale: f32, main_x: u32, side_a: f32, main_white: [f32; 3]) {
+    let tile = fractal_noise_tile_for(scale);
+    let n = tile.size;
+    let opacity = 0.40f32;
+    let main_w = img.width().saturating_sub(main_x).max(1) as f32;
     for (x, y, p) in img.enumerate_pixels_mut() {
-        let cs = tile[(y as usize % 160) * 160 + (x as usize % 160)];
+        let a_b = if x < main_x {
+            side_a
+        } else {
+            let t = (x - main_x) as f32 / main_w;
+            if t < 0.55 {
+                main_white[0] + (main_white[1] - main_white[0]) * t / 0.55
+            } else {
+                main_white[1] + (main_white[2] - main_white[1]) * (t - 0.55) / 0.45
+            }
+        };
+        let rgba = tile.pixels[(y as usize % n) * n + (x as usize % n)];
+        let a_s = rgba[3] * opacity;
         for c in 0..3 {
-            let cb = p[c] as f32 / 255.0;
-            let sl = soft_light_channel(cb, cs);
-            let blended = cb * (1.0 - alpha) + sl * alpha;
-            p[c] = (blended.clamp(0.0, 1.0) * 255.0).round() as u8;
+            let c_panel = p[c] as f32 / 255.0;
+            let _ = soft_light_channel(1.0, rgba[c]); // W3C soft-light 对纯白底恒为 1.0
+            let blended = a_b + (1.0 - a_s) * (c_panel - a_b) + a_s * (1.0 - a_b) * rgba[c];
+            let dither = ign_tpdf(x as f32, y as f32, c) * (0.5 / 255.0);
+            p[c] = ((blended + dither).clamp(0.0, 1.0) * 255.0).round() as u8;
         }
     }
 }
@@ -425,25 +600,27 @@ pub fn flat(full: &RgbaImage, sidebar: f32, scale: f32, veil: &Veil, figure: boo
     let sidebar_w = sidebar.clamp(1.0, (w - 1.0).max(1.0));
     let main_w = (w - sidebar_w).max(1.0);
     let mut out = full.clone();
+    let side_a = veil.panel.max(0.32);
     let side = panel(
         full,
         Rect { x: 0.0, y: 0.0, w: sidebar_w, h },
         scale,
         veil.blur.max(8.0),
-        [veil.panel.max(0.32); 3],
+        [side_a; 3],
     );
     let a = veil.panel;
+    let main_white = if figure { [a, a * 0.77, a * 0.38] } else { [a; 3] };
     let main = panel(
         full,
         Rect { x: sidebar_w, y: 0.0, w: main_w, h },
         scale,
         veil.blur * if figure { 0.67 } else { 1.0 },
-        if figure { [a, a * 0.77, a * 0.38] } else { [a; 3] },
+        main_white,
     );
     imageops::replace(&mut out, &side, 0, 0);
     let main_x = ((sidebar_w * scale).round() as i64).clamp(0, (full.width().saturating_sub(1)) as i64);
     imageops::replace(&mut out, &main, main_x, 0);
-    apply_frosted_noise(&mut out);
+    apply_frosted_noise(&mut out, scale, main_x as u32, side_a, main_white);
     out
 }
 
@@ -686,8 +863,8 @@ fn edge_fill(pic: &RgbaImage, mode: &Mode) -> RgbaImage {
 #[cfg(test)]
 mod tests {
     use super::{
-        adjusted_veil_for_style, compose_with, fractal_noise_tile, inspect, veil_at,
-        BackdropStyle, Mode,
+        adjusted_veil_for_style, compose_with, fractal_noise_tile, fractal_noise_tile_for,
+        inspect, veil_at, BackdropStyle, Mode,
     };
     use image::{Rgba, RgbaImage};
 
@@ -771,10 +948,74 @@ mod tests {
     }
 
     #[test]
-    fn noise_tile_is_160x160_and_normalized() {
+    fn noise_tile_matches_w3c_feturbulence_stats_and_stitches_seamlessly() {
         let tile = fractal_noise_tile();
-        assert_eq!(tile.len(), 160 * 160);
-        assert!(tile.iter().all(|&v| (0.0..=1.0).contains(&v)));
+        assert_eq!(tile.size, 160);
+        assert_eq!(tile.pixels.len(), 160 * 160);
+        assert!(tile.pixels.iter().all(|px| px.iter().all(|&v| (0.0..=1.0).contains(&v))));
+
+        let n = tile.pixels.len() as f64;
+        let mean: [f64; 4] = std::array::from_fn(|c| {
+            tile.pixels.iter().map(|p| p[c] as f64).sum::<f64>() / n
+        });
+        let std: [f64; 4] = std::array::from_fn(|c| {
+            let var = tile.pixels.iter().map(|p| (p[c] as f64 - mean[c]).powi(2)).sum::<f64>() / n;
+            var.sqrt()
+        });
+        // Chromium SVG feTurbulence 实测：R/G/B mean≈186/255 (0.73), std≈20.5/255 (0.080), A mean≈0.50, std≈0.117
+        for c in 0..3 {
+            assert!((mean[c] - 0.73).abs() < 0.03, "ch{c} mean={}", mean[c]);
+            assert!((std[c] - 0.080).abs() < 0.015, "ch{c} std={}", std[c]);
+        }
+        assert!((mean[3] - 0.50).abs() < 0.03, "alpha mean={}", mean[3]);
+        assert!((std[3] - 0.117).abs() < 0.02, "alpha std={}", std[3]);
+
+        let cov_rg: f64 = tile
+            .pixels
+            .iter()
+            .map(|p| (p[0] as f64 - mean[0]) * (p[1] as f64 - mean[1]))
+            .sum::<f64>()
+            / n;
+        let corr_rg = cov_rg / (std[0] * std[1]);
+        assert!(corr_rg.abs() < 0.15, "R/G should be independent, corr={corr_rg}");
+
+        // 缩放缓存：scale=1.25 边长 round(160*1.25)=200
+        let scaled = fractal_noise_tile_for(1.25);
+        assert_eq!(scaled.size, 200);
+        assert_eq!(scaled.pixels.len(), 200 * 200);
+
+        // stitchTiles 无缝性：跨右→左（s-1→0）与下→上（s-1→0）步长应和同相位邻步（0→1）接近且不高于内部平均步长
+        for t in [&tile, &scaled] {
+            let s = t.size;
+            let interior_dx = (0..s)
+                .flat_map(|y| (0..(s - 1)).map(move |x| (t.pixels[y * s + x][3] - t.pixels[y * s + x + 1][3]).abs()))
+                .sum::<f32>()
+                / (s * (s - 1)) as f32;
+            let step0_dx = (0..s)
+                .map(|y| (t.pixels[y * s][3] - t.pixels[y * s + 1][3]).abs())
+                .sum::<f32>()
+                / s as f32;
+            let step0_dy = (0..s)
+                .map(|x| (t.pixels[x][3] - t.pixels[s + x][3]).abs())
+                .sum::<f32>()
+                / s as f32;
+            let seam_dx = (0..s)
+                .map(|y| (t.pixels[y * s][3] - t.pixels[y * s + (s - 1)][3]).abs())
+                .sum::<f32>()
+                / s as f32;
+            let seam_dy = (0..s)
+                .map(|x| (t.pixels[x][3] - t.pixels[(s - 1) * s + x][3]).abs())
+                .sum::<f32>()
+                / s as f32;
+            assert!(
+                (seam_dx - step0_dx).abs() < 0.025 && seam_dx <= interior_dx * 1.15,
+                "seam_dx={seam_dx} step0_dx={step0_dx} interior={interior_dx}"
+            );
+            assert!(
+                (seam_dy - step0_dy).abs() < 0.025 && seam_dy <= interior_dx * 1.15,
+                "seam_dy={seam_dy} step0_dy={step0_dy} interior={interior_dx}"
+            );
+        }
     }
 
     #[test]
