@@ -4,6 +4,7 @@
 use std::{
     borrow::Cow,
     cell::{Cell, RefCell},
+    collections::HashMap,
     rc::Rc,
     sync::Arc,
 };
@@ -540,6 +541,7 @@ impl ModalBackdropGuard {
 
 thread_local! {
     static MODAL_BACKDROP: RefCell<Option<Arc<RenderImage>>> = const { RefCell::new(None) };
+    static FLIPPED_DROPDOWNS: RefCell<HashMap<String, bool>> = RefCell::new(HashMap::new());
 }
 
 /// 登记本帧已合成缓存的整窗磨砂底图，供 `modal_shell` 在所有弹窗下方统一铺开（R2-1）。
@@ -551,9 +553,33 @@ fn modal_backdrop() -> Option<Arc<RenderImage>> {
     MODAL_BACKDROP.with(|cell| cell.borrow().clone())
 }
 
-/// 统一模态弹窗壳（theme.css:245-258, 1035，G-028 / G-067）：
-/// - 细线 `LINE` 边框 + 柔和阴影 `0 8 28 rgba(0x50568c12)`；
-/// - 标题 20px MEDIUM、副标题 12.5px、右上角 SVG `close` 图标按钮带悬停态；
+/// 判断下拉浮层是否应向上翻转，防止底部被窗口裁切；双向加迟滞防来回跳变（R4-A-1）。
+pub fn should_flip_dropdown(
+    currently_flipped: bool,
+    top_y: f32,
+    bottom_y: f32,
+    menu_h: f32,
+    trigger_h: f32,
+    vp_h: f32,
+) -> bool {
+    const EDGE: f32 = 8.0;
+    const GAP: f32 = 4.0;
+    if !currently_flipped {
+        let avail_below = (vp_h - EDGE) - top_y;
+        let trigger_top = top_y - (trigger_h + GAP);
+        let avail_above = trigger_top - GAP - EDGE;
+        bottom_y > vp_h - EDGE && avail_above > avail_below
+    } else {
+        let hypothetical_top = bottom_y + GAP + trigger_h + GAP;
+        let hypothetical_avail_below = (vp_h - EDGE) - hypothetical_top;
+        // 向下已经完整放得下再翻回向下，否则继续保持朝上
+        hypothetical_avail_below < menu_h + GAP
+    }
+}
+
+/// 统一模态弹窗壳（styles.css:250-264, theme.css:245-258, 1035，G-028 / G-067 / R4-A-2,3）：
+/// - 100% 不透明的重度磨砂整窗背景 + Tauri 同款淡紫压色 `rgb(64 62 100 / .2)`，彻底隔绝底层细线；
+/// - 卡片 padding 27px、标题栏下方留白 22px、圆角 18px、白亮描边 + 24/80 投影；
 /// - 配合 `ModalBackdropGuard`，只有 `mousedown` 和 `click` 都在遮罩上才触发 `on_close`。
 #[allow(dead_code)]
 #[allow(clippy::too_many_arguments)]
@@ -599,13 +625,7 @@ pub fn modal_shell(
                     .absolute()
                     .inset_0()
                     .opacity(alpha)
-                    .child(
-                        div()
-                            .absolute()
-                            .inset_0()
-                            .opacity(0.86)
-                            .child(img(bg).size_full().object_fit(ObjectFit::Fill)),
-                    )
+                    .child(img(bg).size_full().object_fit(ObjectFit::Fill))
                     .child(div().absolute().inset_0().bg(rgba(0x403e64ff).opacity(0.20))),
             )
         })
@@ -615,21 +635,21 @@ pub fn modal_shell(
                 .w(px(width))
                 .max_w(relative(1.))
                 .max_h(relative(0.9))
-                .p(px(22.))
+                .p(px(27.))
                 .rounded(px(18.))
-                .bg(rgba(0xfafafff2))
+                .bg(rgba(0xfbfbffeb))
                 .border_1()
-                .border_color(rgba(LINE))
+                .border_color(rgba(0xffffffeb))
                 .shadow(vec![BoxShadow {
-                    color: rgba(0x50568c12).into(),
-                    offset: point(px(0.), px(8.)),
-                    blur_radius: px(28.),
+                    color: rgba(0x464a8238).into(),
+                    offset: point(px(0.), px(24.)),
+                    blur_radius: px(80.),
                     spread_radius: px(0.),
                     inset: false,
                 }])
                 .flex()
                 .flex_col()
-                .gap(px(14.))
+                .gap(px(0.))
                 .on_mouse_down(MouseButton::Left, move |_, _, cx| {
                     guard_inner.clear();
                     cx.stop_propagation();
@@ -637,17 +657,18 @@ pub fn modal_shell(
                 .on_click(|_, _, cx| cx.stop_propagation())
                 .child(
                     div()
+                        .mb(px(22.))
                         .flex()
                         .items_start()
                         .justify_between()
-                        .gap(px(12.))
+                        .gap(px(10.))
                         .child(
                             div()
                                 .flex_1()
                                 .min_w_0()
                                 .flex()
                                 .flex_col()
-                                .gap(px(4.))
+                                .gap(px(8.))
                                 .child(
                                     div()
                                         .text_size(px(20.))
@@ -660,7 +681,7 @@ pub fn modal_shell(
                                     d.child(
                                         div()
                                             .text_size(px(12.5))
-                                            .line_height(px(19.))
+                                            .line_height(px(22.))
                                             .text_color(rgb(0x666d8c))
                                             .child(subtitle_str),
                                     )
@@ -686,8 +707,40 @@ pub fn modal_shell(
         )
 }
 
-/// 统一浮层玻璃下拉菜单（theme.css:838-844，G-051）：
-/// 使用 `deferred` 脱离文档流盖在表单上方，附带点击外部自动收起的能力。
+/// 统一浮层玻璃下拉选项（含固定前导 `✓` 勾槽与主题高亮，对齐 Chromium `base-select`，R4-A-1）。
+pub fn dropdown_option(
+    id: impl Into<ElementId>,
+    label: impl Into<SharedString>,
+    selected: bool,
+    btn: Hsla,
+) -> Stateful<Div> {
+    let label_str: SharedString = label.into();
+    div()
+        .id(id)
+        .px(px(8.))
+        .py(px(6.))
+        .rounded(px(6.))
+        .flex()
+        .items_center()
+        .gap(px(6.))
+        .text_size(px(12.5))
+        .text_color(if selected { rgba(INK) } else { rgb(0x4b5373).into() })
+        .when(selected, |d| d.bg(btn.opacity(0.14)).font_weight(FontWeight::MEDIUM))
+        .cursor_pointer()
+        .hover(move |d| d.bg(btn.opacity(0.10)))
+        .child(
+            div()
+                .w(px(13.))
+                .flex_none()
+                .text_size(px(12.))
+                .text_color(if selected { rgba(INK) } else { transparent_black().into() })
+                .child(if selected { "✓" } else { "" }),
+        )
+        .child(div().flex_1().min_w_0().truncate().child(label_str))
+}
+
+/// 统一浮层玻璃下拉菜单（theme.css:838-844，G-051 / R4-A-1）：
+/// 使用 `deferred` 脱离文档流盖在表单上方，下方放不下时自动向上翻，附带点击外部自动收起的能力。
 #[allow(dead_code)]
 pub fn dropdown_overlay(
     id: impl Into<ElementId>,
@@ -696,11 +749,19 @@ pub fn dropdown_overlay(
     max_h: f32,
     content: AnyElement,
 ) -> AnyElement {
+    let elem_id: ElementId = id.into();
+    let state_key = format!("{elem_id:?}");
+    let flipped = FLIPPED_DROPDOWNS.with(|m| m.borrow().get(&state_key).copied().unwrap_or(false));
+    let key_for_measure = state_key;
+    let trigger_h = if top_px <= 40.0 { 32.0 } else { 34.0 };
+    let flip_bottom = trigger_h + 4.0;
+
     deferred(
         div()
-            .id(id)
+            .id(elem_id)
             .absolute()
-            .top(px(top_px))
+            .when(!flipped, |d| d.top(px(top_px)))
+            .when(flipped, |d| d.bottom(px(flip_bottom)))
             .left_0()
             .min_w(px(min_w))
             .max_h(px(max_h))
@@ -720,9 +781,30 @@ pub fn dropdown_overlay(
             }])
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_click(|_, _, cx| cx.stop_propagation())
-            .child(content),
+            .child(content)
+            .child(
+                canvas(
+                    |_, _, _| {},
+                    move |bounds, _, window, _cx| {
+                        let vp_h = f32::from(window.viewport_size().height);
+                        let top_y = f32::from(bounds.origin.y);
+                        let bot_y = f32::from(bounds.bottom());
+                        let menu_h = f32::from(bounds.size.height);
+                        let want = should_flip_dropdown(flipped, top_y, bot_y, menu_h, trigger_h, vp_h);
+                        if want != flipped {
+                            FLIPPED_DROPDOWNS.with(|m| {
+                                m.borrow_mut().insert(key_for_measure.clone(), want);
+                            });
+                            window.refresh();
+                        }
+                    },
+                )
+                .absolute()
+                .inset_0()
+                .size_full(),
+            ),
     )
-    .with_priority(3)
+    .with_priority(6)
     .into_any_element()
 }
 
@@ -835,5 +917,17 @@ mod tests {
         assert!(super::modal_backdrop().is_some());
         super::set_modal_backdrop(None);
         assert!(super::modal_backdrop().is_none());
+    }
+
+    #[test]
+    fn dropdown_flip_decision_respects_viewport_and_hysteresis() {
+        // 下方空间不足且上方空间更大 -> 翻上去
+        assert!(super::should_flip_dropdown(false, 680.0, 820.0, 140.0, 34.0, 720.0));
+        // 下方足够 -> 保持向下
+        assert!(!super::should_flip_dropdown(false, 200.0, 340.0, 140.0, 34.0, 720.0));
+        // 已翻上去，且下方仍放不下完整菜单 -> 继续保持向上（不抖动）
+        assert!(super::should_flip_dropdown(true, 460.0, 600.0, 140.0, 34.0, 720.0));
+        // 窗口拉高后下方完全放得下 -> 翻回向下
+        assert!(!super::should_flip_dropdown(true, 260.0, 400.0, 140.0, 34.0, 900.0));
     }
 }

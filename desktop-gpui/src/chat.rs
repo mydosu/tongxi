@@ -112,13 +112,39 @@ impl Chat {
 #[derive(Clone)]
 pub struct MsgTarget { pub conversation: String, pub kind: &'static str, pub id: String, pub text: String }
 struct MsgMenu { at: Point<Pixels>, target: MsgTarget }
-struct AnswerState { q: ChatQuestion, input: Entity<TextareaState>, busy: bool, error: String }
+pub(crate) struct AnswerState {
+    pub(crate) q: ChatQuestion,
+    pub(crate) input: Entity<TextareaState>,
+    pub(crate) selected_option: Option<usize>,
+    pub(crate) option_open: bool,
+    pub(crate) guard: ui::ModalBackdropGuard,
+    pub(crate) busy: bool,
+    pub(crate) error: String,
+}
 
-/// 右键菜单、作答弹窗、收回确认：放在 Hub 里，main.rs 的 Esc 分层先问它们（`any`）再决定停不停回复。
+/// 右键菜单、作答弹窗、收回确认：放在 Hub 里，main.rs 的 Esc 分层先问它们再决定停不停回复。
 #[derive(Default)]
-pub struct OverlayState { menu: Option<MsgMenu>, answer: Option<AnswerState>, reclaim: Option<(String, String)> }
+pub struct OverlayState {
+    menu: Option<MsgMenu>,
+    pub(crate) answer: Option<AnswerState>,
+    reclaim: Option<(String, String)>,
+}
 impl OverlayState {
-    pub fn any(&self) -> bool { self.menu.is_some() || self.answer.is_some() || self.reclaim.is_some() }
+    pub fn transient_open(&self) -> bool {
+        self.menu.is_some() || self.answer.as_ref().is_some_and(|a| a.option_open)
+    }
+    pub fn has_modal(&self) -> bool { self.answer.is_some() || self.reclaim.is_some() }
+    pub fn close_transient(&mut self) {
+        self.menu = None;
+        if let Some(a) = self.answer.as_mut() { a.option_open = false; }
+    }
+    pub fn close_modal(&mut self) -> bool {
+        self.answer.take().is_some() || self.reclaim.take().is_some()
+    }
+    pub(crate) fn msg_menu(&self) -> Option<(Point<Pixels>, &MsgTarget)> {
+        self.menu.as_ref().map(|m| (m.at, &m.target))
+    }
+    pub fn any(&self) -> bool { self.transient_open() || self.has_modal() }
     pub fn clear(&mut self) { *self = Self::default(); }
 }
 /// 拖动输入框顶边：（按下时的 y，按下时的高度，现在的高度）。
@@ -198,7 +224,15 @@ impl Hub {
     pub fn open_answer(&mut self, q: ChatQuestion, window: &mut Window, cx: &mut Context<Self>) {
         let input = cx.new(|cx| TextareaState::new(window, cx));
         input.update(cx, |s, cx| { s.set_placeholder("选择一个选项，或输入你的回答；可粘贴或拖入文件…", window, cx); s.focus(window, cx); });
-        self.chat_overlay.answer = Some(AnswerState { q, input, busy: false, error: String::new() });
+        self.chat_overlay.answer = Some(AnswerState {
+            q,
+            input,
+            selected_option: None,
+            option_open: false,
+            guard: ui::ModalBackdropGuard::default(),
+            busy: false,
+            error: String::new(),
+        });
         cx.notify();
     }
 
@@ -303,53 +337,11 @@ pub fn shows_client_button(member: &str) -> bool { CLIENT_AGENTS.contains(&membe
 /// 页面底部要叠上去的浮层：右键菜单、作答弹窗、收回确认。
 pub fn overlays(hub: &Hub, window: &Window, cx: &mut Context<Hub>) -> Vec<AnyElement> {
     let mut out = Vec::new();
-    if let Some((at, target)) = hub.chat_overlay.menu.as_ref().map(|m| (m.at, m.target.clone())) {
-        let vp = window.viewport_size();
-        let (x, y) = (f32::from(at.x).min(f32::from(vp.width) - 202.).max(8.), f32::from(at.y).min(f32::from(vp.height) - 110.).max(8.));
-        let (copy_text, del) = (target.text.clone(), target.clone());
-        let item = |id: &'static str, label: &'static str, color: u32, hover: u32| div().id(id).w_full().px(px(10.)).py(px(9.)).rounded(px(5.)).text_size(px(13.)).text_color(rgb(color)).cursor_pointer().hover(move |d| d.bg(rgb(hover))).child(label);
-        let menu = div().id("msg-menu").absolute().left(px(x)).top(px(y)).w(px(190.)).p(px(6.)).rounded(px(12.)).bg(rgba(0xffffffe0)).border_1().border_color(rgba(0xffffffeb))
-            .shadow(vec![BoxShadow { color: rgba(0x28344826).into(), offset: point(px(0.), px(8.)), blur_radius: px(28.), spread_radius: px(0.), inset: false }])
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation()).on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
-            .child(item("msg-copy", "复制", 0x536277, 0xeef1f6).on_click(cx.listener(move |this, _, _, cx| {
-                cx.write_to_clipboard(ClipboardItem::new_string(copy_text.clone()));
-                this.close_message_menu(cx);
-            })))
-            .child(item("msg-delete", "删除消息", 0xab6659, 0xfaf1ef).on_click(cx.listener(move |this, _, window, cx| {
-                this.close_message_menu(cx);
-                this.delete_message(del.clone(), window, cx);
-            })))
-            .child(div().px(px(10.)).pt(px(2.)).pb(px(6.)).text_size(px(10.)).text_color(rgb(0x96a0ae)).child("删除本机的这条消息"));
-        out.push(window_overlay(window, div().id("msg-menu-bg").absolute().inset_0().occlude()
-            .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| this.close_message_menu(cx)))
-            .on_mouse_down(MouseButton::Right, cx.listener(|this, _, _, cx| this.close_message_menu(cx)))
-            .child(menu).into_any_element()));
+    if let Some(el) = Hub::render_message_context_menu(hub, window, cx) {
+        out.push(window_overlay(window, el));
     }
-    if let Some((q, input, busy, error)) = hub.chat_overlay.answer.as_ref().map(|s| (s.q.clone(), s.input.clone(), s.busy, s.error.clone())) {
-        let options = (!q.options.is_empty()).then(|| {
-            let mut row = div().flex().items_center().flex_wrap().gap(px(6.));
-            for (i, opt) in q.options.iter().enumerate() {
-                let (input, text) = (input.clone(), opt.clone());
-                row = row.child(option_chip(SharedString::from(format!("answer-opt-{i}")), opt.clone(), false)
-                    .on_click(cx.listener(move |_, _, window, cx| input.update(cx, |s, cx| s.set_value(text.clone(), window, cx)))));
-            }
-            row
-        });
-        let (group, drop_input) = (q.conversation_id.clone(), input.clone());
-        let body = div().flex().flex_col().gap(px(12.))
-            .when_some(options, |d, o| d.child(o))
-            .child(div().flex().flex_col().gap(px(6.)).child(div().text_size(px(11.)).text_color(rgb(FAINT)).child("回答"))
-                .child(div().id("answer-box").h(px(84.)).px(px(12.)).py(px(8.)).rounded(px(10.)).bg(rgba(0xffffff8c)).border_1().border_color(rgba(0xffffffd9))
-                    .on_drop(cx.listener(move |this, paths: &ExternalPaths, window, cx| this.stage_external_paths_for_answer(group.clone(), drop_input.clone(), paths.paths().to_vec(), window, cx)))
-                    .child(Textarea::new(&input).appearance(false).h(px(66.)))))
-            .when(!error.is_empty(), |d| d.child(div().text_size(px(12.)).text_color(rgb(0xb0634f)).child(error)))
-            .child(div().flex().items_center().gap(px(10.)).child(div().flex_1().text_size(px(12.)).text_color(rgb(FAINT)).child("提交后继续此私聊"))
-                .child(small_button("answer-ignore", "忽略").on_click(cx.listener(|this, _, _, cx| this.submit_answer(true, cx))))
-                .child(primary_button("answer-submit", Hsla::from(rgb(0x8c84c2)), "提交回答并继续", busy).on_click(cx.listener(|this, _, _, cx| this.submit_answer(false, cx)))));
-        let name = hub.member_name(&q.agent_id);
-        let modal = ui::modal_shell("answer-modal", 520., format!("{name} 等待你的回答"), q.prompt.clone(), 1., ui::ModalBackdropGuard::default(), body.into_any_element(),
-            cx.listener(|this, _, _, cx| this.close_answer(cx)));
-        out.push(window_overlay(window, div().id("answer-focus").absolute().inset_0().child(modal).into_any_element()));
+    if let Some(el) = Hub::render_answer_modal(hub, window, cx) {
+        out.push(window_overlay(window, el));
     }
     if let Some((agent, _)) = hub.chat_overlay.reclaim.clone() {
         let name = hub.member_name(&agent);
@@ -1455,12 +1447,17 @@ fn act(f: impl Fn(&mut Hub, &mut Context<Hub>) + 'static) -> SelectAction { Rc::
 /// 模型浮层里的一个下拉（theme.css .live-settings label：上面 12px 小标题，下面 34 高、淡白底、8 圆角的框，右边 ⌄）。
 /// 点开是盖在下面的选项列表，选完就关。
 fn select_field(key: &'static str, title: &'static str, width: f32, text: String, open: bool, disabled: bool, options: Vec<(String, bool, SelectAction)>, cx: &mut Context<Hub>) -> Div {
-    let mut list = div().flex().flex_col();
+    let mut list = div().flex().flex_col().gap(px(1.));
+    let accent: Hsla = rgb(0x8b7ec8).into();
     for (i, (label, selected, act)) in options.into_iter().enumerate() {
-        list = list.child(div().id(SharedString::from(format!("{key}-opt-{i}"))).px(px(10.)).py(px(7.)).rounded(px(8.)).text_size(px(13.)).cursor_pointer()
-            .text_color(if selected { rgb(0x5f5a8c) } else { rgb(0x4b5373) }).when(selected, |d| d.bg(rgba(0xa598d824)).font_weight(FontWeight::MEDIUM))
-            .hover(|d| d.bg(rgba(0xa598d81f))).child(label)
-            .on_click(cx.listener(move |this, _, _, cx| { if let Some(c) = this.chat.as_mut() { c.select_open = None; } act(this, cx); cx.notify(); })));
+        list = list.child(
+            ui::dropdown_option(SharedString::from(format!("{key}-opt-{i}")), label, selected, accent)
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    if let Some(c) = this.chat.as_mut() { c.select_open = None; }
+                    act(this, cx);
+                    cx.notify();
+                })),
+        );
     }
     div().relative().w(px(width)).flex().flex_col().gap(px(5.))
         .child(div().pl(px(2.)).text_size(px(12.)).text_color(rgb(MUTED)).child(title))

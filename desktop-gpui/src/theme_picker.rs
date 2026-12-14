@@ -1119,7 +1119,7 @@ impl Hub {
             .items_center()
             .justify_between()
             .gap(px(16.))
-            .mt(px(14.))
+            .mt(px(18.))
             .child(div().text_size(px(12.)).text_color(rgb(0x666d8c)).child("背景浓淡"))
             .child(
                 div()
@@ -1166,7 +1166,7 @@ impl Hub {
             .items_center()
             .justify_between()
             .gap(px(12.))
-            .mt(px(14.))
+            .mt(px(20.))
             .child(
                 div()
                     .text_size(px(12.))
@@ -1205,8 +1205,8 @@ impl Hub {
         }
 
         let vh = self.theme_picker.viewport_height.unwrap_or(720.0);
-        let ratio = if focus_row.is_some() { 0.45 } else { 0.50 };
-        let grid_max_h = (vh * ratio).clamp(200.0, 380.0);
+        let ratio = if focus_row.is_some() { 0.46 } else { 0.52 };
+        let grid_max_h = (vh * ratio).clamp(220.0, 468.0);
         let inner = div()
             .flex()
             .flex_col()

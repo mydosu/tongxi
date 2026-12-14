@@ -442,6 +442,9 @@ pub struct Hub {
     backdrop_version: u64,
     backdrop_seq: u64,
     backdrop_pending: Option<(Size<Pixels>, f32, u64)>,
+    modal_backdrop: Option<((Size<Pixels>, f32, u64), Arc<RenderImage>)>,
+    modal_backdrop_seq: u64,
+    modal_backdrop_pending: Option<(Size<Pixels>, f32, u64)>,
     // ---- 测量 ----
     started: Instant,
     first_frame: bool,
@@ -519,7 +522,7 @@ impl Hub {
             brand: ui::svg_image(BRAND).expect("brand.svg"),
             theme_id: "chenwu".into(), theme_veil: 50., theme_focus: 30.0, theme_pastel: true, theme_tinted: false,
             composer_height,
-            picture: None, mode: Mode::Cover, veil: backdrop::veil_at(50.), backdrop: None, backdrop_version: 0, backdrop_seq: 0, backdrop_pending: None,
+            picture: None, mode: Mode::Cover, veil: backdrop::veil_at(50.), backdrop: None, backdrop_version: 0, backdrop_seq: 0, backdrop_pending: None, modal_backdrop: None, modal_backdrop_seq: 0, modal_backdrop_pending: None,
             started, first_frame: false, switching: None, open_arg: args.open.clone(), scroll_to: args.scroll_to, autoscroll: args.autoscroll, switch_test: args.switch_test,
             auto: None, focus_handle, search_box_pressed: false, _subscriptions: subscriptions,
         };
@@ -1333,6 +1336,81 @@ impl Hub {
         .detach();
     }
 
+    fn has_modal_open(&self) -> bool {
+        self.theme_picker.modal_open
+            || self.services.app_update_modal.is_some()
+            || self.services.companion_modal.is_some()
+            || self.services.install_confirm_agent.is_some()
+            || self.services.open_avatar_target.is_some()
+            || self.native_sessions.modal.is_some()
+            || self.dialogs.active.is_some()
+            || self.chat_overlay.has_modal()
+    }
+
+    /// 弹窗打开时按需合成并缓存重度模糊整窗遮罩图；滑条拖动期间走 80ms 异步防抖，日常无弹窗 0 开销（R4-A-3）。
+    fn ensure_modal_backdrop(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Option<Arc<RenderImage>> {
+        if !self.has_modal_open() {
+            return None;
+        }
+        let key = (window.viewport_size(), window.scale_factor(), self.backdrop_version);
+        let cached_key = self.modal_backdrop.as_ref().map(|(k, _)| *k);
+        match decide_backdrop_action(cached_key, self.modal_backdrop_pending, key) {
+            BackdropAction::Hit => self.modal_backdrop.as_ref().map(|(_, img)| img.clone()),
+            BackdropAction::UseStaleAndSchedule { schedule } => {
+                if schedule {
+                    self.schedule_modal_backdrop_compose(key, window, cx);
+                }
+                self.modal_backdrop.as_ref().map(|(_, img)| img.clone())
+            }
+            BackdropAction::ComposeSync => {
+                self.modal_backdrop_seq = self.modal_backdrop_seq.wrapping_add(1);
+                self.modal_backdrop_pending = None;
+                let (vp, scale, _) = key;
+                let (w, h) = (f32::from(vp.width), f32::from(vp.height));
+                let bgra = backdrop::compose_modal_flat_bgra(self.picture.as_ref(), &self.mode, &self.veil, w, h, sidebar::width(w), scale);
+                let img = Arc::new(RenderImage::new(vec![image::Frame::new(bgra)]));
+                self.modal_backdrop = Some((key, img.clone()));
+                Some(img)
+            }
+        }
+    }
+
+    fn schedule_modal_backdrop_compose(&mut self, key: (Size<Pixels>, f32, u64), window: &mut Window, cx: &mut Context<Self>) {
+        self.modal_backdrop_seq = self.modal_backdrop_seq.wrapping_add(1);
+        self.modal_backdrop_pending = Some(key);
+        let seq = self.modal_backdrop_seq;
+        let (vp, scale, _) = key;
+        let (w, h) = (f32::from(vp.width), f32::from(vp.height));
+        cx.spawn_in(window, async move |this, cx| {
+            cx.background_executor().timer(Duration::from_millis(BACKDROP_DEBOUNCE_MS)).await;
+            let Ok(Some((picture, mode, veil))) = this.update(cx, |this, _| {
+                (this.modal_backdrop_seq == seq && this.modal_backdrop.is_some())
+                    .then(|| (this.picture.clone(), this.mode, this.veil))
+            }) else {
+                return;
+            };
+            let bgra = cx
+                .background_executor()
+                .spawn(async move {
+                    backdrop::compose_modal_flat_bgra(picture.as_ref(), &mode, &veil, w, h, sidebar::width(w), scale)
+                })
+                .await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                if this.modal_backdrop_seq != seq || this.modal_backdrop.is_none() {
+                    return;
+                }
+                if let Some((_, old)) = this.modal_backdrop.take() {
+                    let _ = window.drop_image(old);
+                }
+                let img = Arc::new(RenderImage::new(vec![image::Frame::new(bgra)]));
+                this.modal_backdrop = Some((key, img));
+                this.modal_backdrop_pending = None;
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     // ---------- 测量 ----------
 
     fn tick_autoscroll(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1410,7 +1488,8 @@ impl Render for Hub {
         self.motion.view.trigger(&view_key, now);
 
         let bg = self.ensure_backdrop(window, cx);
-        ui::set_modal_backdrop(Some(bg.clone()));
+        let modal_bg = self.ensure_modal_backdrop(window, cx);
+        ui::set_modal_backdrop(modal_bg);
         if !self.first_frame {
             self.first_frame = true;
             let started = self.started;
@@ -1664,7 +1743,7 @@ impl Hub {
             }
             EscAction::CloseTransientMenu => {
                 self.close_context_menu(cx);
-                self.chat_overlay.clear();
+                self.chat_overlay.close_transient();
                 self.services.open_menu_agent = None;
                 self.services.open_avatar_target = None;
                 self.services.hermes_dropdown_open = false;
@@ -1700,6 +1779,7 @@ impl Hub {
                 } else if self.dialogs.active.is_some() {
                     self.close_dialog(cx);
                     self.motion.close_overlay("dialog-modal");
+                } else if self.chat_overlay.close_modal() {
                 }
                 self.blur_search_if_focused(window, cx);
                 cx.stop_propagation();
@@ -1737,7 +1817,7 @@ impl Hub {
     fn escape_snapshot(&self) -> EscapeSnapshot {
         let inline_renaming = self.renaming_conv.is_some() || self.services.renaming_agent.is_some();
         let transient_menu_open = self.dialogs.context_menu.is_some()
-            || self.chat_overlay.any()
+            || self.chat_overlay.transient_open()
             || self.services.open_menu_agent.is_some()
             || self.services.open_avatar_target.is_some()
             || self.services.hermes_dropdown_open
@@ -1748,12 +1828,7 @@ impl Hub {
                 self.dialogs.active.as_ref(),
                 self.services.companion_modal.as_ref(),
             );
-        let modal_open = self.theme_picker.modal_open
-            || self.services.app_update_modal.is_some()
-            || self.services.companion_modal.is_some()
-            || self.services.install_confirm_agent.is_some()
-            || self.native_sessions.modal.is_some()
-            || self.dialogs.active.is_some();
+        let modal_open = self.has_modal_open();
         let member_panel_open = self.member_panel.open;
         let active_reply_busy = if let Some(room) = &self.room {
             let rt = self.runtimes.get(snapshot::base_agent(&room.agent));
