@@ -80,9 +80,12 @@ async fn set_hud_bounds(
     width: f64,
     height: f64,
 ) -> Result<bool, String> {
-    app.state::<Arc<core::Core>>()
-        .shell
-        .set_hud_bounds(x, y, width, height)
+    let core = app.state::<Arc<core::Core>>().inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        commands::runtimes::set_hud_bounds(&core, x, y, width, height)
+    })
+    .await
+    .map_err(|_| "设置 HUD 坐标异常".to_string())?
 }
 
 /// HUD 开关。前端按 `enabled` 传目标状态，返回实际状态。
@@ -98,7 +101,7 @@ async fn set_hud_enabled(
 
 #[tauri::command]
 fn dsh_status(runtime: State<'_, Arc<dsh::Runtime>>) -> codex::RuntimeSnapshot {
-    runtime.snapshot()
+    commands::runtimes::dsh_status_of(&runtime)
 }
 #[tauri::command]
 async fn connect_dsh(
@@ -106,12 +109,9 @@ async fn connect_dsh(
     runtime: State<'_, Arc<dsh::Runtime>>,
     lock: State<'_, services::MaintenanceLock>,
 ) -> Result<codex::RuntimeSnapshot, String> {
-    let _ = &lock;
-    let core = app.state::<Arc<core::Core>>();
-    // 连接维护互斥：guard 覆盖整个 spawn_blocking 连接过程，与维护/重启串行。
-    let _guard = services::acquire(&core, "dsh-win", "connect")?;
-    let runtime = runtime.inner().clone();
-    tauri::async_runtime::spawn_blocking(move || runtime.connect())
+    let _ = (&runtime, &lock);
+    let core = app.state::<Arc<core::Core>>().inner().clone();
+    tauri::async_runtime::spawn_blocking(move || commands::runtimes::connect_dsh(&core))
         .await
         .map_err(|_| "DSH 连接任务异常".to_string())?
 }
@@ -121,17 +121,11 @@ async fn disconnect_dsh(
     runtime: State<'_, Arc<dsh::Runtime>>,
     lock: State<'_, services::MaintenanceLock>,
 ) -> Result<codex::RuntimeSnapshot, String> {
-    let _ = &lock;
-    let core = app.state::<Arc<core::Core>>();
-    // store 原子 shutdown 标记挡群聊/项目、放行 privateRun；LockGuard 到命令结束才清。
-    let _guard = services::acquire_shutdown(&core, "dsh-win")?;
-    let runtime = runtime.inner().clone();
-    tauri::async_runtime::spawn_blocking(move || {
-        runtime.stop();
-        runtime.snapshot()
-    })
-    .await
-    .map_err(|_| "DSH 停止任务异常".into())
+    let _ = (&runtime, &lock);
+    let core = app.state::<Arc<core::Core>>().inner().clone();
+    tauri::async_runtime::spawn_blocking(move || commands::runtimes::disconnect_dsh(&core))
+        .await
+        .map_err(|_| "DSH 停止任务异常".to_string())?
 }
 #[tauri::command]
 fn send_dsh_message(
@@ -140,19 +134,19 @@ fn send_dsh_message(
     message_id: String,
     content: String,
 ) -> Result<store::RunRecord, String> {
-    runtime.send(&conversation_id, &message_id, &content)
+    commands::runtimes::send_dsh_message_with(&runtime, &conversation_id, &message_id, &content)
 }
 #[tauri::command]
 fn cancel_dsh_run(
     runtime: State<'_, Arc<dsh::Runtime>>,
     conversation_id: String,
 ) -> Result<codex::RuntimeSnapshot, String> {
-    runtime.cancel(&conversation_id)
+    commands::runtimes::cancel_dsh_run_with(&runtime, &conversation_id)
 }
 
 #[tauri::command]
 fn claude_status(runtime: State<'_, Arc<claude::Runtime>>) -> codex::RuntimeSnapshot {
-    runtime.snapshot()
+    commands::runtimes::claude_status_of(&runtime)
 }
 #[tauri::command]
 async fn connect_claude(
@@ -160,11 +154,9 @@ async fn connect_claude(
     runtime: State<'_, Arc<claude::Runtime>>,
     lock: State<'_, services::MaintenanceLock>,
 ) -> Result<codex::RuntimeSnapshot, String> {
-    let _ = &lock;
-    let core = app.state::<Arc<core::Core>>();
-    let _guard = services::acquire(&core, claude::AGENT_ID, "connect")?;
-    let runtime = runtime.inner().clone();
-    tauri::async_runtime::spawn_blocking(move || runtime.connect())
+    let _ = (&runtime, &lock);
+    let core = app.state::<Arc<core::Core>>().inner().clone();
+    tauri::async_runtime::spawn_blocking(move || commands::runtimes::connect_claude(&core))
         .await
         .map_err(|_| "Claude 连接任务异常".to_string())?
 }
@@ -174,16 +166,11 @@ async fn disconnect_claude(
     runtime: State<'_, Arc<claude::Runtime>>,
     lock: State<'_, services::MaintenanceLock>,
 ) -> Result<codex::RuntimeSnapshot, String> {
-    let _ = &lock;
-    let core = app.state::<Arc<core::Core>>();
-    let _guard = services::acquire_shutdown(&core, claude::AGENT_ID)?;
-    let runtime = runtime.inner().clone();
-    tauri::async_runtime::spawn_blocking(move || {
-        runtime.stop();
-        runtime.snapshot()
-    })
-    .await
-    .map_err(|_| "Claude 停止任务异常".into())
+    let _ = (&runtime, &lock);
+    let core = app.state::<Arc<core::Core>>().inner().clone();
+    tauri::async_runtime::spawn_blocking(move || commands::runtimes::disconnect_claude(&core))
+        .await
+        .map_err(|_| "Claude 停止任务异常".to_string())?
 }
 #[tauri::command]
 fn send_claude_message(
@@ -192,12 +179,12 @@ fn send_claude_message(
     message_id: String,
     content: String,
 ) -> Result<store::RunRecord, String> {
-    runtime.send(&conversation_id, &message_id, &content)
+    commands::runtimes::send_claude_message_with(&runtime, &conversation_id, &message_id, &content)
 }
 /// 停主脑前先让它写交接；它没在回复就返回 false，由前端直接停。
 #[tauri::command]
 fn brain_wrap_up(courier: State<'_, Arc<project_brain::Courier>>, conversation_id: String) -> bool {
-    courier.wrap_up(&conversation_id)
+    commands::runtimes::brain_wrap_up_with(&courier, &conversation_id)
 }
 
 /// 关同席：有主脑正在回复就先让它写交接，写完（最多两分钟）再退出；等的时候再关一次直接退出。
@@ -212,7 +199,7 @@ fn cancel_claude_run(
     runtime: State<'_, Arc<claude::Runtime>>,
     conversation_id: String,
 ) -> Result<codex::RuntimeSnapshot, String> {
-    runtime.cancel(&conversation_id)
+    commands::runtimes::cancel_claude_run_with(&runtime, &conversation_id)
 }
 
 #[tauri::command]
@@ -222,7 +209,7 @@ fn codex_status(runtime: State<'_, Arc<codex::Runtime>>) -> codex::RuntimeSnapsh
 
 #[tauri::command]
 fn hermes_status(runtime: State<'_, Arc<hermes::Runtime>>) -> codex::RuntimeSnapshot {
-    runtime.snapshot()
+    commands::runtimes::hermes_status_of(&runtime)
 }
 #[tauri::command]
 async fn connect_hermes(
@@ -230,12 +217,9 @@ async fn connect_hermes(
     runtime: State<'_, Arc<hermes::Runtime>>,
     lock: State<'_, services::MaintenanceLock>,
 ) -> Result<codex::RuntimeSnapshot, String> {
-    let _ = &lock;
-    let core = app.state::<Arc<core::Core>>();
-    // 连接维护互斥：guard 覆盖整个 spawn_blocking 连接过程，与维护/重启串行。
-    let _guard = services::acquire(&core, "hermes-win", "connect")?;
-    let runtime = runtime.inner().clone();
-    tauri::async_runtime::spawn_blocking(move || runtime.connect())
+    let _ = (&runtime, &lock);
+    let core = app.state::<Arc<core::Core>>().inner().clone();
+    tauri::async_runtime::spawn_blocking(move || commands::runtimes::connect_hermes(&core))
         .await
         .map_err(|_| "Hermes 连接任务异常".to_string())?
 }
@@ -245,17 +229,11 @@ async fn disconnect_hermes(
     runtime: State<'_, Arc<hermes::Runtime>>,
     lock: State<'_, services::MaintenanceLock>,
 ) -> Result<codex::RuntimeSnapshot, String> {
-    let _ = &lock;
-    let core = app.state::<Arc<core::Core>>();
-    // store 原子 shutdown 标记挡群聊/项目、放行 privateRun；LockGuard 到命令结束才清。
-    let _guard = services::acquire_shutdown(&core, "hermes-win")?;
-    let runtime = runtime.inner().clone();
-    tauri::async_runtime::spawn_blocking(move || {
-        runtime.stop();
-        runtime.snapshot()
-    })
-    .await
-    .map_err(|_| "Hermes 停止任务异常".into())
+    let _ = (&runtime, &lock);
+    let core = app.state::<Arc<core::Core>>().inner().clone();
+    tauri::async_runtime::spawn_blocking(move || commands::runtimes::disconnect_hermes(&core))
+        .await
+        .map_err(|_| "Hermes 停止任务异常".to_string())?
 }
 #[tauri::command]
 fn send_hermes_message(
@@ -264,14 +242,14 @@ fn send_hermes_message(
     message_id: String,
     content: String,
 ) -> Result<store::RunRecord, String> {
-    runtime.send(&conversation_id, &message_id, &content)
+    commands::runtimes::send_hermes_message_with(&runtime, &conversation_id, &message_id, &content)
 }
 #[tauri::command]
 fn cancel_hermes_run(
     runtime: State<'_, Arc<hermes::Runtime>>,
     conversation_id: String,
 ) -> Result<codex::RuntimeSnapshot, String> {
-    runtime.cancel(&conversation_id)
+    commands::runtimes::cancel_hermes_run_with(&runtime, &conversation_id)
 }
 /// 某条会话（私聊或群聊）里 Hermes 用哪个 profile；null＝跟随 Hermes 卡片上的默认。下一条消息生效。
 #[tauri::command]
@@ -282,16 +260,8 @@ fn set_session_profile(
     agent_id: String,
     profile: Option<String>,
 ) -> Result<ConversationDetail, String> {
-    if agent_id != "hermes-win" {
-        return Err("目前只有 Hermes 能按会话选 profile".into());
-    }
-    let profile = profile.filter(|name| !name.is_empty());
-    if let Some(name) = profile.as_deref() {
-        if !service_updates::hermes_profiles().iter().any(|option| option == name) {
-            return Err(format!("本机没有 Hermes profile「{name}」"));
-        }
-    }
-    hermes.guard(&id, || with_store(&state, |store| store.set_session_profile(&id, &agent_id, profile.as_deref())))
+    let _ = &hermes;
+    commands::runtimes::set_session_profile(&state.core, &id, &agent_id, profile)
 }
 
 #[tauri::command]
@@ -303,33 +273,8 @@ fn set_session_settings(
     model: Option<String>,
     reasoning_effort: Option<String>,
 ) -> Result<ConversationDetail, String> {
-    let snapshot = match agent_id.as_str() {
-        "codex-win" => app.state::<Arc<codex::Runtime>>().snapshot(),
-        "dsh-win" => app.state::<Arc<dsh::Runtime>>().snapshot(),
-        "claude-win" => app.state::<Arc<claude::Runtime>>().snapshot(),
-        "albion-wsl" => app.state::<albion::Runtime>().0.snapshot(),
-        "opencode-win" => app.state::<opencode::Runtime>().0.snapshot(),
-        "antigravity-win" => app.state::<antigravity::Runtime>().0.snapshot(),
-        _ => app.state::<Arc<hermes::Runtime>>().snapshot(),
-    };
-    if matches!(
-        agent_id.as_str(),
-        "codex-win" | "hermes-win" | "dsh-win" | "claude-win" | "albion-wsl" | "opencode-win" | "antigravity-win"
-    ) && snapshot.connection == "connected"
-    {
-        models::validate_selection(
-            &snapshot.models,
-            model.as_deref().filter(|value| !value.is_empty()),
-            reasoning_effort
-                .as_deref()
-                .filter(|value| !value.is_empty()),
-            snapshot.default_model.as_deref(),
-        )?;
-    }
-    // A running turn owns its admission snapshot; edits target the next turn.
-    with_store(&state, |store| {
-        store.set_session_settings(&id, &agent_id, model, reasoning_effort)
-    })
+    let _ = &app;
+    commands::runtimes::set_session_settings(&state.core, &id, &agent_id, model, reasoning_effort)
 }
 
 #[tauri::command]
@@ -351,17 +296,11 @@ async fn disconnect_codex(
     runtime: State<'_, Arc<codex::Runtime>>,
     lock: State<'_, services::MaintenanceLock>,
 ) -> Result<codex::RuntimeSnapshot, String> {
-    let _ = &lock;
-    let core = app.state::<Arc<core::Core>>();
-    // store 原子 shutdown 标记挡群聊/项目、放行 privateRun；LockGuard 到命令结束才清。
-    let _guard = services::acquire_shutdown(&core, "codex-win")?;
-    let runtime = runtime.inner().clone();
-    tauri::async_runtime::spawn_blocking(move || {
-        runtime.stop();
-        runtime.snapshot()
-    })
-    .await
-    .map_err(|_| "停止任务异常".into())
+    let _ = (&runtime, &lock);
+    let core = app.state::<Arc<core::Core>>().inner().clone();
+    tauri::async_runtime::spawn_blocking(move || commands::runtimes::disconnect_codex(&core))
+        .await
+        .map_err(|_| "停止任务异常".to_string())?
 }
 
 #[tauri::command]
@@ -371,9 +310,7 @@ fn send_codex_message(
     message_id: String,
     content: String,
 ) -> Result<store::RunRecord, String> {
-    runtime
-        .inner()
-        .send(&conversation_id, &message_id, &content)
+    commands::runtimes::send_codex_message_with(&runtime, &conversation_id, &message_id, &content)
 }
 
 #[tauri::command]
@@ -382,9 +319,11 @@ async fn cancel_codex_run(
     conversation_id: String,
 ) -> Result<codex::RuntimeSnapshot, String> {
     let runtime = runtime.inner().clone();
-    tauri::async_runtime::spawn_blocking(move || runtime.cancel(&conversation_id))
-        .await
-        .map_err(|_| "取消任务异常".to_string())?
+    tauri::async_runtime::spawn_blocking(move || {
+        commands::runtimes::cancel_codex_run_with(&runtime, &conversation_id)
+    })
+    .await
+    .map_err(|_| "取消任务异常".to_string())?
 }
 
 /// 回复进行中插话。Codex（turn/steer）与 Claude（写入运行中会话）原生支持，不打断当前回复；
@@ -399,44 +338,26 @@ async fn steer_agent_message(
     message_id: String,
     content: String,
 ) -> Result<store::Message, String> {
-    let (codex, claude) = (codex.inner().clone(), claude.inner().clone());
-    let (room, text, steer_id) = (conversation_id.clone(), content.clone(), message_id.clone());
-    tauri::async_runtime::spawn_blocking(move || match agent_id.as_str() {
-        "codex-win" => codex.steer(&room, &text, &steer_id),
-        "claude-win" => claude.steer(&room, &text, &steer_id),
-        _ => Err("NO_NATIVE_STEER".into()),
+    let _ = (&codex, &claude);
+    let core = state.core.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        commands::runtimes::steer_agent_message(
+            &core,
+            &agent_id,
+            &conversation_id,
+            &message_id,
+            &content,
+        )
     })
     .await
-    .map_err(|_| "插话异常".to_string())??;
-    with_store(&state, |store| {
-        store.save_delivered_message(&conversation_id, &message_id, &content)
-    })
+    .map_err(|_| "插话异常".to_string())?
 }
 
-fn native_snapshot(app: &tauri::AppHandle, agent: &str) -> Result<codex::RuntimeSnapshot, String> {
-    Ok(match agent {
-        "codex-win" => app.state::<Arc<codex::Runtime>>().snapshot(),
-        "dsh-win" => app.state::<Arc<dsh::Runtime>>().snapshot(),
-        "claude-win" => app.state::<Arc<claude::Runtime>>().snapshot(),
-        "hermes-win" => app.state::<Arc<hermes::Runtime>>().snapshot(),
-        "opencode-win" => app.state::<opencode::Runtime>().0.snapshot(),
-        "antigravity-win" => app.state::<antigravity::Runtime>().0.snapshot(),
-        _ => return Err("陪伴通过它自己的服务对话，没有 CLI 可以打开".into()),
-    })
-}
-
-fn emit_cli_handoffs(app: &tauri::AppHandle) {
-    app.state::<Arc<events::EventBus>>().emit("cli-handoffs", &list_cli_handoffs(app));
-}
-
-fn list_cli_handoffs(app: &tauri::AppHandle) -> Vec<serde_json::Value> {
-    let state = app.state::<AppState>();
-    let store = state.store.lock().unwrap();
-    store
-        .cli_handoffs
-        .iter()
-        .map(|(conversation, agent)| serde_json::json!({"conversation_id":conversation,"agent_id":agent}))
-        .collect()
+pub(crate) fn native_snapshot(
+    app: &tauri::AppHandle,
+    agent: &str,
+) -> Result<codex::RuntimeSnapshot, String> {
+    app.state::<Arc<core::Core>>().native_snapshot(agent)
 }
 
 /// 把这条原生会话移交给该成员自己的 CLI：同席暂停使用、卸下已载入的会话，新终端里的 CLI 续上同一条会话。
@@ -448,67 +369,14 @@ fn open_in_cli(
     conversation_id: String,
     agent_id: String,
 ) -> Result<(), String> {
-    native_snapshot(&app, &agent_id)?;
-    // 先登记移交（之后不会再开始新回复），再确认当前没有进行中的回复。
-    let target = with_store(&state, |store| {
-        cli_open::begin(store, &state.directory, &conversation_id, &agent_id)
-    })?;
-    let undo = |error: String| {
-        if let Ok(mut store) = state.store.lock() {
-            let _ = store.clear_cli_handoff(&conversation_id, &agent_id);
-        }
-        Err(error)
-    };
-    if native_snapshot(&app, &agent_id)?.runs.iter().any(|run| {
-        run.record.conversation_id == conversation_id
-            && matches!(run.record.status.as_str(), "starting" | "running" | "cancelling")
-    }) {
-        return undo("这条会话正在回复，请等回复结束或停止后再在 CLI 中打开".into());
-    }
-    match agent_id.as_str() {
-        "codex-win" => app.state::<Arc<codex::Runtime>>().release_native(&target.native),
-        "dsh-win" => app.state::<Arc<dsh::Runtime>>().release_native(&target.native),
-        "claude-win" => app.state::<Arc<claude::Runtime>>().release_native(&target.native),
-        "opencode-win" => app.state::<opencode::Runtime>().0.release_native(&target.native),
-        "antigravity-win" => app.state::<antigravity::Runtime>().0.release_native(&target.native),
-        _ => app.state::<Arc<hermes::Runtime>>().release_native(&target.native),
-    }
-    let executable = match agent_id.as_str() {
-        "codex-win" => codex::discover_executable(),
-        "claude-win" => claude::discover_executable(),
-        "antigravity-win" => acp_transport::Target::antigravity_exe(),
-        _ => None,
-    };
-    let (window, pid) =
-        match cli_open::launch(&target, &agent_id, executable.as_deref(), &conversation_id) {
-            Ok(launched) => launched,
-            Err(error) => return undo(error),
-        };
-    with_store(&state, |store| {
-        store.set_cli_handoff_pid(&conversation_id, &agent_id, pid)
-    })?;
-    emit_cli_handoffs(&app);
-    watch_cli(app, window, conversation_id, agent_id);
-    Ok(())
-}
-
-/// 等 CLI 窗口关闭，然后收回会话并通知界面。
-fn watch_cli(app: tauri::AppHandle, window: cli_open::Window, conversation_id: String, agent_id: String) {
-    std::thread::spawn(move || {
-        window.wait();
-        let imported = cli_open::finish(&app.state::<AppState>().store, &conversation_id, &agent_id);
-        app.state::<Arc<events::EventBus>>().emit(
-            "cli-returned",
-            &serde_json::json!({"conversation_id":conversation_id,"agent_id":agent_id,"imported":imported}),
-        );
-        emit_cli_handoffs(&app);
-    });
+    let _ = &app;
+    commands::runtimes::open_in_cli(&state.core, &conversation_id, &agent_id)
 }
 
 /// 同席启动时：还开着的 CLI 窗口继续盯着；已经关掉的立刻收回（补上 CLI 里的对话）。
 fn restore_cli_handoffs(app: &tauri::AppHandle) {
-    let saved = app
-        .state::<AppState>()
+    let core = app.state::<Arc<core::Core>>().inner().clone();
+    let saved = core
         .store
         .lock()
         .ok()
@@ -516,12 +384,18 @@ fn restore_cli_handoffs(app: &tauri::AppHandle) {
         .unwrap_or_default();
     for (conversation_id, agent_id, _, pid, _) in saved {
         match cli_open::Window::attach(pid) {
-            Some(window) => watch_cli(app.clone(), window, conversation_id, agent_id),
+            Some(window) => commands::runtimes::watch_cli(
+                core.store.clone(),
+                core.events.clone(),
+                window,
+                conversation_id,
+                agent_id,
+            ),
             None => {
-                let app = app.clone();
+                let core = core.clone();
                 std::thread::spawn(move || {
-                    cli_open::finish(&app.state::<AppState>().store, &conversation_id, &agent_id);
-                    emit_cli_handoffs(&app);
+                    cli_open::finish(&core.store, &conversation_id, &agent_id);
+                    commands::runtimes::emit_cli_handoffs_with(&core.store, &core.events);
                 });
             }
         }
@@ -537,21 +411,19 @@ fn set_agent_default_model(
     agent_id: String,
     model: Option<String>,
 ) -> Result<(), String> {
-    match agent_id.as_str() {
-        "hermes-win" => hermes.set_default_model(model.as_deref()),
-        "opencode-win" => opencode.0.set_default_model(model.as_deref()),
-        "antigravity-win" => antigravity.0.set_default_model(model.as_deref()),
-        _ => Err("暂只支持为 Hermes、OpenCode、Antigravity 设置同席默认模型".into()),
-    }
+    commands::runtimes::set_agent_default_model_with(
+        &hermes,
+        &opencode.0,
+        &antigravity.0,
+        &agent_id,
+        model.as_deref(),
+    )
 }
 
 /// 同席里 Hermes 用的 profile：当前选择（null＝Hermes 默认）和本机可选的 profile 名。
 #[tauri::command]
 fn hermes_profiles() -> serde_json::Value {
-    serde_json::json!({
-        "current": service_updates::hermes_profile(),
-        "options": service_updates::hermes_profiles(),
-    })
+    commands::runtimes::hermes_profiles()
 }
 
 /// 换 Hermes profile：断开 Hermes，下次连接起用新 profile（有回复在跑就拒绝）。传 null 回到 Hermes 默认。
@@ -561,26 +433,18 @@ fn set_hermes_profile(
     hermes: State<'_, Arc<hermes::Runtime>>,
     profile: Option<String>,
 ) -> Result<(), String> {
-    let profile = profile.filter(|name| !name.is_empty());
-    if let Some(name) = profile.as_deref() {
-        if !service_updates::hermes_profiles().iter().any(|option| option == name) {
-            return Err(format!("本机没有 Hermes profile「{name}」"));
-        }
-    }
-    hermes.disconnect_idle()?;
-    with_store(&state, |store| store.set_hermes_profile(profile.as_deref()))?;
-    service_updates::set_hermes_profile(profile);
-    Ok(())
+    let _ = &hermes;
+    commands::runtimes::set_hermes_profile(&state.core, profile)
 }
 
 #[tauri::command]
 fn default_workspace(state: State<'_, AppState>) -> Result<Option<String>, String> {
-    with_store(&state, |store| Ok(store.default_workspace()))
+    commands::runtimes::default_workspace(&state.core)
 }
 
 #[tauri::command]
 fn set_default_workspace(state: State<'_, AppState>, path: Option<String>) -> Result<(), String> {
-    with_store(&state, |store| store.set_default_workspace(path.as_deref()))
+    commands::runtimes::set_default_workspace(&state.core, path.as_deref())
 }
 
 #[tauri::command]
@@ -600,12 +464,12 @@ fn reclaim_cli_session(
     conversation_id: String,
     agent_id: String,
 ) -> Result<(), String> {
-    with_store(&state, |store| cli_open::reclaim(store, &conversation_id, &agent_id))
+    commands::runtimes::reclaim_cli_session(&state.core, &conversation_id, &agent_id)
 }
 
 #[tauri::command]
 fn cli_handoffs(app: tauri::AppHandle) -> Vec<serde_json::Value> {
-    list_cli_handoffs(&app)
+    commands::runtimes::cli_handoffs(&app.state::<Arc<core::Core>>())
 }
 
 fn with_store<T>(
