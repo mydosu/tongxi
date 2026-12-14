@@ -22,7 +22,7 @@ use crate::{
     motion::OverlayKind,
     native_sessions::{
         default_coordinator, format_session_when, is_brain, is_seat, normalize_session_title,
-        plain_path, short_session_id, PROJECT_AGENTS,
+        short_session_id, PROJECT_AGENTS,
     },
     snapshot::base_agent,
     transport::{invoke, supports_desktop_only},
@@ -1395,12 +1395,15 @@ impl Hub {
             }
         });
 
-        // 点击面板外任意处收起（main.ts pointerdown outside 逻辑）
+        // 点击面板外任意处收起（main.ts pointerdown outside 逻辑；避开顶部 68px 标题栏与窗口控制钮）
         Some(
             div()
                 .id("member-panel-backdrop")
                 .absolute()
-                .inset_0()
+                .top(px(68.))
+                .left_0()
+                .right_0()
+                .bottom_0()
                 .occlude()
                 .on_click(cx.listener(|this, _, _, cx| {
                     if let Some(p) = this.member_panel.project_draft.as_mut() {
@@ -1422,9 +1425,9 @@ impl Hub {
                         .w(px(drawer_w))
                         .opacity(drawer_frame.opacity)
                         .rounded(px(18.))
-                        .bg(rgba(0xfafaffeb))
+                        .bg(rgba(0xfafaffe6))
                         .border_1()
-                        .border_color(rgba(LINE))
+                        .border_color(rgba(0xffffffe6))
                         // d2ae647: .members-panel { box-shadow: none; }
                         .flex()
                         .flex_col()
@@ -1528,11 +1531,6 @@ impl Hub {
         let btn = self.btn;
         let leader = self.leader.clone();
         let gid = detail.conversation.id.clone();
-        let project_root = detail
-            .project
-            .as_ref()
-            .map(|pr| plain_path(&pr.root).to_string())
-            .unwrap_or_default();
         let saving = self.member_panel.saving;
         let project_busy = should_disable_project_roster(
             self.discussions_latest.as_ref(),
@@ -1555,27 +1553,7 @@ impl Hub {
             }
         }
 
-        // 1) 项目路径卡片
-        let gid_bind = gid.clone();
-        let path_card = panel_fieldset()
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(8.))
-                    .child(div().text_size(px(12.)).font_weight(FontWeight::SEMIBOLD).text_color(rgba(INK)).child("项目目录"))
-                    .child(
-                        panel_secondary_button("panel-bind-proj", btn, "切换 / 解绑", false)
-                            .h(px(26.))
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                this.open_project_binding(gid_bind.clone(), window, cx);
-                            })),
-                    ),
-            )
-            .child(div().text_size(px(11.5)).text_color(rgb(0x666d8c)).child(project_root));
-
-        // 2) 主脑配置卡片
+        // 主脑配置卡片（与 src/project_settings.ts 一致：面板直接从 Leader 开始，切换/解绑项目走项目横幅与会话设置）
         let coord_rt = self.runtimes.get(&coord.agent).cloned();
         let coord_models = coord_rt.as_ref().map(|r| r.models.clone()).unwrap_or_default();
         let coord_providers = model_providers(&coord_models);
@@ -1700,41 +1678,55 @@ impl Hub {
         .collect();
 
         coord_card = coord_card
-            .child(self.render_panel_select(
-                "coord-model",
-                &format!("{}模型", ld(&leader, false, true)),
-                &coord_model_label,
-                open_dd.as_deref() == Some("coord-model"),
-                coord_model_choices,
-                coord_selected_model.clone(),
-                Box::new(|this, val| {
-                    if let Some(p) = this.member_panel.project_draft.as_mut() {
-                        p.coordinator.model = if val.is_empty() { None } else { Some(val) };
-                        p.coordinator.effort = None;
-                    }
-                }),
-                cx,
-            ))
-            .child(self.render_panel_select(
-                "coord-effort",
-                &format!("{}思考强度", ld(&leader, false, true)),
-                &coord_effort_label,
-                open_dd.as_deref() == Some("coord-effort"),
-                std::iter::once((String::new(), "沿用该成员项目配置".to_string(), false))
-                    .chain(
-                        coord_efforts
-                            .iter()
-                            .map(|e| (e.clone(), effort_label(e).to_string(), false)),
+            .child(
+                div()
+                    .flex()
+                    .items_start()
+                    .gap(px(10.))
+                    .child(
+                        div().flex_1().min_w_0().child(self.render_panel_select_menu(
+                            "coord-model",
+                            &format!("{}模型", ld(&leader, false, true)),
+                            &coord_model_label,
+                            open_dd.as_deref() == Some("coord-model"),
+                            false,
+                            220.,
+                            coord_model_choices,
+                            coord_selected_model.clone(),
+                            Box::new(|this, val| {
+                                if let Some(p) = this.member_panel.project_draft.as_mut() {
+                                    p.coordinator.model = if val.is_empty() { None } else { Some(val) };
+                                    p.coordinator.effort = None;
+                                }
+                            }),
+                            cx,
+                        )),
                     )
-                    .collect(),
-                coord.effort.clone().unwrap_or_default(),
-                Box::new(|this, val| {
-                    if let Some(p) = this.member_panel.project_draft.as_mut() {
-                        p.coordinator.effort = if val.is_empty() { None } else { Some(val) };
-                    }
-                }),
-                cx,
-            ))
+                    .child(
+                        div().flex_1().min_w_0().child(self.render_panel_select_menu(
+                            "coord-effort",
+                            &format!("{}思考强度", ld(&leader, false, true)),
+                            &coord_effort_label,
+                            open_dd.as_deref() == Some("coord-effort"),
+                            false,
+                            170.,
+                            std::iter::once((String::new(), "沿用该成员项目配置".to_string(), false))
+                                .chain(
+                                    coord_efforts
+                                        .iter()
+                                        .map(|e| (e.clone(), effort_label(e).to_string(), false)),
+                                )
+                                .collect(),
+                            coord.effort.clone().unwrap_or_default(),
+                            Box::new(|this, val| {
+                                if let Some(p) = this.member_panel.project_draft.as_mut() {
+                                    p.coordinator.effort = if val.is_empty() { None } else { Some(val) };
+                                }
+                            }),
+                            cx,
+                        )),
+                    ),
+            )
             .child(
                 div()
                     .flex()
@@ -2342,7 +2334,6 @@ impl Hub {
             .flex()
             .flex_col()
             .gap(px(12.))
-            .child(path_card)
             .child(coord_card)
             .children(seat_cards)
             .child(sec1)
@@ -2514,6 +2505,34 @@ impl Hub {
         on_pick: Box<dyn Fn(&mut Hub, String) + 'static>,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        self.render_panel_select_menu(
+            key,
+            label,
+            display_value,
+            open,
+            disabled,
+            280.,
+            options,
+            current_val,
+            on_pick,
+            cx,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_panel_select_menu(
+        &self,
+        key: &str,
+        label: &str,
+        display_value: &str,
+        open: bool,
+        disabled: bool,
+        menu_min_w: f32,
+        options: Vec<(String, String, bool)>,
+        current_val: String,
+        on_pick: Box<dyn Fn(&mut Hub, String) + 'static>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let btn = self.btn;
         let key_toggle = key.to_string();
         let on_pick = std::rc::Rc::new(on_pick);
@@ -2582,7 +2601,7 @@ impl Hub {
                 d.child(ui::dropdown_overlay(
                     SharedString::from(format!("dd-menu-{key}")),
                     58.,
-                    280.,
+                    menu_min_w,
                     200.,
                     menu_content,
                 ))
@@ -2700,17 +2719,21 @@ impl Hub {
                             .child(div().text_size(px(11.)).text_color(rgb(0x8a90a8)).child(agent.location.clone())),
                     ),
             )
-            .child(inline_ns)
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.))
+                    .child(div().text_size(px(12.)).font_weight(FontWeight::SEMIBOLD).text_color(rgba(INK)).child("原生会话"))
+                    .child(inline_ns),
+            )
             .when(agent.id != "albion-wsl", |d| {
                 d.child(
                     div()
-                        .pt(px(10.))
-                        .border_t_1()
-                        .border_color(rgba(LINE))
                         .flex()
                         .flex_col()
                         .gap(px(8.))
-                        .child(div().text_size(px(12.)).font_weight(FontWeight::MEDIUM).text_color(rgba(INK)).child("工作文件夹"))
+                        .child(div().text_size(px(12.)).font_weight(FontWeight::SEMIBOLD).text_color(rgba(INK)).child("工作文件夹"))
                         .when_some(cwd_inp.clone(), |d, inp| {
                             d.child(
                                 div()
@@ -2721,7 +2744,7 @@ impl Hub {
                                         div()
                                             .flex_1()
                                             .min_w_0()
-                                            .h(px(34.))
+                                            .h(px(36.))
                                             .px(px(10.))
                                             .rounded(px(8.))
                                             .bg(rgba(0xffffff73))
@@ -2734,7 +2757,7 @@ impl Hub {
                                     .when(can_pick_folder, |d| {
                                         d.child(
                                             panel_secondary_button("cwd-pick-btn", btn, if picking { "选择中…" } else { "选择…" }, saving || picking)
-                                                .h(px(34.))
+                                                .h(px(36.))
                                                 .when(!saving && !picking, |d| {
                                                     d.on_click(cx.listener(|this, _, window, cx| {
                                                         this.pick_folder_for_panel_cwd(window, cx);
@@ -2749,12 +2772,14 @@ impl Hub {
                         })
                         .child(
                             div()
+                                .pt(px(2.))
                                 .flex()
                                 .items_center()
                                 .justify_end()
                                 .gap(px(8.))
                                 .child(
                                     panel_secondary_button("cwd-reset-btn", btn, "恢复默认", saving)
+                                        .h(px(32.))
                                         .when(!saving, |d| {
                                             d.on_click(cx.listener(|this, _, window, cx| {
                                                 this.save_session_cwd_cmd(None, window, cx);
@@ -2763,7 +2788,7 @@ impl Hub {
                                 )
                                 .child(
                                     primary_button("cwd-save-btn", btn, if saving { "保存中…" } else { "保存" }, saving)
-                                        .h(px(30.))
+                                        .h(px(32.))
                                         .rounded(px(8.))
                                         .when(!saving, |d| {
                                             d.on_click(cx.listener(|this, _, window, cx| {
@@ -2778,7 +2803,17 @@ impl Hub {
                                         }),
                                 ),
                         )
-                        .child(div().text_size(px(11.5)).line_height(px(18.)).text_color(rgb(0x8a90a8)).child("换文件夹后，下一条消息在新文件夹里开新会话，旧会话可从上面接回。")),
+                        .child(
+                            div()
+                                .mt(px(4.))
+                                .pt(px(14.))
+                                .border_t_1()
+                                .border_color(rgba(LINE))
+                                .text_size(px(11.5))
+                                .line_height(px(18.))
+                                .text_color(rgb(0x8a90a8))
+                                .child("换文件夹后，下一条消息在新文件夹里开新会话，旧会话可从上面接回。"),
+                        ),
                 )
             })
             .into_any_element()
