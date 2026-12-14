@@ -8,6 +8,7 @@ use std::{
     io::Cursor,
     path::PathBuf,
     sync::Arc,
+    time::Instant,
 };
 
 use base64::Engine;
@@ -17,11 +18,11 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 use crate::{
-    backdrop::{self, Mode},
+    backdrop::{self, BackdropStyle, Mode},
     prefs,
     transport::invoke,
     types::Background,
-    ui::{self, primary_button, text_button, INK, LINE},
+    ui::{self, primary_button},
     Hub,
 };
 
@@ -118,7 +119,15 @@ pub fn parse_saved_choice(raw: Option<&str>) -> ThemeChoice {
 }
 
 pub fn load_saved_choice() -> ThemeChoice {
-    parse_saved_choice(prefs::get(THEME_PREF_KEY).as_deref())
+    let choice = parse_saved_choice(prefs::get(THEME_PREF_KEY).as_deref());
+    let is_pastel = !choice.id.starts_with("custom:") && choice.id != "plain";
+    backdrop::set_active_style(BackdropStyle {
+        focus: 30.0,
+        pastel: is_pastel,
+        tinted: false,
+        light: 1.0,
+    });
+    choice
 }
 
 pub fn save_choice(choice: &ThemeChoice) {
@@ -134,6 +143,7 @@ pub fn button_colors(hue: f32) -> (Hsla, Hsla) {
 }
 
 /// 浓淡档位名：0..25 淡雅，25..75 适中，75..100 清晰。
+#[allow(dead_code)]
 pub fn veil_label(veil: f32) -> &'static str {
     if veil >= 75.0 {
         "清晰"
@@ -241,6 +251,26 @@ pub fn prepare_import_image(path: &PathBuf) -> Result<(String, String, &'static 
     Ok((image_url, thumb_url, mode))
 }
 
+/// 按视口宽度返回主题网格列数（>1120 5 列，≤1120 4 列，G-069）和 3:2 缩略图高度。
+pub fn grid_columns_and_thumb_height(viewport_w: f32, modal_w: f32) -> (usize, f32) {
+    let cols: usize = if viewport_w <= 1120.0 { 4 } else { 5 };
+    let inner_w = (modal_w - 44.0).max(240.0);
+    let card_w = (inner_w - (cols.saturating_sub(1) as f32) * 10.0) / cols as f32;
+    let thumb_w = (card_w - 12.0).max(60.0);
+    (cols, (thumb_w * 2.0 / 3.0).round())
+}
+
+pub fn slider_value_from_bounds(x_px: f32, bounds: Option<Bounds<Pixels>>, fallback: f32) -> f32 {
+    bounds
+        .map(|b| {
+            let w = f32::from(b.size.width).max(1.0);
+            (((x_px - f32::from(b.origin.x)) / w) * 100.0)
+                .clamp(0.0, 100.0)
+                .round()
+        })
+        .unwrap_or(fallback)
+}
+
 #[derive(Default)]
 pub struct ThemePickerState {
     pub custom: Vec<Background>,
@@ -252,12 +282,25 @@ pub struct ThemePickerState {
     pub custom_thumbs: HashMap<String, ImageSource>,
     pub veil_track_bounds: Option<Bounds<Pixels>>,
     pub focus_track_bounds: Option<Bounds<Pixels>>,
+    pub veil_focus: Option<FocusHandle>,
+    pub pos_focus: Option<FocusHandle>,
+    pub card_focus: HashMap<String, FocusHandle>,
+    pub modal_guard: ui::ModalBackdropGuard,
+    pub viewport_width: Option<f32>,
     pub dragging_veil: bool,
     pub dragging_focus: bool,
+    pub last_light: f32,
     pub apply_seq: u64,
 }
 
 impl ThemePickerState {
+    fn card_focus_handle(&mut self, key: &str, cx: &mut App) -> FocusHandle {
+        self.card_focus
+            .entry(key.to_string())
+            .or_insert_with(|| cx.focus_handle())
+            .clone()
+    }
+
     fn builtin_thumb(&mut self, theme: &BuiltinTheme) -> Option<ImageSource> {
         if theme.plain || theme.thumb_bytes.is_empty() {
             return None;
@@ -281,6 +324,20 @@ impl ThemePickerState {
 }
 
 impl Hub {
+    fn sync_backdrop_style(&self) {
+        let light = if self.theme_picker.last_light > 0.0 || self.picture.is_some() {
+            self.theme_picker.last_light
+        } else {
+            1.0
+        };
+        backdrop::set_active_style(BackdropStyle {
+            focus: self.theme_focus,
+            pastel: self.theme_pastel,
+            tinted: self.theme_tinted,
+            light,
+        });
+    }
+
     pub fn load_custom_backgrounds(&mut self, cx: &mut Context<Self>) {
         let task = invoke::<Vec<Background>>(cx, "list_backgrounds", json!({}));
         cx.spawn(async move |this, cx| {
@@ -301,7 +358,7 @@ impl Hub {
         .detach();
     }
 
-    /// 应用主题并实时写入 prefs，同步刷新 Hub 背景与强调色（main.rs load_theme + theme_picker.ts applyTheme）。
+    /// 应用主题并实时写入 prefs，同步刷新 Hub 背景与强调色（G-024 / G-026 / G-055 / G-056）。
     pub fn apply_theme_choice(&mut self, choice: ThemeChoice, persist: bool, cx: &mut Context<Self>) {
         let choice = ThemeChoice {
             id: choice.id,
@@ -314,9 +371,11 @@ impl Hub {
         self.theme_id = choice.id.clone();
         self.theme_veil = choice.veil;
         self.veil = backdrop::veil_at(choice.veil);
-        self.backdrop = None;
 
         if !id_changed && (choice.id == "plain" || !choice.id.starts_with("custom:") || self.picture.is_some()) {
+            // 仅调浓淡：保留旧缓存图，走 80ms 异步防抖重合成，绝不主线程卡顿（G-056）。
+            self.sync_backdrop_style();
+            self.request_backdrop_refresh(cx);
             cx.notify();
             return;
         }
@@ -328,13 +387,15 @@ impl Hub {
 
         if id == "plain" {
             let (base, _) = button_colors(DEFAULT_HUE);
-            self.btn = base;
-            let b = Rgba::from(base);
-            let mix = |c: f32| (c * 0.2 + 0.55 * 0.8) / 0.64;
-            self.btn_soft = Rgba { r: mix(b.r), g: mix(b.g), b: mix(b.b), a: 0.64 }.into();
+            self.set_target_btn(base, Instant::now());
             self.picture = None;
             self.mode = Mode::Cover;
-            self.backdrop = None;
+            self.theme_focus = 30.0;
+            self.theme_pastel = false;
+            self.theme_tinted = false;
+            self.theme_picker.last_light = 1.0;
+            self.sync_backdrop_style();
+            self.request_backdrop_refresh(cx);
             cx.notify();
             return;
         }
@@ -350,6 +411,8 @@ impl Hub {
         cx.spawn(async move |this, cx| {
             let mut picture = None;
             let mut mode = Mode::Cover;
+            let mut focus = 30.0f32;
+            let mut pastel = false;
             let mut custom_list = None;
             if let (Some(img_t), Some(list_t)) = (image_task, list_task) {
                 if let (Ok(url), Ok(list)) = (img_t.await, list_t.await) {
@@ -358,14 +421,20 @@ impl Hub {
                         .and_then(|(_, b)| base64::engine::general_purpose::STANDARD.decode(b).ok())
                         .and_then(|b| image::load_from_memory(&b).ok())
                         .map(|i| i.to_rgba8());
-                    if list.iter().any(|b| Some(&b.id) == custom.as_ref() && b.mode == "figure") {
-                        mode = Mode::Figure;
+                    if let Some(bg) = list.iter().find(|b| Some(&b.id) == custom.as_ref()) {
+                        if bg.mode == "figure" {
+                            mode = Mode::Figure;
+                        }
+                        if let Some(f) = bg.focus {
+                            focus = (f as f32).clamp(0.0, 100.0);
+                        }
                     }
                     custom_list = Some(list);
                 }
             }
             if picture.is_none() {
                 let builtin_id = if custom.is_some() { "chenwu" } else { id.as_str() };
+                pastel = builtin_id != "plain";
                 picture = builtin_picture(builtin_id);
             }
             let _ = this.update(cx, |this, cx| {
@@ -376,15 +445,20 @@ impl Hub {
                     this.theme_picker.custom = list;
                     this.theme_picker.loaded = true;
                 }
-                let hue = picture.as_ref().map(backdrop::hue).unwrap_or(DEFAULT_HUE);
+                let look = picture.as_ref().map(backdrop::inspect);
+                let hue = look.map(|l| l.hue).unwrap_or(DEFAULT_HUE);
+                let light = look.map(|l| l.light).unwrap_or(1.0);
+                let tinted = mode == Mode::Figure && look.is_some_and(|l| !l.white_edges);
                 let (base, _) = button_colors(hue);
-                this.btn = base;
-                let b = Rgba::from(base);
-                let mix = |c: f32| (c * 0.2 + 0.55 * 0.8) / 0.64;
-                this.btn_soft = Rgba { r: mix(b.r), g: mix(b.g), b: mix(b.b), a: 0.64 }.into();
+                this.set_target_btn(base, Instant::now());
+                this.theme_focus = focus;
+                this.theme_pastel = pastel;
+                this.theme_tinted = tinted;
+                this.theme_picker.last_light = light;
                 this.picture = picture;
                 this.mode = mode;
-                this.backdrop = None;
+                this.sync_backdrop_style();
+                this.request_backdrop_refresh(cx);
                 cx.notify();
             });
         })
@@ -491,7 +565,10 @@ impl Hub {
                         }
                         if this.theme_id == format!("custom:{raw_id}") {
                             this.mode = if next_mode == "figure" { Mode::Figure } else { Mode::Cover };
-                            this.backdrop = None;
+                            this.theme_tinted = this.mode == Mode::Figure
+                                && this.picture.as_ref().is_some_and(|p| !has_white_edges(p));
+                            this.sync_backdrop_style();
+                            this.request_backdrop_refresh(cx);
                         }
                         this.load_custom_backgrounds(cx);
                         cx.notify();
@@ -545,118 +622,129 @@ impl Hub {
         .detach();
     }
 
+    fn update_dragged_slider(&mut self, x_px: f32, persist_veil: bool, cx: &mut Context<Self>) {
+        if self.theme_picker.dragging_veil {
+            let val = slider_value_from_bounds(x_px, self.theme_picker.veil_track_bounds, self.theme_veil);
+            let id_cur = self.theme_id.clone();
+            self.apply_theme_choice(ThemeChoice { id: id_cur, veil: val }, persist_veil, cx);
+        } else if self.theme_picker.dragging_focus {
+            let val = slider_value_from_bounds(x_px, self.theme_picker.focus_track_bounds, self.theme_focus);
+            if let Some(cid) = self.theme_id.strip_prefix("custom:").map(str::to_string) {
+                if let Some(bg) = self.theme_picker.custom.iter_mut().find(|b| b.id == cid) {
+                    bg.focus = Some(val as f64);
+                }
+                self.theme_focus = val;
+                self.sync_backdrop_style();
+                self.request_backdrop_refresh(cx);
+                cx.notify();
+            }
+        }
+    }
+
+    fn finish_slider_drag(&mut self, cx: &mut Context<Self>) {
+        if self.theme_picker.dragging_veil {
+            self.theme_picker.dragging_veil = false;
+            let choice = ThemeChoice { id: self.theme_id.clone(), veil: self.theme_veil };
+            save_choice(&choice);
+            cx.notify();
+        }
+        if self.theme_picker.dragging_focus {
+            self.theme_picker.dragging_focus = false;
+            if let Some(cid) = self.theme_id.strip_prefix("custom:").map(str::to_string) {
+                if let Some(focus) = self.theme_picker.custom.iter().find(|b| b.id == cid).and_then(|b| b.focus) {
+                    self.save_background_focus(cid, focus, cx);
+                }
+            }
+            cx.notify();
+        }
+    }
+
+    fn step_slider(&mut self, is_veil: bool, delta: f32, cx: &mut Context<Self>) {
+        if is_veil {
+            let next = (self.theme_veil + delta).clamp(0.0, 100.0).round();
+            let id_cur = self.theme_id.clone();
+            self.apply_theme_choice(ThemeChoice { id: id_cur, veil: next }, true, cx);
+        } else if let Some(cid) = self.theme_id.strip_prefix("custom:").map(str::to_string) {
+            let cur = self
+                .theme_picker
+                .custom
+                .iter()
+                .find(|b| b.id == cid)
+                .and_then(|b| b.focus)
+                .unwrap_or(self.theme_focus as f64) as f32;
+            let next = (cur + delta).clamp(0.0, 100.0).round();
+            if let Some(bg) = self.theme_picker.custom.iter_mut().find(|b| b.id == cid) {
+                bg.focus = Some(next as f64);
+            }
+            self.theme_focus = next;
+            self.sync_backdrop_style();
+            self.request_backdrop_refresh(cx);
+            self.save_background_focus(cid, next as f64, cx);
+            cx.notify();
+        }
+    }
+
     fn slider_bar(
-        &self,
+        &mut self,
         id: &'static str,
         value: f32,
         is_veil: bool,
+        tip: &'static str,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let pct = (value / 100.0).clamp(0.0, 1.0);
         let btn = self.btn;
-        let fill_color = crate::inquiries::mix_btn_white(btn, 0.55, 1.0);
-        let thumb_border = crate::inquiries::mix_btn_white(btn, 0.70, 1.0);
+        let fill_color = crate::inquiries::mix_btn_white(btn, 55.0, 1.0);
+        let thumb_border = crate::inquiries::mix_btn_white(btn, 70.0, 1.0);
+        let focus_handle = if is_veil {
+            self.theme_picker
+                .veil_focus
+                .get_or_insert_with(|| cx.focus_handle())
+                .clone()
+        } else {
+            self.theme_picker
+                .pos_focus
+                .get_or_insert_with(|| cx.focus_handle())
+                .clone()
+        };
 
         div()
             .id(id)
+            .track_focus(&focus_handle)
             .relative()
             .flex_1()
             .h(px(22.))
             .flex()
             .items_center()
             .cursor_pointer()
+            .tooltip(ui::hover_tip(tip))
+            .on_key_down(cx.listener(move |this, ev: &KeyDownEvent, _, cx| {
+                let step = if ev.keystroke.modifiers.shift { 10.0 } else { 2.0 };
+                match ev.keystroke.key.as_str() {
+                    "left" => {
+                        this.step_slider(is_veil, -step, cx);
+                        cx.stop_propagation();
+                    }
+                    "right" => {
+                        this.step_slider(is_veil, step, cx);
+                        cx.stop_propagation();
+                    }
+                    _ => {}
+                }
+            }))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
-                    let bounds = if is_veil {
-                        this.theme_picker.veil_track_bounds
-                    } else {
-                        this.theme_picker.focus_track_bounds
-                    };
-                    let val = bounds
-                        .map(|b| {
-                            let w = f32::from(b.size.width).max(1.0);
-                            (((f32::from(ev.position.x) - f32::from(b.origin.x)) / w) * 100.0)
-                                .clamp(0.0, 100.0)
-                                .round()
-                        })
-                        .unwrap_or(value);
+                    cx.stop_propagation();
+                    this.theme_picker.modal_guard.clear();
                     if is_veil {
                         this.theme_picker.dragging_veil = true;
-                        let id_cur = this.theme_id.clone();
-                        this.apply_theme_choice(ThemeChoice { id: id_cur, veil: val }, true, cx);
+                        this.theme_picker.dragging_focus = false;
                     } else {
                         this.theme_picker.dragging_focus = true;
-                        let cur_id = this.theme_id.strip_prefix("custom:").map(str::to_string);
-                        if let Some(cid) = cur_id {
-                            if let Some(bg) = this.theme_picker.custom.iter_mut().find(|b| b.id == cid) {
-                                bg.focus = Some(val as f64);
-                            }
-                            cx.notify();
-                        }
-                    }
-                }),
-            )
-            .on_mouse_move(cx.listener(move |this, ev: &MouseMoveEvent, _, cx| {
-                let dragging = if is_veil {
-                    this.theme_picker.dragging_veil
-                } else {
-                    this.theme_picker.dragging_focus
-                };
-                if !dragging {
-                    return;
-                }
-                if !ev.dragging() {
-                    if is_veil {
                         this.theme_picker.dragging_veil = false;
-                    } else {
-                        this.theme_picker.dragging_focus = false;
-                        if let Some(cid) = this.theme_id.strip_prefix("custom:").map(str::to_string) {
-                            if let Some(focus) = this.theme_picker.custom.iter().find(|b| b.id == cid).and_then(|b| b.focus) {
-                                this.save_background_focus(cid, focus, cx);
-                            }
-                        }
                     }
-                    return;
-                }
-                let bounds = if is_veil {
-                    this.theme_picker.veil_track_bounds
-                } else {
-                    this.theme_picker.focus_track_bounds
-                };
-                if let Some(b) = bounds {
-                    let w = f32::from(b.size.width).max(1.0);
-                    let val = (((f32::from(ev.position.x) - f32::from(b.origin.x)) / w) * 100.0)
-                        .clamp(0.0, 100.0)
-                        .round();
-                    if is_veil {
-                        let id_cur = this.theme_id.clone();
-                        this.apply_theme_choice(ThemeChoice { id: id_cur, veil: val }, false, cx);
-                    } else if let Some(cid) = this.theme_id.strip_prefix("custom:").map(str::to_string) {
-                        if let Some(bg) = this.theme_picker.custom.iter_mut().find(|b| b.id == cid) {
-                            bg.focus = Some(val as f64);
-                        }
-                        cx.notify();
-                    }
-                }
-            }))
-            .on_mouse_up(
-                MouseButton::Left,
-                cx.listener(move |this, _, _, cx| {
-                    if is_veil {
-                        if this.theme_picker.dragging_veil {
-                            this.theme_picker.dragging_veil = false;
-                            let choice = ThemeChoice { id: this.theme_id.clone(), veil: this.theme_veil };
-                            save_choice(&choice);
-                        }
-                    } else if this.theme_picker.dragging_focus {
-                        this.theme_picker.dragging_focus = false;
-                        if let Some(cid) = this.theme_id.strip_prefix("custom:").map(str::to_string) {
-                            if let Some(focus) = this.theme_picker.custom.iter().find(|b| b.id == cid).and_then(|b| b.focus) {
-                                this.save_background_focus(cid, focus, cx);
-                            }
-                        }
-                    }
+                    this.update_dragged_slider(f32::from(ev.position.x), is_veil, cx);
                 }),
             )
             .child(
@@ -707,11 +795,13 @@ impl Hub {
             .into_any_element()
     }
 
-    pub fn theme_picker_body(&mut self, in_modal: bool, cx: &mut Context<Self>) -> AnyElement {
+    pub fn theme_picker_body(&mut self, cx: &mut Context<Self>) -> AnyElement {
         if !self.theme_picker.loaded {
             self.load_custom_backgrounds(cx);
         }
 
+        let viewport_w = self.theme_picker.viewport_width.unwrap_or(1260.0);
+        let (cols, thumb_h) = grid_columns_and_thumb_height(viewport_w, 660.0);
         let current_id = self.theme_id.clone();
         let current_veil = self.theme_veil;
         let btn = self.btn;
@@ -721,30 +811,61 @@ impl Hub {
             let selected = current_id == theme.id;
             let thumb = self.theme_picker.builtin_thumb(theme);
             let tid = theme.id.to_string();
+            let tid_key = tid.clone();
+            let fh = self
+                .theme_picker
+                .card_focus_handle(&format!("builtin:{}", theme.id), cx);
             let thumb_el = if theme.plain {
+                // 素净卡片双径向柔和渐变底色（G-069）
                 div()
+                    .relative()
                     .w_full()
-                    .h(px(72.))
+                    .h(px(thumb_h))
                     .rounded(px(8.))
+                    .overflow_hidden()
                     .bg(rgba(0xf4f2fbff))
                     .border_1()
                     .border_color(rgba(0xdcd2f699))
+                    .child(
+                        div()
+                            .absolute()
+                            .top(px(-20.))
+                            .left(px(-14.))
+                            .size(px(84.))
+                            .rounded_full()
+                            .bg(rgba(0xd8cef699)),
+                    )
+                    .child(
+                        div()
+                            .absolute()
+                            .bottom(px(-24.))
+                            .right(px(-14.))
+                            .size(px(90.))
+                            .rounded_full()
+                            .bg(rgba(0xc0dcf799)),
+                    )
                     .into_any_element()
             } else if let Some(src) = thumb {
                 div()
                     .w_full()
-                    .h(px(72.))
+                    .h(px(thumb_h))
                     .rounded(px(8.))
                     .overflow_hidden()
                     .child(img(src).size_full().object_fit(ObjectFit::Cover))
                     .into_any_element()
             } else {
-                div().w_full().h(px(72.)).rounded(px(8.)).bg(rgba(0xffffff80)).into_any_element()
+                div()
+                    .w_full()
+                    .h(px(thumb_h))
+                    .rounded(px(8.))
+                    .bg(rgba(0xffffff80))
+                    .into_any_element()
             };
 
             cards.push(
                 div()
                     .id(SharedString::from(format!("theme-builtin-{}", theme.id)))
+                    .track_focus(&fh)
                     .flex_1()
                     .min_w_0()
                     .flex()
@@ -752,10 +873,22 @@ impl Hub {
                     .gap(px(6.))
                     .p(px(6.))
                     .rounded(px(12.))
-                    .bg(if selected { btn.opacity(0.14) } else { rgba(0x00000000).into() })
+                    .bg(if selected {
+                        btn.opacity(0.14)
+                    } else {
+                        rgba(0x00000000).into()
+                    })
                     .when(selected, |d| d.shadow(vec![ui::ring(btn, 1.5)]))
                     .cursor_pointer()
-                    .hover(|d| d.bg(if selected { btn.opacity(0.18) } else { rgba(0xffffff80).into() }))
+                    .when(!selected, |d| d.hover(|d| d.bg(rgba(0xffffff80))))
+                    .on_key_down(cx.listener(move |this, ev: &KeyDownEvent, _, cx| {
+                        let k = ev.keystroke.key.as_str();
+                        if k.eq_ignore_ascii_case("enter") || k == "space" || k == " " {
+                            let veil = this.theme_veil;
+                            this.apply_theme_choice(ThemeChoice { id: tid_key.clone(), veil }, true, cx);
+                            cx.stop_propagation();
+                        }
+                    }))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         let veil = this.theme_veil;
                         this.apply_theme_choice(ThemeChoice { id: tid.clone(), veil }, true, cx);
@@ -769,7 +902,13 @@ impl Hub {
                             .gap(px(4.))
                             .px(px(3.))
                             .pb(px(2.))
-                            .child(div().text_size(px(12.)).text_color(rgb(0x4b5373)).truncate().child(theme.name))
+                            .child(
+                                div()
+                                    .text_size(px(12.))
+                                    .text_color(rgb(0x4b5373))
+                                    .truncate()
+                                    .child(theme.name),
+                            )
                             .child(
                                 div()
                                     .flex_none()
@@ -785,6 +924,7 @@ impl Hub {
         let custom_list = self.theme_picker.custom.clone();
         for item in custom_list {
             let full_id = format!("custom:{}", item.id);
+            let full_id_key = full_id.clone();
             let selected = current_id == full_id;
             let raw_id = item.id.clone();
             let raw_id_mode = item.id.clone();
@@ -792,22 +932,31 @@ impl Hub {
             let next_mode = if item.mode == "figure" { "cover" } else { "figure" };
             let mode_label = if item.mode == "figure" { "立绘" } else { "铺满" };
             let thumb = self.theme_picker.custom_thumb(&item);
+            let fh = self
+                .theme_picker
+                .card_focus_handle(&format!("custom:{raw_id}"), cx);
 
             let thumb_el = if let Some(src) = thumb {
                 div()
                     .w_full()
-                    .h(px(72.))
+                    .h(px(thumb_h))
                     .rounded(px(8.))
                     .overflow_hidden()
                     .child(img(src).size_full().object_fit(ObjectFit::Cover))
                     .into_any_element()
             } else {
-                div().w_full().h(px(72.)).rounded(px(8.)).bg(rgba(0xeeebf9cc)).into_any_element()
+                div()
+                    .w_full()
+                    .h(px(thumb_h))
+                    .rounded(px(8.))
+                    .bg(rgba(0xeeebf9cc))
+                    .into_any_element()
             };
 
             cards.push(
                 div()
                     .id(SharedString::from(format!("theme-custom-{raw_id}")))
+                    .track_focus(&fh)
                     .flex_1()
                     .min_w_0()
                     .flex()
@@ -815,10 +964,22 @@ impl Hub {
                     .gap(px(6.))
                     .p(px(6.))
                     .rounded(px(12.))
-                    .bg(if selected { btn.opacity(0.14) } else { rgba(0x00000000).into() })
+                    .bg(if selected {
+                        btn.opacity(0.14)
+                    } else {
+                        rgba(0x00000000).into()
+                    })
                     .when(selected, |d| d.shadow(vec![ui::ring(btn, 1.5)]))
                     .cursor_pointer()
-                    .hover(|d| d.bg(if selected { btn.opacity(0.18) } else { rgba(0xffffff80).into() }))
+                    .when(!selected, |d| d.hover(|d| d.bg(rgba(0xffffff80))))
+                    .on_key_down(cx.listener(move |this, ev: &KeyDownEvent, _, cx| {
+                        let k = ev.keystroke.key.as_str();
+                        if k.eq_ignore_ascii_case("enter") || k == "space" || k == " " {
+                            let veil = this.theme_veil;
+                            this.apply_theme_choice(ThemeChoice { id: full_id_key.clone(), veil }, true, cx);
+                            cx.stop_propagation();
+                        }
+                    }))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         let veil = this.theme_veil;
                         this.apply_theme_choice(ThemeChoice { id: full_id.clone(), veil }, true, cx);
@@ -832,7 +993,15 @@ impl Hub {
                             .gap(px(2.))
                             .px(px(2.))
                             .pb(px(2.))
-                            .child(div().min_w_0().flex_1().truncate().text_size(px(12.)).text_color(rgb(0x4b5373)).child(item.name))
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .flex_1()
+                                    .truncate()
+                                    .text_size(px(12.))
+                                    .text_color(rgb(0x4b5373))
+                                    .child(item.name),
+                            )
                             .child(
                                 div()
                                     .flex_none()
@@ -849,9 +1018,14 @@ impl Hub {
                                             .text_color(rgb(0x6c62a8))
                                             .cursor_pointer()
                                             .hover(|d| d.bg(rgba(0xffffffcc)))
+                                            .tooltip(ui::hover_tip("切换显示方式（立绘 / 铺满）"))
                                             .on_click(cx.listener(move |this, _, _, cx| {
                                                 cx.stop_propagation();
-                                                this.toggle_background_mode(raw_id_mode.clone(), next_mode, cx);
+                                                this.toggle_background_mode(
+                                                    raw_id_mode.clone(),
+                                                    next_mode,
+                                                    cx,
+                                                );
                                             }))
                                             .child(mode_label),
                                     )
@@ -865,6 +1039,7 @@ impl Hub {
                                             .text_color(rgb(0xad6659))
                                             .cursor_pointer()
                                             .hover(|d| d.bg(rgba(0xfff3f0ff)))
+                                            .tooltip(ui::hover_tip("删除这张背景"))
                                             .on_click(cx.listener(move |this, _, _, cx| {
                                                 cx.stop_propagation();
                                                 this.remove_custom_background(raw_id_del.clone(), cx);
@@ -877,11 +1052,13 @@ impl Hub {
             );
         }
 
-        // 导入图片卡片
+        // 导入图片卡片（虚线边框，G-069）
         let importing = self.theme_picker.importing;
+        let import_fh = self.theme_picker.card_focus_handle("import", cx);
         cards.push(
             div()
                 .id("theme-import-btn")
+                .track_focus(&import_fh)
                 .flex_1()
                 .min_w_0()
                 .flex()
@@ -891,15 +1068,24 @@ impl Hub {
                 .rounded(px(12.))
                 .when(!importing, |d| d.cursor_pointer().hover(|d| d.bg(rgba(0xffffff80))))
                 .when(importing, |d| d.opacity(0.6))
+                .tooltip(ui::hover_tip("导入你自己的图片（可多选），只保存在这台设备上"))
+                .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| {
+                    let k = ev.keystroke.key.as_str();
+                    if k.eq_ignore_ascii_case("enter") || k == "space" || k == " " {
+                        this.import_background_files(cx);
+                        cx.stop_propagation();
+                    }
+                }))
                 .on_click(cx.listener(|this, _, _, cx| this.import_background_files(cx)))
                 .child(
                     div()
                         .w_full()
-                        .h(px(72.))
+                        .h(px(thumb_h))
                         .rounded(px(8.))
                         .bg(rgba(0xffffff99))
                         .border_1()
-                        .border_color(rgba(0xa598d899))
+                        .border_dashed()
+                        .border_color(rgba(0xa598d8b0))
                         .flex()
                         .items_center()
                         .justify_center()
@@ -914,7 +1100,12 @@ impl Hub {
                         .justify_between()
                         .px(px(3.))
                         .pb(px(2.))
-                        .child(div().text_size(px(12.)).text_color(rgb(0x4b5373)).child(if importing { "导入中…" } else { "导入图片" }))
+                        .child(
+                            div()
+                                .text_size(px(12.))
+                                .text_color(rgb(0x4b5373))
+                                .child(if importing { "导入中…" } else { "导入图片" }),
+                        )
                         .child(div().text_size(px(11.)).text_color(rgb(0x959bb6)).child("可多选")),
                 )
                 .into_any_element(),
@@ -927,29 +1118,20 @@ impl Hub {
             .filter(|b| b.mode == "cover")
             .map(|b| b.focus.unwrap_or(30.0) as f32);
 
+        let veil_slider = self.slider_bar(
+            "veil-slider",
+            current_veil,
+            true,
+            "拖动或按方向键调节背景浓淡",
+            cx,
+        );
         let veil_row = div()
             .flex()
             .items_center()
             .justify_between()
             .gap(px(16.))
             .mt(px(14.))
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(8.))
-                    .child(div().text_size(px(12.)).text_color(rgb(0x666d8c)).child("背景浓淡"))
-                    .child(
-                        div()
-                            .px(px(7.))
-                            .py(px(1.))
-                            .rounded_full()
-                            .bg(rgba(0xffffff99))
-                            .text_size(px(11.))
-                            .text_color(rgb(0x666d8c))
-                            .child(format!("{} · {}%", veil_label(current_veil), current_veil.round() as i32)),
-                    ),
-            )
+            .child(div().text_size(px(12.)).text_color(rgb(0x666d8c)).child("背景浓淡"))
             .child(
                 div()
                     .flex_1()
@@ -958,11 +1140,18 @@ impl Hub {
                     .items_center()
                     .gap(px(10.))
                     .child(div().text_size(px(11.)).text_color(rgb(0x7f86a3)).child("淡雅"))
-                    .child(self.slider_bar("veil-slider", current_veil, true, cx))
+                    .child(veil_slider)
                     .child(div().text_size(px(11.)).text_color(rgb(0x7f86a3)).child("清晰")),
             );
 
         let focus_row = custom_cover.map(|focus_val| {
+            let pos_slider = self.slider_bar(
+                "focus-slider",
+                focus_val,
+                false,
+                "拖动或按方向键调整横图竖直裁剪位置",
+                cx,
+            );
             div()
                 .flex()
                 .items_center()
@@ -978,7 +1167,7 @@ impl Hub {
                         .items_center()
                         .gap(px(10.))
                         .child(div().text_size(px(11.)).text_color(rgb(0x7f86a3)).child("偏上"))
-                        .child(self.slider_bar("focus-slider", focus_val, false, cx))
+                        .child(pos_slider)
                         .child(div().text_size(px(11.)).text_color(rgb(0x7f86a3)).child("偏下")),
                 )
         });
@@ -989,39 +1178,31 @@ impl Hub {
             .justify_between()
             .gap(px(12.))
             .mt(px(14.))
-            .pt(px(12.))
-            .border_t_1()
-            .border_color(rgba(LINE))
-            .child(div().text_size(px(12.)).text_color(rgb(0x7f86a3)).child("内置背景不含任何人物，适合所有人"))
-            .when(in_modal, |d| {
-                d.child(
-                    primary_button("theme-done-btn", btn, "完成", false)
-                        .h(px(34.))
-                        .rounded(px(8.))
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.theme_picker.modal_open = false;
-                            cx.notify();
-                        })),
-                )
-            })
-            .when(!in_modal, |d| {
-                d.child(
-                    text_button("theme-open-modal-btn", "弹窗预览")
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.theme_picker.modal_open = true;
-                            cx.notify();
-                        })),
-                )
-            });
+            .child(
+                div()
+                    .text_size(px(12.))
+                    .text_color(rgb(0x7f86a3))
+                    .child("内置背景不含任何人物，适合所有人"),
+            )
+            .child(
+                primary_button("theme-done-btn", btn, "完成", false)
+                    .h(px(34.))
+                    .rounded(px(8.))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.theme_picker.modal_open = false;
+                        this.motion.close_overlay("theme-modal");
+                        cx.notify();
+                    })),
+            );
 
         let mut rows: Vec<AnyElement> = Vec::new();
         let mut iter = cards.into_iter();
         loop {
-            let chunk: Vec<AnyElement> = iter.by_ref().take(5).collect();
+            let chunk: Vec<AnyElement> = iter.by_ref().take(cols).collect();
             if chunk.is_empty() {
                 break;
             }
-            let missing = 5usize.saturating_sub(chunk.len());
+            let missing = cols.saturating_sub(chunk.len());
             rows.push(
                 div()
                     .w_full()
@@ -1048,81 +1229,66 @@ impl Hub {
         if !self.theme_picker.modal_open {
             return None;
         }
-        let body = self.theme_picker_body(true, cx);
-        Some(
-            div()
-                .id("theme-modal-backdrop")
-                .absolute()
-                .inset_0()
-                .bg(rgba(0x403e6433))
-                .flex()
-                .items_center()
-                .justify_center()
-                .p(px(24.))
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.theme_picker.modal_open = false;
-                    cx.notify();
-                }))
-                .child(
-                    div()
-                        .id("theme-modal-card")
-                        .w_full()
-                        .max_w(px(660.))
-                        .max_h(px(640.))
-                        .overflow_y_scroll()
-                        .rounded(px(18.))
-                        .bg(rgba(0xfbfbffeb))
-                        .border_1()
-                        .border_color(rgba(0xffffffeb))
-                        .shadow(vec![BoxShadow {
-                            color: rgba(0x464a8238).into(),
-                            offset: point(px(0.), px(24.)),
-                            blur_radius: px(80.),
-                            spread_radius: px(0.),
-                            inset: false,
-                        }])
-                        .p(px(26.))
-                        .flex()
-                        .flex_col()
-                        .gap(px(16.))
-                        .on_click(|_, _, cx| cx.stop_propagation())
-                        .child(
-                            div()
-                                .flex()
-                                .items_start()
-                                .justify_between()
-                                .gap(px(10.))
-                                .child(
-                                    div()
-                                        .flex()
-                                        .flex_col()
-                                        .gap(px(6.))
-                                        .child(div().text_size(px(18.)).font_weight(FontWeight::SEMIBOLD).text_color(rgba(INK)).child("主题背景"))
-                                        .child(div().text_size(px(12.)).text_color(rgb(0x666d8c)).child("点一下立即生效。导入的图片只保存在这台设备上，竖图默认当立绘、横图铺满，可以在卡片上切换。")),
-                                )
-                                .child(
-                                    div()
-                                        .id("theme-modal-close")
-                                        .size(px(30.))
-                                        .rounded(px(8.))
-                                        .flex()
-                                        .items_center()
-                                        .justify_center()
-                                        .text_size(px(16.))
-                                        .text_color(rgb(0x666d8c))
-                                        .cursor_pointer()
-                                        .hover(|d| d.bg(rgba(0xffffffcc)))
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.theme_picker.modal_open = false;
-                                            cx.notify();
-                                        }))
-                                        .child("×"),
-                                ),
-                        )
-                        .child(body),
-                )
-                .into_any_element(),
+        self.motion.open_overlay("theme-modal", crate::motion::OverlayKind::Modal);
+        let frame = self.motion.overlay_frame("theme-modal");
+        let guard = self.theme_picker.modal_guard.clone();
+        let body_scroll = div()
+            .id("theme-modal-scroll")
+            .max_h(px(520.))
+            .overflow_y_scroll()
+            .child(self.theme_picker_body(cx))
+            .into_any_element();
+        let view_for_measure = cx.entity().clone();
+        let shell = ui::modal_shell(
+            "theme-modal",
+            660.0,
+            "主题背景",
+            "点一下立即生效。导入的图片只保存在这台设备上，竖图默认当立绘、横图铺满，可以在卡片上切换。",
+            frame.backdrop_alpha,
+            guard,
+            body_scroll,
+            cx.listener(|this, _, _, cx| {
+                this.theme_picker.modal_open = false;
+                this.finish_slider_drag(cx);
+                this.motion.close_overlay("theme-modal");
+                cx.notify();
+            }),
         )
+        // 拖动事件挂在全屏遮罩层，鼠标移出 22px 轨道仍可持续拖动且松手必定复位（G-056）。
+        .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _, cx| {
+            if !this.theme_picker.dragging_veil && !this.theme_picker.dragging_focus {
+                return;
+            }
+            if !ev.dragging() {
+                this.finish_slider_drag(cx);
+                return;
+            }
+            this.update_dragged_slider(f32::from(ev.position.x), false, cx);
+        }))
+        .on_mouse_up(
+            MouseButton::Left,
+            cx.listener(|this, _, _, cx| this.finish_slider_drag(cx)),
+        )
+        .on_mouse_up_out(
+            MouseButton::Left,
+            cx.listener(|this, _, _, cx| this.finish_slider_drag(cx)),
+        )
+        .child({
+            canvas(
+                move |bounds, _, cx| {
+                    let w = f32::from(bounds.size.width);
+                    let _ = view_for_measure.update(cx, |this, _| {
+                        if this.theme_picker.viewport_width != Some(w) {
+                            this.theme_picker.viewport_width = Some(w);
+                        }
+                    });
+                },
+                |_, _, _, _| {},
+            )
+            .absolute()
+            .inset_0()
+        });
+        Some(self.motion.apply_modal_in("theme-modal", shell).into_any_element())
     }
 }
 
@@ -1177,5 +1343,24 @@ mod tests {
         assert_eq!(veil_label(10.0), "淡雅");
         assert_eq!(veil_label(50.0), "适中");
         assert_eq!(veil_label(90.0), "清晰");
+    }
+
+    #[test]
+    fn responsive_grid_and_slider_clamping_match_ts() {
+        use super::{grid_columns_and_thumb_height, slider_value_from_bounds};
+        use gpui_kit::{point, px, size, Bounds};
+
+        let (cols_wide, h_wide) = grid_columns_and_thumb_height(1260.0, 660.0);
+        assert_eq!(cols_wide, 5);
+        assert!((h_wide - 69.0).abs() <= 2.0);
+
+        let (cols_narrow, h_narrow) = grid_columns_and_thumb_height(1020.0, 660.0);
+        assert_eq!(cols_narrow, 4);
+        assert!(h_narrow > h_wide);
+
+        let b = Bounds { origin: point(px(100.), px(20.)), size: size(px(200.), px(22.)) };
+        assert_eq!(slider_value_from_bounds(100.0, Some(b), 50.0), 0.0);
+        assert_eq!(slider_value_from_bounds(200.0, Some(b), 50.0), 50.0);
+        assert_eq!(slider_value_from_bounds(450.0, Some(b), 50.0), 100.0);
     }
 }
