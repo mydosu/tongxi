@@ -1128,13 +1128,20 @@ html:not([data-hud]) { transition: --btn .45s var(--ease), --btn-hover .45s var(
   html:not([data-hud]) .brain-job { background: rgb(255 255 255 / .3); }
   html:not([data-hud]) .inquiry-card { background: color-mix(in srgb, var(--btn, hsl(248 34% 64%)) 14%, rgb(255 255 255 / .45)); }
   html:not([data-hud]) .inquiry-meanwhile::before { content: ''; display: inline-block; width: 6px; height: 6px; margin-right: 7px; vertical-align: 2px; border-radius: 50%; background: var(--tone, var(--btn, hsl(248 34% 64%))); }
+  html:not([data-hud]) .inquiry-background p { border-radius: var(--r-s); background: rgb(255 255 255 / .35); }
+  html:not([data-hud]) .inquiry-option { background: rgb(255 255 255 / .45); border-color: var(--glass-line); }
+  html:not([data-hud]) .inquiry-option:hover { background: color-mix(in srgb, var(--btn, hsl(248 34% 64%)) 14%, transparent); border-color: transparent; color: var(--btn, hsl(248 34% 64%)); }
+  html:not([data-hud]) .inquiry-answer textarea { background-color: rgb(255 255 255 / .45); border-color: var(--glass-line); border-radius: var(--r-s); box-shadow: none; }
+  html:not([data-hud]) .inquiry-answer textarea:is(:focus, :focus-visible) { outline: none; border-color: var(--btn, hsl(248 34% 64%)); box-shadow: none; }
 }
-/* 成员面板、主脑任务页、聊天问答卡与状态行里的次按钮同步扁平：常态透明无边无影，悬停浮淡白底（保留二次确认 .danger 和弹窗底栏按钮）。 */
+/* 聊天问答卡里的「回答」留白底无边无影以区分旁边的「取消等待」；成员面板、主脑任务页与状态行里的次按钮同步扁平为常态透明、悬停浮淡白底（保留二次确认 .danger 和弹窗底栏按钮）。 */
 @media (min-width: 601px) {
-  html:not([data-hud]) :is(.members-panel, .brain-jobs-content, .chat-question-card, .milestone-note, .no-selection) .secondary:not(.danger) {
+  html:not([data-hud]) .chat-question-card .secondary { background: rgb(255 255 255 / .55); border-color: transparent; box-shadow: none; }
+  html:not([data-hud]) .chat-question-card .secondary:hover:not(:disabled) { background: rgb(255 255 255 / .8); border-color: transparent; }
+  html:not([data-hud]) :is(.members-panel, .brain-jobs-content, .milestone-note, .no-selection) .secondary:not(.danger) {
     background: transparent; border-color: transparent; box-shadow: none;
   }
-  html:not([data-hud]) :is(.members-panel, .brain-jobs-content, .chat-question-card, .milestone-note, .no-selection) .secondary:not(.danger):hover:not(:disabled) {
+  html:not([data-hud]) :is(.members-panel, .brain-jobs-content, .milestone-note, .no-selection) .secondary:not(.danger):hover:not(:disabled) {
     background: rgb(255 255 255 / .55); border-color: transparent;
   }
   html:not([data-hud]) .view-ghost { border-radius: 0; }
