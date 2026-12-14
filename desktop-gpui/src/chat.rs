@@ -60,6 +60,8 @@ pub struct Chat {
     pub settings_queue: std::collections::VecDeque<SettingsOp>,
     pub settings_inflight: bool,
     pub settings_last: Option<(String, Option<String>, Option<String>)>,
+    /// 模型浮层里展开着的下拉（member / provider / model / profile / effort）。
+    pub select_open: Option<&'static str>,
 }
 
 #[derive(Clone, Debug)]
@@ -89,6 +91,7 @@ impl Chat {
             settings_queue: Default::default(),
             settings_inflight: false,
             settings_last: None,
+            select_open: None,
         }
     }
 
@@ -638,6 +641,12 @@ pub fn secondary_button(id: impl Into<ElementId>, label: impl Into<SharedString>
         .child(label.into())
 }
 
+/// 输入区里的无框文字钮（theme.css #save-message：透明底、--muted 字、左右内边距 10，悬停淡白）。
+pub fn flat_button(id: impl Into<ElementId>, label: impl Into<SharedString>, enabled: bool) -> Stateful<Div> {
+    div().id(id).h(px(38.)).px(px(10.)).rounded(px(8.)).flex().items_center().text_size(px(12.)).text_color(rgb(MUTED))
+        .when(enabled, |d| d.cursor_pointer().hover(|d| d.bg(rgba(0xffffffb3)).text_color(rgb(0x4b5373)))).when(!enabled, |d| d.opacity(0.55)).child(label.into())
+}
+
 /// 页内小按钮（.project-entry-actions > .secondary：透明底、11px #59618a）。
 pub fn small_button(id: impl Into<ElementId>, label: impl Into<SharedString>) -> Stateful<Div> {
     div().id(id).px(px(10.)).py(px(4.)).rounded(px(8.)).text_size(px(11.)).text_color(rgb(0x59618a)).cursor_pointer()
@@ -743,6 +752,7 @@ impl Hub {
         if recently_closed_by_backdrop() { return; }
         if self.chat.as_ref().is_some_and(|c| base_agent(&c.settings_agent) == "hermes-win") { self.ensure_hermes_profiles(cx); }
         if let Some(chat) = self.chat.as_mut() {
+            chat.select_open = None;
             chat.model_open = !chat.model_open;
             if chat.model_open { chat.discussion_open = false; }
         }
@@ -1199,7 +1209,7 @@ pub fn page(hub: &mut Hub, narrow: bool, window: &mut Window, cx: &mut Context<H
         let dot = match state { "away" | "connecting" => rgb(0xb5873a), "error" => rgb(0xb0634f), _ => rgb(0xc6c9d8) };
         let connect_btn = (connection != "connected" && !handed).then(|| {
             let agent = agent.clone();
-            secondary_button("chat-connect", format!("连接 {name}"), true).h(px(24.)).px(px(10.))
+            small_button("chat-connect", format!("连接 {name}")).text_size(px(12.))
                 .on_click(cx.listener(move |this, _, _, cx| this.connect_member(agent.clone(), cx)))
         });
         div().flex().items_center().gap(px(9.)).pl(px(4.)).pr(px(2.)).pt(px(2.)).pb(px(4.)).text_size(px(12.)).text_color(if state == "error" { rgb(0xb0634f) } else { rgb(MUTED) })
@@ -1251,11 +1261,11 @@ pub fn page(hub: &mut Hub, narrow: bool, window: &mut Window, cx: &mut Context<H
     let models: Vec<ModelOption> = if connected { settings_runtime.as_ref().map(|r| r.models.clone()).unwrap_or_default() } else { Vec::new() };
     let default_model = settings_runtime.as_ref().and_then(|r| r.default_model.clone());
     let selected_model = session.model.clone().or(default_model.clone());
-    let name_of = |id: &str| models.iter().find(|m| m.id == id).map(|m| m.name.clone()).unwrap_or_else(|| id.to_string());
+    let name_of = |id: &str| models.iter().find(|m| m.id == id).map(|m| m.name.clone()).unwrap_or_else(|| model_label(id));
     // 摘要胶囊上的模型文字（main.ts 的 paintToolChips）：没选＝「默认 · 默认模型名」，目录里没有的＝「… · 待验证」。
     let mut model_text = match (&session.model, &default_model) {
         (Some(id), _) if models.iter().any(|m| &m.id == id) => name_of(id),
-        (Some(id), _) => format!("{id} · 待验证"),
+        (Some(id), _) => format!("{} · 待验证", model_label(id)),
         (None, Some(d)) => format!("默认 · {}", name_of(d)),
         (None, None) => "默认".to_string(),
     };
@@ -1297,7 +1307,11 @@ pub fn page(hub: &mut Hub, narrow: bool, window: &mut Window, cx: &mut Context<H
             col
         });
         div().flex_1().min_h_0().flex().flex_col().items_center().justify_center().gap(px(10.))
-            .children(hero_src.map(|src| div().size(px(96.)).mb(px(2.)).rounded_full().overflow_hidden().child(img(src).size(px(96.)).object_fit(ObjectFit::Cover))))
+            .children(hero_src.map(|src| div().size(px(96.)).mb(px(2.)).rounded_full()
+                // .albion-hero：白 .75 圈 5px、淡紫圈 6px、下面一团淡紫影；图本身也要圆（GPUI 的 overflow 只裁方框）。
+                .shadow(vec![ui::ring(rgba(0xffffffbf).into(), 5.), ui::ring(rgba(0xa598d840).into(), 6.),
+                    BoxShadow { color: rgba(0x7e74be4d).into(), offset: point(px(0.), px(18.)), blur_radius: px(44.), spread_radius: px(0.), inset: false }])
+                .child(img(src).size(px(96.)).rounded_full().object_fit(ObjectFit::Cover))))
             .child(div().text_size(px(18.)).font_weight(FontWeight::SEMIBOLD).text_color(rgb(0x4b5373)).child(text))
             .children(suggestions)
     };
@@ -1317,7 +1331,7 @@ pub fn page(hub: &mut Hub, narrow: bool, window: &mut Window, cx: &mut Context<H
     let primary = primary_button("chat-send", hub.btn, send_label, !can_send)
         .on_click(cx.listener(|this, _, window, cx| this.send_chat(window, cx)))
         .child(icon("arrow", 15., white()));
-    let save = secondary_button("chat-save", "保存草稿", !conversation.archived)
+    let save = flat_button("chat-save", "保存草稿", !conversation.archived)
         .on_click(cx.listener(|this, _, window, cx| this.save_chat_draft(window, cx)));
     // 停止钮悬停底是淡红 rgba(180,71,58,.08)（theme.css）。
     let stop = can_stop.then(|| div().id("chat-stop").h(px(38.)).px(px(14.)).rounded(px(8.)).flex().items_center().gap(px(6.))
@@ -1371,6 +1385,8 @@ pub fn page(hub: &mut Hub, narrow: bool, window: &mut Window, cx: &mut Context<H
 
     // 窗口窄了会话区左右内边距 20 → 25（styles.css 的 @media(max-width:980px)），输入框的负边距跟着走。
     let side = if narrow { 25. } else { 20. };
+    // 群聊顶部的项目控制栏（#project-controls）：没绑目录时「选择项目目录 / 成员与会话」。
+    let banner = (!direct).then(|| crate::team::project_controls(hub, &detail, discussion_busy, cx)).flatten();
     let composer = div().id("chat-composer").relative().flex_none().border_t_1().border_color(rgba(LINE)).mx(px(-side)).mb(px(-14.)).mt(px(6.))
         .px(px(24.)).pt(px(12.)).pb(px(14.)).flex().flex_col().gap(px(6.))
         .on_drop(cx.listener(move |this, paths: &ExternalPaths, _, cx| this.stage_external_paths_for_room(drop_room.clone(), paths.paths().to_vec(), cx)))
@@ -1385,6 +1401,7 @@ pub fn page(hub: &mut Hub, narrow: bool, window: &mut Window, cx: &mut Context<H
         .child(header)
         .child(div().flex_1().min_h_0().flex().flex_col().px(px(side)).pt(px(12.)).pb(px(14.))
             .when_some(note, |d, n| d.child(n))
+            .children(banner)
             .child(div().flex_1().min_h_0().flex().flex_col().px(px(8.)).py(px(18.))
                 .child(if empty { welcome.into_any_element() } else { scroll_area(list.into_any_element(), cx).into_any_element() }))
             .child(composer))
@@ -1429,46 +1446,69 @@ pub fn selected_provider(models: &[ModelOption], model: Option<&str>) -> String 
 /// 强度的完整清单（目录没给时 main.ts 取 effortLabels 的全部键）。
 const ALL_EFFORTS: [&str; 9] = ["none", "off", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"];
 
-/// 模型 / 思考强度浮层（main.ts 的 renderLiveSettings）：成员、提供商、模型、Hermes profile、思考强度、状态与恢复默认。
+/// DSH 的模型存成 JSON 数组（线路 + 模型），拆开用「 / 」连起来显示（project_brain_jobs.ts 的 modelText）。
+pub fn model_label(id: &str) -> String { crate::brain_jobs::model_text(Some(id)) }
+
+type SelectAction = Rc<dyn Fn(&mut Hub, &mut Context<Hub>)>;
+fn act(f: impl Fn(&mut Hub, &mut Context<Hub>) + 'static) -> SelectAction { Rc::new(f) }
+
+/// 模型浮层里的一个下拉（theme.css .live-settings label：上面 12px 小标题，下面 34 高、淡白底、8 圆角的框，右边 ⌄）。
+/// 点开是盖在下面的选项列表，选完就关。
+fn select_field(key: &'static str, title: &'static str, width: f32, text: String, open: bool, disabled: bool, options: Vec<(String, bool, SelectAction)>, cx: &mut Context<Hub>) -> Div {
+    let mut list = div().flex().flex_col();
+    for (i, (label, selected, act)) in options.into_iter().enumerate() {
+        list = list.child(div().id(SharedString::from(format!("{key}-opt-{i}"))).px(px(10.)).py(px(7.)).rounded(px(8.)).text_size(px(13.)).cursor_pointer()
+            .text_color(if selected { rgb(0x5f5a8c) } else { rgb(0x4b5373) }).when(selected, |d| d.bg(rgba(0xa598d824)).font_weight(FontWeight::MEDIUM))
+            .hover(|d| d.bg(rgba(0xa598d81f))).child(label)
+            .on_click(cx.listener(move |this, _, _, cx| { if let Some(c) = this.chat.as_mut() { c.select_open = None; } act(this, cx); cx.notify(); })));
+    }
+    div().relative().w(px(width)).flex().flex_col().gap(px(5.))
+        .child(div().pl(px(2.)).text_size(px(12.)).text_color(rgb(MUTED)).child(title))
+        .child(div().id(SharedString::from(format!("{key}-select"))).h(px(34.)).px(px(10.)).rounded(px(8.)).flex().items_center().gap(px(8.)).bg(rgba(0xffffff73)).border_1().border_color(rgba(LINE))
+            .text_size(px(13.)).text_color(rgb(0x4b5373)).when(!disabled, |d| d.cursor_pointer().hover(|d| d.bg(rgba(0xffffffa6)))).when(disabled, |d| d.opacity(0.6))
+            .on_click(cx.listener(move |this, _, _, cx| {
+                if disabled { return; }
+                if let Some(c) = this.chat.as_mut() { c.select_open = if c.select_open == Some(key) { None } else { Some(key) }; }
+                cx.notify();
+            }))
+            .child(div().flex_1().min_w_0().truncate().child(text)).child(div().flex_none().text_size(px(12.)).text_color(rgb(FAINT)).child(if open { "⌃" } else { "⌄" })))
+        .when(open, |d| d.child(ui::dropdown_overlay(SharedString::from(format!("{key}-list")), 56., width, 260., list.into_any_element())))
+}
+
+/// 模型 / 思考强度浮层（main.ts 的 renderLiveSettings，theme.css 三列网格：设置哪位成员 / 提供商 + 模型 / Hermes profile + 思考强度 / 底栏）。
 #[allow(clippy::too_many_arguments)]
 fn model_panel(hub: &Hub, chat: &Chat, conv_id: &str, roster: &[String], settings_agent: &str, direct: bool, models: &[ModelOption], default_model: Option<&str>,
                efforts: &[String], session: &Session, runtime: Option<&RuntimeSnapshot>, archived: bool, cx: &mut Context<Hub>) -> Div {
-    let label = |t: &'static str| div().flex_none().text_size(px(11.)).text_color(rgb(FAINT)).child(t);
-    let row = |l: &'static str, chips: Div| div().flex().items_center().gap(px(8.)).child(label(l)).child(chips);
-    let chips_box = || div().flex().items_center().flex_wrap().gap(px(6.));
-    let mut rows = div().flex().flex_col().gap(px(8.));
+    const COL: f32 = 208.; // (648 - 2 × 12) / 3
+    const WIDE: f32 = 648.;
+    let open = chat.select_open;
+    let mut grid = div().flex().flex_wrap().gap(px(12.));
     if !direct && roster.len() > 1 {
-        let mut chips = chips_box();
-        for (i, id) in roster.iter().enumerate() {
-            chips = chips.child(option_chip(SharedString::from(format!("settings-agent-{i}")), hub.member_name(id), id == settings_agent)
-                .on_click({ let id = id.clone(); cx.listener(move |this, _, _, cx| this.pick_settings_agent(id.clone(), cx)) }));
-        }
-        rows = rows.child(row("设置哪位成员", chips));
+        let options = roster.iter().map(|id| { let id2 = id.clone(); (hub.member_name(id), id == settings_agent, act(move |this, cx| this.pick_settings_agent(id2.clone(), cx))) }).collect();
+        grid = grid.child(select_field("member", "设置哪位成员", WIDE, hub.member_name(settings_agent), open == Some("member"), false, options, cx));
     }
     // 提供商：目录里不止一家才出现；选哪家决定下面列哪些模型。
     let providers = model_providers(models);
-    let picked = chat.provider_pick.get(settings_agent).cloned()
-        .unwrap_or_else(|| selected_provider(models, session.model.as_deref().or(default_model)));
-    if providers.len() > 1 {
-        let mut chips = chips_box();
-        for (i, (id, name, list)) in providers.iter().enumerate() {
+    let picked = chat.provider_pick.get(settings_agent).cloned().unwrap_or_else(|| selected_provider(models, session.model.as_deref().or(default_model)));
+    let multi = providers.len() > 1;
+    if multi {
+        let options = providers.iter().map(|(id, name, list)| {
             let (agent, pid, first) = (settings_agent.to_string(), id.clone(), list.first().map(|m| m.id.clone()));
-            chips = chips.child(option_chip(SharedString::from(format!("provider-{i}")), name.clone(), *id == picked).on_click(cx.listener(move |this, _, _, cx| {
+            (name.clone(), *id == picked, act(move |this, cx| {
                 if let Some(chat) = this.chat.as_mut() { chat.provider_pick.insert(agent.clone(), pid.clone()); }
                 this.set_session_setting(Some(first.clone()), Some(None), cx);
-            })));
-        }
-        rows = rows.child(row("提供商", chips));
+            }))
+        }).collect();
+        let text = providers.iter().find(|p| p.0 == picked).map(|p| p.1.clone()).unwrap_or_default();
+        grid = grid.child(select_field("provider", "提供商", COL, text, open == Some("provider"), archived, options, cx));
     }
-    let default_name = default_model.map(|d| models.iter().find(|m| m.id == d).map(|m| m.name.clone()).unwrap_or_else(|| d.to_string()));
-    let mut model_chips = chips_box().child(option_chip("model-default", match default_name { Some(n) => format!("默认 · {n}"), None => "默认".to_string() }, session.model.is_none())
-        .on_click(cx.listener(|this, _, _, cx| this.set_session_setting(Some(None), Some(None), cx))));
-    let shown: Vec<&ModelOption> = if providers.len() > 1 { providers.iter().find(|p| p.0 == picked).map(|p| p.2.iter().collect()).unwrap_or_default() } else { models.iter().collect() };
-    for (i, model) in shown.iter().enumerate() {
-        let (id, keep) = (model.id.clone(), model.efforts.clone());
-        let (agent, pid) = (settings_agent.to_string(), model.provider_id.clone());
-        let selected = session.model.as_deref() == Some(model.id.as_str());
-        model_chips = model_chips.child(option_chip(SharedString::from(format!("model-{i}")), model.name.clone(), selected).on_click(cx.listener(move |this, _, _, cx| {
+    let default_name = default_model.map(|d| models.iter().find(|m| m.id == d).map(|m| m.name.clone()).unwrap_or_else(|| model_label(d)));
+    let default_text = match default_name { Some(n) => format!("默认 · {n}"), None => "默认".to_string() };
+    let mut options: Vec<(String, bool, SelectAction)> = vec![(default_text.clone(), session.model.is_none(), act(|this, cx| this.set_session_setting(Some(None), Some(None), cx)))];
+    let shown: Vec<&ModelOption> = if multi { providers.iter().find(|p| p.0 == picked).map(|p| p.2.iter().collect()).unwrap_or_default() } else { models.iter().collect() };
+    for model in shown {
+        let (id, keep, agent, pid) = (model.id.clone(), model.efforts.clone(), settings_agent.to_string(), model.provider_id.clone());
+        options.push((model.name.clone(), session.model.as_deref() == Some(model.id.as_str()), act(move |this, cx| {
             if let (Some(chat), Some(p)) = (this.chat.as_mut(), pid.clone()) { chat.provider_pick.insert(agent.clone(), p); }
             // 新模型不支持当前强度就退回默认（网页里重填强度下拉那一步）。
             let keep_effort = this.detail.as_ref().and_then(|d| d.sessions.iter().find(|s| s.agent_id == agent)).and_then(|s| s.reasoning_effort.clone())
@@ -1477,57 +1517,53 @@ fn model_panel(hub: &Hub, chat: &Chat, conv_id: &str, roster: &[String], setting
         })));
     }
     // 存着的模型目录里没有（没连接、或已下线）：照样列出来，标「待验证」。
-    if let Some(id) = session.model.as_ref().filter(|id| !models.iter().any(|m| &m.id == *id)) {
-        model_chips = model_chips.child(option_chip("model-unverified", format!("{id} · 待验证"), true));
-    }
-    rows = rows.child(row("模型", model_chips));
+    let unverified = session.model.as_ref().filter(|id| !models.iter().any(|m| &m.id == *id)).map(|id| format!("{} · 待验证", model_label(id)));
+    if let Some(label) = &unverified { options.push((label.clone(), true, act(|_, _| {}))); }
+    let model_text = unverified.clone().or_else(|| session.model.as_ref().map(|id| models.iter().find(|m| &m.id == id).map(|m| m.name.clone()).unwrap_or_else(|| model_label(id)))).unwrap_or(default_text);
+    grid = grid.child(select_field("model", "模型", if multi { 2. * COL + 12. } else { WIDE }, model_text, open == Some("model"), archived, options, cx));
     // Hermes 每条会话可以各用一个 profile；没选就跟随 Hermes 卡片上的默认。
     if base_agent(settings_agent) == "hermes-win" {
         if let Some(info) = hub.services.hermes_profiles.as_ref() {
             let mut names: Vec<String> = info.options.clone();
             if let Some(p) = session.profile.as_ref().filter(|p| !names.contains(p)) { names.push(p.clone()); }
-            let mut chips = chips_box().child(option_chip("profile-default", match &info.current { Some(c) => format!("默认 · {c}"), None => "默认".to_string() }, session.profile.is_none())
-                .on_click(cx.listener(|this, _, _, cx| this.set_session_profile(None, cx))));
-            for (i, name) in names.into_iter().enumerate() {
-                let selected = session.profile.as_deref() == Some(name.as_str());
-                chips = chips.child(option_chip(SharedString::from(format!("profile-{i}")), name.clone(), selected)
-                    .on_click(cx.listener(move |this, _, _, cx| this.set_session_profile(Some(name.clone()), cx))));
-            }
-            rows = rows.child(row("Hermes profile", chips));
+            let default_profile = match &info.current { Some(c) => format!("默认 · {c}"), None => "默认".to_string() };
+            let mut options: Vec<(String, bool, SelectAction)> = vec![(default_profile.clone(), session.profile.is_none(), act(|this, cx| this.set_session_profile(None, cx)))];
+            for name in names { let n = name.clone(); options.push((name.clone(), session.profile.as_deref() == Some(name.as_str()), act(move |this, cx| this.set_session_profile(Some(n.clone()), cx)))); }
+            let text = session.profile.clone().unwrap_or(default_profile);
+            grid = grid.child(select_field("profile", "Hermes profile", COL, text, open == Some("profile"), archived, options, cx));
         }
     }
-    let effort_options: Vec<String> = if efforts.is_empty() { ALL_EFFORTS.iter().map(|s| s.to_string()).collect() } else { efforts.to_vec() };
-    let mut effort_chips = chips_box().child(option_chip("effort-default", "默认".to_string(), session.reasoning_effort.is_none())
-        .on_click(cx.listener(|this, _, _, cx| this.set_session_setting(None, Some(None), cx))));
-    for (i, value) in effort_options.iter().enumerate() {
-        effort_chips = effort_chips.child(option_chip(SharedString::from(format!("effort-{i}")), effort_label(value).to_string(),
-            session.reasoning_effort.as_deref() == Some(value.as_str()))
-            .on_click({ let value = value.clone(); cx.listener(move |this, _, _, cx| this.set_session_setting(None, Some(Some(value.clone())), cx)) }));
+    let mut effort_options: Vec<String> = if efforts.is_empty() { ALL_EFFORTS.iter().map(|s| s.to_string()).collect() } else { efforts.to_vec() };
+    // 「none」和「off」都叫「关闭思考」：只留第一个，不重复列。
+    let mut seen = HashSet::new();
+    effort_options.retain(|v| seen.insert(effort_label(v).to_string()));
+    let mut options: Vec<(String, bool, SelectAction)> = vec![("默认".to_string(), session.reasoning_effort.is_none(), act(|this, cx| this.set_session_setting(None, Some(None), cx)))];
+    for value in effort_options {
+        let v = value.clone();
+        options.push((effort_label(&value).to_string(), session.reasoning_effort.as_deref().map(effort_label) == Some(effort_label(&value)), act(move |this, cx| this.set_session_setting(None, Some(Some(v.clone())), cx))));
     }
-    rows = rows.child(row("思考强度", effort_chips));
+    let effort_text = session.reasoning_effort.as_deref().map(effort_label).unwrap_or("默认").to_string();
+    grid = grid.child(select_field("effort", "思考强度", COL, effort_text, open == Some("effort"), archived, options, cx));
     let connected = runtime.is_some_and(|r| r.connection == "connected");
+    let connecting = runtime.is_some_and(|r| r.connection == "connecting");
     let busy = data::busy_in(runtime, conv_id);
     let status = if archived { "会话已归档，恢复后才能修改设置" } else if chat.saving() { "正在保存…" } else if busy { "下一条生效 · 当前回复保留原参数" }
         else if connected { "切换即保存 · 下一条消息生效" } else { "切换即保存 · 连接后应用" };
-    let (cid_modal, aid_modal) = (conv_id.to_string(), settings_agent.to_string());
-    div().rounded(px(16.)).px(px(16.)).py(px(14.)).bg(rgba(0xfbfbfffb)).border_1().border_color(rgba(0xffffffeb)).when(archived, |d| d.opacity(0.6))
+    // 底栏：上面一条细线；状态左、「连接并读取模型」「恢复默认」文字钮右。
+    let foot = div().w(px(WIDE)).flex().items_center().gap(px(12.)).pt(px(8.)).border_t_1().border_color(rgba(LINE))
+        .child(div().flex_1().min_w_0().text_size(px(12.)).text_color(rgb(MUTED)).child(status))
+        .when(!connected, |d| {
+            let agent = settings_agent.to_string();
+            d.child(small_button("settings-connect", if connecting { "连接中…" } else { "连接并读取模型" }).text_size(px(12.))
+                .on_click(cx.listener(move |this, _, _, cx| if !connecting { this.connect_member(agent.clone(), cx) })))
+        })
+        .child(small_button("model-reset", "恢复默认").text_size(px(12.)).on_click(cx.listener(|this, _, _, cx| {
+            if let Some(chat) = this.chat.as_mut() { let a = chat.settings_agent.clone(); chat.provider_pick.remove(&a); chat.select_open = None; }
+            this.set_session_setting(Some(None), Some(None), cx)
+        })));
+    div().w(px(680.)).max_w(relative(1.)).rounded(px(16.)).px(px(16.)).pt(px(14.)).pb(px(10.)).bg(rgba(0xfbfbfffb)).border_1().border_color(rgba(0xffffffeb)).when(archived, |d| d.opacity(0.9))
         .shadow(vec![BoxShadow { color: rgba(0x5a60a024).into(), offset: point(px(0.), px(8.)), blur_radius: px(24.), spread_radius: px(0.), inset: false }])
-        .flex().flex_col().gap(px(9.)).child(rows)
-        .child(div().flex().items_center().gap(px(8.))
-            .child(div().text_size(px(11.)).text_color(rgb(FAINT)).child(status)).child(div().flex_1())
-            .child(small_button("model-reset", "恢复默认").on_click(cx.listener(|this, _, _, cx| {
-                if let Some(chat) = this.chat.as_mut() { let a = chat.settings_agent.clone(); chat.provider_pick.remove(&a); }
-                this.set_session_setting(Some(None), Some(None), cx)
-            })))
-            .child(small_button("model-open-modal", "弹窗设置").on_click(cx.listener(move |this, _, window, cx| {
-                if let Some(c) = this.chat.as_mut() { c.model_open = false; }
-                this.open_session_model_modal(cid_modal.clone(), Some(aid_modal.clone()), window, cx);
-            })))
-            .when(!connected, |d| {
-                let agent = settings_agent.to_string();
-                d.child(secondary_button("settings-connect", if runtime.is_some_and(|r| r.connection == "connecting") { "连接中…" } else { "连接并读取模型" }, true).h(px(26.)).px(px(10.))
-                    .on_click(cx.listener(move |this, _, _, cx| this.connect_member(agent.clone(), cx))))
-            }))
+        .flex().flex_col().gap(px(12.)).on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation()).child(grid).child(foot)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1708,7 +1744,7 @@ fn row(e: &Entry, ix: usize, c: &RowCx, cx: &mut App) -> AnyElement {
     let attachments = (!e.attachments.is_empty()).then(|| attachments_block(&e.attachments, &c.thumbs, seq, cx));
     let system = !e.agent && !own && e.author != "user";
     let (pct, cap) = if !direct { if own { (0.72, 680.) } else { (0.86, 820.) } } else if own { (0.78, 720.) } else { (1.0, f32::MAX) };
-    let col = div().flex_1().min_w_0().max_w(px(cap))
+    let col = div().flex_1().min_w_0().when(cap.is_finite() && cap < 10000., |d| d.max_w(px(cap)))
         .child(meta)
         .children(parts)
         .when_some(attachments, |d, a| d.child(a))
@@ -1724,7 +1760,7 @@ fn row(e: &Entry, ix: usize, c: &RowCx, cx: &mut App) -> AnyElement {
     let _ = system;
     let divider = (ix == 0).then(|| div().mb(px(25.)).flex().justify_center().text_size(px(12.)).text_color(rgb(FAINT)).child(date_label(e.at)));
     div().w_full().flex().flex_col().children(divider)
-        .child(div().w_full().mb(px(16.)).flex().when(own, |d| d.justify_end()).child(inner)
+        .child(div().w_full().mb(px(16.)).flex().when(own, |d| d.justify_end().pr(px(12.))).child(inner)
             .on_mouse_down(MouseButton::Right, move |ev, window, cx| {
                 if let Some(t) = target.clone() { let at = ev.position; let _ = hub_menu.update(cx, |this, cx| this.open_message_menu(t, at, window, cx)); }
             }))
@@ -1734,7 +1770,7 @@ fn row(e: &Entry, ix: usize, c: &RowCx, cx: &mut App) -> AnyElement {
 #[cfg(test)]
 mod tests {
     // 不能 use super::*：gpui 的 test 宏会盖掉标准 #[test]。
-    use super::{model_providers, selected_provider, OverlayState, date_label, effort_label, entries, forget_message_id, loose_tools, message_id_for, shows_cli_button, shows_client_button, signature, status_label, too_long, MAX_CHARS};
+    use super::{model_label, model_providers, selected_provider, OverlayState, date_label, effort_label, entries, forget_message_id, loose_tools, message_id_for, shows_cli_button, shows_client_button, signature, status_label, too_long, MAX_CHARS};
     use crate::types::{Conversation, ConversationDetail, Message, RunRecord, RunSnapshot, RuntimeSnapshot};
     use std::collections::HashMap;
 
@@ -1862,6 +1898,12 @@ mod tests {
         assert_eq!(selected_provider(&models, Some("b")), "anthropic-x");
         assert_eq!(selected_provider(&models, Some("没有的")), "open_ai");
         assert_eq!(selected_provider(&[], None), "__default__");
+    }
+
+    #[test]
+    fn dsh_model_json_array_shows_joined_by_slash() {
+        assert_eq!(model_label(r#"["magpie","commandcode/deepseek/deepseek-v4.1-flash"]"#), "magpie / commandcode/deepseek/deepseek-v4.1-flash");
+        assert_eq!(model_label("haiku"), "haiku");
     }
 
     #[test]

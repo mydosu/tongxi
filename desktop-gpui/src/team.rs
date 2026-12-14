@@ -11,7 +11,7 @@ use gpui_kit::{
 use serde_json::json;
 
 use crate::{
-    chat::{member_stack, secondary_button, small_button, title_with_badge, FAINT, MUTED, NATIVE_STEER},
+    chat::{member_stack, title_with_badge, FAINT, MUTED, NATIVE_STEER},
     data::{self, entry_busy, Attachment},
     harness_key, md, prefs,
     snapshot::base_agent,
@@ -158,7 +158,7 @@ impl Hub {
                 let draft = prefs::get(&format!("hub.draft.{}", detail.conversation.id)).unwrap_or_default();
                 self.input.update(cx, |s, cx| {
                     s.set_value(draft, window, cx);
-                    s.set_placeholder("描述目标、讨论方案，或让项目组推进实现…", window, cx);
+                    s.set_placeholder("说说要做什么…", window, cx);
                 });
                 Team { group: detail.conversation.id.clone(), sig: String::new(), items: Rc::new(Vec::new()), sending: false }
             }
@@ -310,6 +310,43 @@ impl Hub {
     }
 }
 
+/// 项目控制栏（main.ts 的 #project-controls，群聊和项目群都有）：项目名（加粗深色）+ 按条件显示的按钮。
+/// 没绑目录：「选择项目目录」「成员与会话」；绑好了只剩「连接项目成员」（紫底），成员都连着就整条收起（.quiet）。
+pub fn project_controls(hub: &Hub, detail: &ConversationDetail, discussion_busy: bool, cx: &mut Context<Hub>) -> Option<Div> {
+    let conversation = &detail.conversation;
+    let group = conversation.id.clone();
+    let project = detail.project.clone();
+    let members: Vec<String> = conversation.members.iter().filter(|a| a.as_str() != "albion-wsl").cloned().collect();
+    let all_connected = !members.is_empty() && members.iter().all(|a| hub.runtimes.get(base_agent(a)).is_some_and(|s| s.connection == "connected"));
+    let connecting = members.iter().any(|a| hub.runtimes.get(base_agent(a)).is_some_and(|s| s.connection == "connecting"));
+    if project.is_some() && all_connected && !connecting { return None; }
+    // 一位成员也能做项目：同一成员多开的会话就是多位成员；至少要有一位 Windows 成员。
+    const WINDOWS: [&str; 6] = ["codex-win", "hermes-win", "dsh-win", "claude-win", "opencode-win", "antigravity-win"];
+    let eligible = conversation.members.iter().any(|a| WINDOWS.contains(&base_agent(a)));
+    let usable = eligible && !discussion_busy && !conversation.archived;
+    let title = match &project { Some(p) => p.name.clone(), None if eligible => "还没绑定项目目录".into(), None => "项目协作至少需要一位 Windows 成员".into() };
+    // .project-entry-actions > .secondary：透明底、12px #59618a、5/11 内边距、悬停淡白。
+    let flat = |id: &'static str, label: &'static str, enabled: bool| div().id(id).px(px(11.)).py(px(5.)).rounded(px(8.)).text_size(px(12.)).text_color(rgb(0x59618a))
+        .when(enabled, |d| d.cursor_pointer().hover(|d| d.bg(rgba(0xffffffd9)))).when(!enabled, |d| d.opacity(0.55)).child(label);
+    let actions = div().flex().items_center().flex_wrap().justify_end().gap(px(4.));
+    let actions = if project.is_some() {
+        let btn = hub.btn;
+        actions.child(div().id("connect-project-members").px(px(11.)).py(px(5.)).rounded(px(8.)).text_size(px(12.)).text_color(white()).bg(btn)
+            .when(!connecting, |d| d.cursor_pointer().hover(|d| d.bg(hsla(btn.h, btn.s, (btn.l - 0.06).max(0.), 1.)))).when(connecting || conversation.archived, |d| d.opacity(0.55))
+            .on_click(cx.listener(move |this, _, _, cx| if !connecting { this.connect_project_members(cx) }))
+            .child(if connecting { "正在连接成员…" } else { "连接项目成员" }))
+    } else {
+        let (group_bind, group_cfg) = (group.clone(), group.clone());
+        actions
+            .child(flat("bind-project", "选择项目目录", usable).on_click(cx.listener(move |this, _, window, cx| if usable { this.open_project_binding(group_bind.clone(), window, cx) })))
+            .child(flat("project-configure", "成员与会话", true).on_click(cx.listener(move |this, _, window, cx| this.open_member_panel(group_cfg.clone(), window, cx))))
+    };
+    let tip = project.as_ref().map(|p| format!("项目目录：{}", p.root.trim_start_matches(r"\\?\")));
+    Some(div().flex().items_center().justify_between().gap(px(14.)).pl(px(16.)).pr(px(8.)).py(px(8.)).mb(px(2.)).rounded(px(12.))
+        .child(div().id("project-title").min_w_0().truncate().text_size(px(13.)).font_weight(FontWeight::SEMIBOLD).text_color(rgba(INK)).when_some(tip, |d, t| d.tooltip(ui::hover_tip(t))).child(title))
+        .child(actions))
+}
+
 // ---------------- 页面 ----------------
 
 /// 团队对话页。
@@ -319,7 +356,6 @@ pub fn page(hub: &mut Hub, narrow: bool, window: &mut Window, cx: &mut Context<H
     let Some(team) = hub.team.clone().filter(|t| t.group == detail.conversation.id) else { return div() };
     let conversation = detail.conversation.clone();
     let group = conversation.id.clone();
-    let project = detail.project.clone();
     let roster: Vec<String> = conversation.members.clone();
     let leader = hub.leader.clone();
     let project_chats = detail.project_agent_chats.clone();
@@ -351,26 +387,7 @@ pub fn page(hub: &mut Hub, narrow: bool, window: &mut Window, cx: &mut Context<H
         .on_click(cx.listener(move |this, _, window, cx| this.open_conversation_menu(group_more.clone(), window, cx)));
     let header = page_header(narrow, heading, div().flex().items_center().gap(px(8.)).child(stack).child(more));
 
-    // 项目控制栏（.project-controls）：绑好且成员都连着就整条收起（.quiet）。
-    let quiet = project.is_some() && all_connected;
-    let controls = (!quiet).then(|| {
-        let actions = div().flex().items_center().gap(px(2.));
-        let actions = if project.is_some() {
-            actions.when(!all_connected, |d| d.child(small_button("connect-project-members", if any_connecting { "正在连接成员…" } else { "连接项目成员" })
-                .when(any_connecting, |d| d.opacity(0.55))
-                .on_click(cx.listener(move |this, _, _, cx| if !any_connecting { this.connect_project_members(cx) }))))
-        } else {
-            let group_bind = group.clone();
-            let group_cfg = group.clone();
-            actions
-                .child(small_button("bind-project", "选择项目目录").on_click(cx.listener(move |this, _, window, cx| this.open_project_binding(group_bind.clone(), window, cx))))
-                .child(small_button("project-configure", "成员与会话").on_click(cx.listener(move |this, _, window, cx| this.open_member_panel(group_cfg.clone(), window, cx))))
-        };
-        let title = project.as_ref().map(|p| p.name.clone()).unwrap_or_else(|| "还没绑定项目目录".into());
-        div().flex().items_center().justify_between().gap(px(14.)).pl(px(6.)).pr(px(4.)).py(px(4.)).mb(px(2.))
-            .rounded(px(12.)).text_size(px(11.)).text_color(rgb(0x596371))
-            .child(div().min_w_0().truncate().child(title)).child(actions)
-    });
+    let controls = project_controls(hub, &detail, false, cx);
 
     // 头像与名字：成员、自己、记录里出现过的发送者。
     let mut faces: HashMap<String, Rc<Face>> = HashMap::new();
@@ -392,10 +409,9 @@ pub fn page(hub: &mut Hub, narrow: bool, window: &mut Window, cx: &mut Context<H
     let brain = project_chats.iter().find(|c| c.agent_id.ends_with("-brain")).cloned();
     let brain_cancelling = brain.as_ref().is_some_and(|b| data::runs_in(hub.runtimes.get(base_agent(&b.agent_id)), &b.conversation_id).iter().any(|r| r.record.status == "cancelling"));
     let can_send = !members.is_empty() && !team.sending && !conversation.archived && !brain_cancelling;
-    let send = primary_button("team-send", hub.btn, if team.sending { "发送中…" } else { "发送给项目组" }, !can_send)
-        .on_click(cx.listener(|this, _, window, cx| this.send_team(window, cx)))
-        .child(icon("arrow", 15., white()));
-    let save = secondary_button("team-save", "保存草稿", !conversation.archived)
+    let send = primary_button("team-send", hub.btn, if team.sending { "发送中…" } else { "发送" }, !can_send)
+        .on_click(cx.listener(|this, _, window, cx| this.send_team(window, cx)));
+    let save = crate::chat::flat_button("team-save", "保存草稿", !conversation.archived)
         .on_click(cx.listener(|this, _, window, cx| this.save_team_draft(window, cx)));
     // 附件：项目群自己的那份（发送时会被拦下，提示去 Leader 会话里发）。
     let tray = crate::attachments::composer_tray(hub, &group, &hub.thumbs, cx);
