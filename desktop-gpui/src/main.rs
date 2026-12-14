@@ -450,6 +450,8 @@ pub struct Hub {
     autoscroll: bool,
     switch_test: bool,
     auto: Option<Auto>,
+    pub focus_handle: FocusHandle,
+    pub search_box_pressed: bool,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -458,6 +460,8 @@ impl Hub {
         let scroller = cx.new(|cx| MessageScrollerState::new(0, cx));
         let input = cx.new(|cx| TextareaState::new(window, cx).submit_on_enter(true));
         let search = cx.new(|cx| InputState::new(window, cx).placeholder("搜索会话或消息"));
+        let focus_handle = cx.focus_handle();
+        window.focus(&focus_handle, cx);
         let thumbs = cx.new(|_| Thumbs(Default::default()));
         let subscriptions = vec![
             cx.observe(&thumbs, |_, _, cx| cx.notify()),
@@ -516,7 +520,7 @@ impl Hub {
             composer_height,
             picture: None, mode: Mode::Cover, veil: backdrop::veil_at(50.), backdrop: None, backdrop_version: 0, backdrop_seq: 0, backdrop_pending: None,
             started, first_frame: false, switching: None, open_arg: args.open.clone(), scroll_to: args.scroll_to, autoscroll: args.autoscroll, switch_test: args.switch_test,
-            auto: None, _subscriptions: subscriptions,
+            auto: None, focus_handle, search_box_pressed: false, _subscriptions: subscriptions,
         };
         hub.listen_events(cx);
         hub.load_theme(args.veil, cx);
@@ -937,6 +941,7 @@ impl Hub {
 
     /// main.ts 的 selectConversation：取详情、并发世代校验、不强展子栏（G-033）、切会话滚入侧栏视野（G-036）与「会话不存在」兜底（G-004）。
     pub fn select_conversation(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
+        self.blur_search_if_focused(window, cx);
         if self.member_panel.open && self.member_panel.conversation_id != id {
             self.close_member_panel(cx);
         }
@@ -1001,6 +1006,7 @@ impl Hub {
 
     /// main.ts 的 selectProjectModule：团队对话 / 协作问答 / Leader 任务 / 某个成员会话。
     pub fn select_module(&mut self, group: String, module: String, window: &mut Window, cx: &mut Context<Self>) {
+        self.blur_search_if_focused(window, cx);
         prefs::set(&format!("hub.project-module.{group}"), &module);
         if self.selected.as_deref() != Some(&group) || self.screen != Screen::Chat { return self.select_conversation(group, window, cx); }
         self.switching = Some(Instant::now());
@@ -1403,6 +1409,7 @@ impl Render for Hub {
         self.motion.view.trigger(&view_key, now);
 
         let bg = self.ensure_backdrop(window, cx);
+        ui::set_modal_backdrop(Some(bg.clone()));
         if !self.first_frame {
             self.first_frame = true;
             let started = self.started;
@@ -1506,11 +1513,18 @@ impl Render for Hub {
 
         div()
             .id("hub-root")
+            .track_focus(&self.focus_handle)
             .size_full()
             .relative()
             .font_family(SANS)
             .text_size(px(14.))
             .text_color(rgba(INK))
+            .on_mouse_down(MouseButton::Left, cx.listener(|this, _, window, cx| {
+                if std::mem::take(&mut this.search_box_pressed) {
+                    return;
+                }
+                this.blur_search_if_focused(window, cx);
+            }))
             .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| this.handle_global_key_down(ev, window, cx)))
             .child(img(bg).absolute().top_0().left_0().w(vp.width).h(vp.height).object_fit(ObjectFit::Fill))
             .child(
@@ -1686,6 +1700,7 @@ impl Hub {
                     self.close_dialog(cx);
                     self.motion.close_overlay("dialog-modal");
                 }
+                self.blur_search_if_focused(window, cx);
                 cx.stop_propagation();
                 cx.notify();
             }
@@ -1702,7 +1717,19 @@ impl Hub {
                 }
                 cx.stop_propagation();
             }
-            EscAction::None => {}
+            EscAction::None => {
+                if self.search.focus_handle(cx).is_focused(window) {
+                    window.focus(&self.focus_handle, cx);
+                    cx.stop_propagation();
+                    cx.notify();
+                }
+            }
+        }
+    }
+
+    pub fn blur_search_if_focused(&self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.search.focus_handle(cx).is_focused(window) {
+            window.focus(&self.focus_handle, cx);
         }
     }
 
@@ -1776,6 +1803,7 @@ impl Hub {
     /// 切入服务页时统一刷新数据（供 `sidebar.rs` F-1 与其他入口调用，G-004）。
     #[allow(dead_code)]
     pub fn enter_services(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.blur_search_if_focused(window, cx);
         self.screen = Screen::Services;
         self.refresh_services_data(window, cx);
         cx.notify();

@@ -346,6 +346,15 @@ impl Hub {
                         d.opacity(0.45)
                             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     })
+                    .when(booted, |d| {
+                        d.on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _, window, cx| {
+                                this.search_box_pressed = true;
+                                this.search.update(cx, |s, cx| s.focus(window, cx));
+                            }),
+                        )
+                    })
                     .child(icon("search", 15., rgb(0x828891)))
                     .child(
                         div()
@@ -802,13 +811,16 @@ impl Hub {
                 .first()
                 .map(|m| {
                     let f = self.agent_face(m);
-                    ui::face(&f, 35., 11., 1.5)
+                    let badge = self.seat_number(m);
+                    ui::face_with_badge(&f, 35., 11., 1.5, badge.as_deref(), self.btn)
                 })
                 .unwrap_or_else(|| div().into_any_element())
         } else if c.members.len() >= 2 {
-            // 没自定头像的群：前两位成员的头像叠在一起（ui::paired_group_face，G-031）。
-            let (a, b) = (self.agent_face(&c.members[0]), self.agent_face(&c.members[1]));
-            ui::paired_group_face(&a, &b, 35.)
+            // 没自定头像的群：前两位成员的头像叠在一起（ui::paired_group_face_with_badges，G-031/R2-2）。
+            let (m0, m1) = (&c.members[0], &c.members[1]);
+            let (a, b) = (self.agent_face(m0), self.agent_face(m1));
+            let (badge_a, badge_b) = (self.seat_number(m0), self.seat_number(m1));
+            ui::paired_group_face_with_badges(&a, &b, 35., badge_a.as_deref(), badge_b.as_deref(), self.btn)
         } else {
             div()
                 .size(px(35.))

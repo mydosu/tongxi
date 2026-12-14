@@ -287,6 +287,7 @@ pub struct ThemePickerState {
     pub card_focus: HashMap<String, FocusHandle>,
     pub modal_guard: ui::ModalBackdropGuard,
     pub viewport_width: Option<f32>,
+    pub viewport_height: Option<f32>,
     pub dragging_veil: bool,
     pub dragging_focus: bool,
     pub last_light: f32,
@@ -816,34 +817,20 @@ impl Hub {
                 .theme_picker
                 .card_focus_handle(&format!("builtin:{}", theme.id), cx);
             let thumb_el = if theme.plain {
-                // 素净卡片双径向柔和渐变底色（G-069）
+                // 素净卡片双径向柔和渐变底色（theme.css `.theme-thumb.plain`，R2-4）
+                static PLAIN_THUMB: std::sync::OnceLock<Arc<RenderImage>> = std::sync::OnceLock::new();
+                let src: ImageSource = Arc::clone(
+                    PLAIN_THUMB.get_or_init(|| ui::render_image(backdrop::plain_thumb_image(180, 120))),
+                )
+                .into();
                 div()
-                    .relative()
                     .w_full()
                     .h(px(thumb_h))
                     .rounded(px(8.))
                     .overflow_hidden()
-                    .bg(rgba(0xf4f2fbff))
                     .border_1()
                     .border_color(rgba(0xdcd2f699))
-                    .child(
-                        div()
-                            .absolute()
-                            .top(px(-20.))
-                            .left(px(-14.))
-                            .size(px(84.))
-                            .rounded_full()
-                            .bg(rgba(0xd8cef699)),
-                    )
-                    .child(
-                        div()
-                            .absolute()
-                            .bottom(px(-24.))
-                            .right(px(-14.))
-                            .size(px(90.))
-                            .rounded_full()
-                            .bg(rgba(0xc0dcf799)),
-                    )
+                    .child(img(src).size_full().object_fit(ObjectFit::Fill))
                     .into_any_element()
             } else if let Some(src) = thumb {
                 div()
@@ -873,12 +860,13 @@ impl Hub {
                     .gap(px(6.))
                     .p(px(6.))
                     .rounded(px(12.))
+                    .border(px(1.5))
+                    .border_color(if selected { btn } else { transparent_black() })
                     .bg(if selected {
-                        btn.opacity(0.14)
+                        rgba(0xffffffeb)
                     } else {
-                        rgba(0x00000000).into()
+                        rgba(0x00000000)
                     })
-                    .when(selected, |d| d.shadow(vec![ui::ring(btn, 1.5)]))
                     .cursor_pointer()
                     .when(!selected, |d| d.hover(|d| d.bg(rgba(0xffffff80))))
                     .on_key_down(cx.listener(move |this, ev: &KeyDownEvent, _, cx| {
@@ -964,12 +952,13 @@ impl Hub {
                     .gap(px(6.))
                     .p(px(6.))
                     .rounded(px(12.))
+                    .border(px(1.5))
+                    .border_color(if selected { btn } else { transparent_black() })
                     .bg(if selected {
-                        btn.opacity(0.14)
+                        rgba(0xffffffeb)
                     } else {
-                        rgba(0x00000000).into()
+                        rgba(0x00000000)
                     })
-                    .when(selected, |d| d.shadow(vec![ui::ring(btn, 1.5)]))
                     .cursor_pointer()
                     .when(!selected, |d| d.hover(|d| d.bg(rgba(0xffffff80))))
                     .on_key_down(cx.listener(move |this, ev: &KeyDownEvent, _, cx| {
@@ -1215,14 +1204,25 @@ impl Hub {
             );
         }
 
-        div()
+        let vh = self.theme_picker.viewport_height.unwrap_or(720.0);
+        let ratio = if focus_row.is_some() { 0.45 } else { 0.50 };
+        let grid_max_h = (vh * ratio).clamp(200.0, 380.0);
+        let inner = div()
             .flex()
             .flex_col()
-            .child(div().flex().flex_col().gap(px(10.)).children(rows))
+            .min_h_0()
+            .child(
+                div()
+                    .id("theme-grid-scroll")
+                    .max_h(px(grid_max_h))
+                    .overflow_y_scroll()
+                    .pr(px(10.))
+                    .child(div().flex().flex_col().gap(px(10.)).children(rows)),
+            )
             .child(veil_row)
             .children(focus_row)
-            .child(accent_row)
-            .into_any_element()
+            .child(accent_row);
+        self.motion.apply_modal_in("theme-modal", inner).into_any_element()
     }
 
     pub fn render_theme_modal(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
@@ -1232,12 +1232,7 @@ impl Hub {
         self.motion.open_overlay("theme-modal", crate::motion::OverlayKind::Modal);
         let frame = self.motion.overlay_frame("theme-modal");
         let guard = self.theme_picker.modal_guard.clone();
-        let body_scroll = div()
-            .id("theme-modal-scroll")
-            .max_h(px(520.))
-            .overflow_y_scroll()
-            .child(self.theme_picker_body(cx))
-            .into_any_element();
+        let body = self.theme_picker_body(cx);
         let view_for_measure = cx.entity().clone();
         let shell = ui::modal_shell(
             "theme-modal",
@@ -1246,7 +1241,7 @@ impl Hub {
             "点一下立即生效。导入的图片只保存在这台设备上，竖图默认当立绘、横图铺满，可以在卡片上切换。",
             frame.backdrop_alpha,
             guard,
-            body_scroll,
+            body,
             cx.listener(|this, _, _, cx| {
                 this.theme_picker.modal_open = false;
                 this.finish_slider_drag(cx);
@@ -1277,9 +1272,13 @@ impl Hub {
             canvas(
                 move |bounds, _, cx| {
                     let w = f32::from(bounds.size.width);
+                    let h = f32::from(bounds.size.height);
                     let _ = view_for_measure.update(cx, |this, _| {
                         if this.theme_picker.viewport_width != Some(w) {
                             this.theme_picker.viewport_width = Some(w);
+                        }
+                        if this.theme_picker.viewport_height != Some(h) {
+                            this.theme_picker.viewport_height = Some(h);
                         }
                     });
                 },
@@ -1288,7 +1287,7 @@ impl Hub {
             .absolute()
             .inset_0()
         });
-        Some(self.motion.apply_modal_in("theme-modal", shell).into_any_element())
+        Some(shell.into_any_element())
     }
 }
 

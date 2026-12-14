@@ -1,7 +1,12 @@
 //! 几页共用的小件：线框图标、头像、颜色 token、图片解码、悬停提示、复选框、弹窗壳、浮层下拉、输入框高度与称呼替换。
 //! 数值取自 Chromium 里跑真实 CSS 的计算样式（tools/gen_ref.py）与 src/theme.css。
 
-use std::{borrow::Cow, cell::Cell, rc::Rc, sync::Arc};
+use std::{
+    borrow::Cow,
+    cell::{Cell, RefCell},
+    rc::Rc,
+    sync::Arc,
+};
 
 use gpui_kit::{prelude::FluentBuilder as _, *};
 
@@ -359,14 +364,26 @@ pub fn face_with_badge(
 /// 未自定头像的群聊双成员叠放头像（`.avatar.group-avatar.paired`，theme.css:868-871，G-031）。
 #[allow(dead_code)]
 pub fn paired_group_face(a: &Face, b: &Face, size: f32) -> AnyElement {
+    paired_group_face_with_badges(a, b, size, None, None, white())
+}
+
+/// 带可选右下角工位角标的群聊双成员叠放头像（R2-2）。
+pub fn paired_group_face_with_badges(
+    a: &Face,
+    b: &Face,
+    size: f32,
+    badge_a: Option<&str>,
+    badge_b: Option<&str>,
+    btn: Hsla,
+) -> AnyElement {
     let sub = (size * 0.66).round();
     let rad = (sub * 0.35).round();
     div()
         .relative()
         .size(px(size))
         .flex_none()
-        .child(div().absolute().top_0().left_0().child(face(a, sub, rad, 1.5)))
-        .child(div().absolute().bottom_0().right_0().child(face(b, sub, rad, 1.5)))
+        .child(div().absolute().top_0().left_0().child(face_with_badge(a, sub, rad, 1.5, badge_a, btn)))
+        .child(div().absolute().bottom_0().right_0().child(face_with_badge(b, sub, rad, 1.5, badge_b, btn)))
         .into_any_element()
 }
 
@@ -521,6 +538,19 @@ impl ModalBackdropGuard {
     }
 }
 
+thread_local! {
+    static MODAL_BACKDROP: RefCell<Option<Arc<RenderImage>>> = const { RefCell::new(None) };
+}
+
+/// 登记本帧已合成缓存的整窗磨砂底图，供 `modal_shell` 在所有弹窗下方统一铺开（R2-1）。
+pub fn set_modal_backdrop(bg: Option<Arc<RenderImage>>) {
+    MODAL_BACKDROP.with(|cell| *cell.borrow_mut() = bg);
+}
+
+fn modal_backdrop() -> Option<Arc<RenderImage>> {
+    MODAL_BACKDROP.with(|cell| cell.borrow().clone())
+}
+
 /// 统一模态弹窗壳（theme.css:245-258, 1035，G-028 / G-067）：
 /// - 细线 `LINE` 边框 + 柔和阴影 `0 8 28 rgba(0x50568c12)`；
 /// - 标题 20px MEDIUM、副标题 12.5px、右上角 SVG `close` 图标按钮带悬停态；
@@ -544,13 +574,15 @@ pub fn modal_shell(
     let guard_click = guard.clone();
     let guard_inner = guard;
     let subtitle_str: SharedString = subtitle.into();
+    let alpha = backdrop_alpha.clamp(0.0, 1.0);
+    let bg_img = modal_backdrop();
 
     div()
         .id(id)
         .absolute()
         .inset_0()
         .occlude()
-        .bg(rgba(0x282d4600).opacity((0.26 * backdrop_alpha).clamp(0.0, 1.0)))
+        .when(bg_img.is_none(), |d| d.bg(rgba(0x403e64ff).opacity(0.20 * alpha)))
         .flex()
         .items_center()
         .justify_center()
@@ -560,6 +592,22 @@ pub fn modal_shell(
             if guard_click.take_if_down() {
                 close_bg_cb(ev, window, cx);
             }
+        })
+        .when_some(bg_img.filter(|_| alpha > 0.001), |d, bg| {
+            d.child(
+                div()
+                    .absolute()
+                    .inset_0()
+                    .opacity(alpha)
+                    .child(
+                        div()
+                            .absolute()
+                            .inset_0()
+                            .opacity(0.86)
+                            .child(img(bg).size_full().object_fit(ObjectFit::Fill)),
+                    )
+                    .child(div().absolute().inset_0().bg(rgba(0x403e64ff).opacity(0.20))),
+            )
         })
         .child(
             div()
@@ -777,5 +825,15 @@ mod tests {
         assert!(multi > 120.0 && multi <= 200.0);
         let dragged = estimate_textarea_height("a", 600.0, 24.5, 28.5, 200.0, Some(160.0));
         assert!((dragged - 160.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn modal_backdrop_store_roundtrips() {
+        assert!(super::modal_backdrop().is_none());
+        let img = super::render_image(image::RgbaImage::from_pixel(4, 4, image::Rgba([255, 255, 255, 255])));
+        super::set_modal_backdrop(Some(img));
+        assert!(super::modal_backdrop().is_some());
+        super::set_modal_backdrop(None);
+        assert!(super::modal_backdrop().is_none());
     }
 }
