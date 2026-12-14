@@ -81,6 +81,39 @@ pub fn compute_reordered_ids(
     (result != all_ids).then_some(result)
 }
 
+/// `.project-expand svg`（styles.css:103）：16 视图里的 M6 3.5 → 10.5 8 → 6 12.5、描边 1.7、圆头。
+/// 直接按 px 画（描边 1.5px ≈ 1.7 × 14/16），`rotated` 时绕中心转 90°（展开态箭头朝下）。
+/// 走 canvas 而不是 ui::icon 是因为图标资源统一 24 视图、描边 1.6，缩到 14px 只剩 0.93px，比 Tauri 细一截。
+fn chevron_icon(size: f32, rotated: bool, color: impl Into<Hsla>) -> AnyElement {
+    let color: Hsla = color.into();
+    canvas(
+        |_, _, _| (),
+        move |bounds, _, window, _| {
+            let s = f32::from(bounds.size.width) / 16.0;
+            let ox = f32::from(bounds.origin.x);
+            let oy = f32::from(bounds.origin.y);
+            let (cx, cy) = (ox + 8.0 * s, oy + 8.0 * s);
+            let (sin, cos) = if rotated { (1.0_f32, 0.0_f32) } else { (0.0, 1.0) };
+            let mut pb = PathBuilder::stroke(px(1.5));
+            for (i, (x, y)) in [(6.0_f32, 3.5_f32), (10.5, 8.0), (6.0, 12.5)].into_iter().enumerate() {
+                let (dx, dy) = (x * s - 8.0 * s, y * s - 8.0 * s);
+                let p = point(px(cx + dx * cos - dy * sin), px(cy + dx * sin + dy * cos));
+                if i == 0 {
+                    pb.move_to(p);
+                } else {
+                    pb.line_to(p);
+                }
+            }
+            if let Ok(path) = pb.build() {
+                window.paint_path(path, color);
+            }
+        },
+    )
+    .size(px(size))
+    .flex_none()
+    .into_any_element()
+}
+
 impl Hub {
     pub fn sidebar(&mut self, width: f32, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let query = self.search.read(cx).value().to_lowercase();
@@ -171,7 +204,9 @@ impl Hub {
             .map(|u| SharedString::from(format!("发现新版本 v{}，点击查看并更新", u.version)))
             .unwrap_or_else(|| SharedString::from("检查更新"));
         let search_focused = booted && self.search.focus_handle(cx).is_focused(window);
-        let notice_bg = inquiries::mix_btn_white(self.btn, 14.0, 0.45);
+        // theme.css:1122 是 color-mix(in srgb, var(--btn) 14%, rgb(255 255 255 / .45))；
+        // mix_btn_white 收的是比例（内部 clamp 0..1），传 14.0 会被夹成 100% → 实心紫底，正是 v4 审图 01 看到的那个。
+        let notice_bg = inquiries::mix_btn_white(self.btn, 0.14, 0.45);
         let sidebar_scroll_for_move = self.sidebar_scroll.clone();
         let visible_ids_for_up = visible_ids;
 
@@ -542,40 +577,6 @@ impl Hub {
                             .children(items),
                     ),
             )
-            // 底部全局待回答提问提醒（#question-notice，G-001）
-            .when(!self.pending_questions.is_empty(), |d| {
-                let first = self.pending_questions[0].clone();
-                let count = self.pending_questions.len();
-                let who = self.member_name(&first.agent_id);
-                let label = format!("{who} 等待回答 · {count}");
-                let gid = first.group_id.clone();
-                let agent = first.agent_id.clone();
-                let cid = first.conversation_id.clone();
-                d.child(
-                    div()
-                        .id("question-notice")
-                        .mx(px(4.))
-                        .my(px(8.))
-                        .px(px(14.))
-                        .py(px(10.))
-                        .rounded(px(12.))
-                        .bg(notice_bg)
-                        .text_size(px(12.))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(rgb(0x4b5373))
-                        .cursor_pointer()
-                        .hover(|d| d.bg(self.btn.opacity(0.22)))
-                        .tooltip(ui::hover_tip("跳转到等待回答的会话"))
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            if let Some(g) = gid.clone() {
-                                this.select_module(g, agent.clone(), window, cx);
-                            } else {
-                                this.select_conversation(cid.clone(), window, cx);
-                            }
-                        }))
-                        .child(label),
-                )
-            })
             // 底部：成员与服务（数字是已连接的成员数）、主题背景。
             .child(
                 div()
@@ -646,6 +647,40 @@ impl Hub {
                             .child(icon("palette", 19., rgb(0x6c6aa8))),
                     ),
             )
+            // 「XX 等待回答 · N」（#question-notice）：main.ts:1948 把它 append 在 .sidebar 末尾，所以位置在「成员与服务」这一行下面。
+            // 样式照 theme.css:1122（html:not([data-hud]) .question-notice）：无边框、12px 圆角、12px 字、--ink-2 字色、
+            // --btn 14% + 白 45% 的淡紫底；padding/margin 取 styles.css:442 的 11px 16px / 8px 16px（侧栏自身还有 12px 内边距）。
+            .when(!self.pending_questions.is_empty(), |d| {
+                let first = self.pending_questions[0].clone();
+                let count = self.pending_questions.len();
+                let who = self.member_name(&first.agent_id);
+                let label = format!("{who} 等待回答 · {count}");
+                let gid = first.group_id.clone();
+                let agent = first.agent_id.clone();
+                let cid = first.conversation_id.clone();
+                d.child(
+                    div()
+                        .id("question-notice")
+                        .mx(px(16.))
+                        .my(px(8.))
+                        .px(px(16.))
+                        .py(px(11.))
+                        .rounded(px(12.))
+                        .bg(notice_bg)
+                        .text_size(px(12.))
+                        .text_color(rgb(0x4b5373))
+                        .cursor_pointer()
+                        .tooltip(ui::hover_tip("跳转到等待回答的会话"))
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            if let Some(g) = gid.clone() {
+                                this.select_module(g, agent.clone(), window, cx);
+                            } else {
+                                this.select_conversation(cid.clone(), window, cx);
+                            }
+                        }))
+                        .child(label),
+                )
+            })
     }
 
     fn finish_drag_reorder(
@@ -1079,7 +1114,9 @@ impl Hub {
                         }),
                 )
             })
-            // 项目群右侧展开钮：收起态 group_hover 整行显示，展开时淡紫圆底、箭头朝下（G-033）。
+            // 项目群右侧展开钮：.project-expand（styles.css:102-104 + theme.css:667-671）。
+            // 24×24 圆、14px 箭头（16 视图的 M6 3.5→10.5 8→6 12.5，描边 1.7 缩到 14px 合 1.5px）；
+            // 收起态平时不占地方、悬停整行才浮出；悬停是白 90% 圆底 + 淡紫 1px 内描边 + 2px/8px 投影；展开态淡紫 14% 圆底、箭头转 90°。
             .when(!rooms.is_empty(), |d| {
                 d.child(
                     div()
@@ -1099,16 +1136,24 @@ impl Hub {
                             "展开项目子栏"
                         }))
                         .when(expanded, |d| {
-                            d.bg(rgba(0xa598d824)).child(
-                                icon("chevron", 14., rgba(ACCENT2))
-                                    .with_transformation(Transformation::rotate(percentage(0.25))),
-                            )
+                            d.bg(rgba(0xa598d824)).child(chevron_icon(14., true, rgba(ACCENT2)))
                         })
                         .when(!expanded, |d| {
                             d.opacity(0.)
                                 .group_hover(row_group, |d| d.opacity(1.))
-                                .hover(|d| d.bg(rgba(0xffffffe6)))
-                                .child(icon("chevron", 14., rgba(ACCENT2)))
+                                .hover(|d| {
+                                    d.bg(rgba(0xffffffe6))
+                                        .border_1()
+                                        .border_color(rgba(0xa598d847))
+                                        .shadow(vec![BoxShadow {
+                                            color: rgba(0x6260a829).into(),
+                                            offset: point(px(0.), px(2.)),
+                                            blur_radius: px(8.),
+                                            spread_radius: px(0.),
+                                            inset: false,
+                                        }])
+                                })
+                                .child(chevron_icon(14., false, rgba(ACCENT2)))
                         })
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                         .on_click(cx.listener(move |this, _, _, cx| {
@@ -1321,6 +1366,19 @@ impl Hub {
 #[cfg(test)]
 mod tests {
     use super::compute_reordered_ids;
+
+    /// #question-notice 的底色是「--btn 14% + 白 45%」的淡紫；mix_btn_white 收比例不收百分数，
+    /// 传 14.0 会被 clamp 成 100%（实心紫底），v4 审图 01 就是这个。这里把调用参数钉住。
+    #[test]
+    fn question_notice_bg_is_translucent_lavender() {
+        let btn: gpui_kit::Hsla = gpui_kit::rgba(0x8b80c4ff).into();
+        let mix = |pct: f32| -> gpui_kit::Rgba { crate::inquiries::mix_btn_white(btn, pct, 0.45).into() };
+        let bg = mix(0.14);
+        assert!((bg.a - 0.527).abs() < 0.01, "alpha {}", bg.a);
+        assert!(bg.r > 0.8, "r {}", bg.r);
+        // 传百分数会被 clamp 成实心
+        assert_eq!(mix(14.0).a, 1.0);
+    }
 
     fn vecs(xs: &[&str]) -> Vec<String> {
         xs.iter().map(|s| s.to_string()).collect()

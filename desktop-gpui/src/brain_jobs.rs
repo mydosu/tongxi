@@ -23,11 +23,13 @@ use crate::{
     text::{Kind as TextKind, Paragraph, Span},
     transport::invoke,
     types::{BrainJob, BrainOverview, BrainWatch, JobUsage, LedgerRow, PlanDoc, ProjectRequest, UsageSum},
-    ui::{self, header_button, page_header, text_button, title_block, ACCENT2, INK},
+    ui::{self, header_button, page_header, text_button, ACCENT2, INK},
     Hub, Screen,
 };
 
 const RECENT: usize = 8;
+/// .brain-job-text 的 max-height（styles.css:578，与 Tauri 一致）。
+const TEXT_BOX_MAX_H: f32 = 420.0;
 const OPEN_BLOCKS_KEY: &str = "hub.brain-blocks";
 
 pub struct BrainJobsState {
@@ -613,17 +615,27 @@ impl Hub {
             .entry(scroll_key.to_string())
             .or_insert_with(ScrollHandle::new)
             .clone();
+        // .brain-job-text（styles.css:578）：padding 11px 14px、圆角 10px、max-height 420px、超出在框内滚动。
+        // 外层管圆角 / 底色 / 裁边，滚动交给内层：v4 审图 9 里正文直接排到了框外面，只挂 max_h + overflow_y_scroll 不够稳。
         div()
             .id(SharedString::from(format!("brain-job-text-{scroll_key}")))
             .when(mt_6, |d| d.mt(px(6.)))
-            .px(px(14.))
-            .py(px(11.))
+            .flex_none()
             .rounded(px(10.))
             .bg(rgba(0xf6f5fccc))
-            .max_h(px(420.))
-            .overflow_y_scroll()
-            .track_scroll(&handle)
-            .child(body)
+            .max_h(px(TEXT_BOX_MAX_H))
+            .overflow_hidden()
+            .child(
+                div()
+                    .id(SharedString::from(format!("brain-job-text-scroll-{scroll_key}")))
+                    .flex_none()
+                    .max_h(px(TEXT_BOX_MAX_H))
+                    .overflow_y_scroll()
+                    .track_scroll(&handle)
+                    .px(px(14.))
+                    .py(px(11.))
+                    .child(body),
+            )
     }
 
     pub fn armed_remove_button(
@@ -704,12 +716,32 @@ impl Hub {
                 .on_click(cx.listener(move |this, _, window, cx| this.select_module(group_c.clone(), seat.clone(), window, cx)))
         });
 
+        // .chat-header h1 / p（theme.css:114-121、styles.css:145-146）：标题 17px 单行省略，副标题 12px、换行不截断。
+        // ui::title_block 把副标题也 truncate 成单行省略（v4 审图 10），这里自己排一遍，副标题按可用宽度换行。
+        let heading = div()
+            .flex()
+            .flex_col()
+            .min_w_0()
+            .child(
+                div()
+                    .text_size(px(17.))
+                    .line_height(px(25.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(rgba(INK))
+                    .truncate()
+                    .child(format!("{}任务", ld(&leader, false, true))),
+            )
+            .child(
+                div()
+                    .mt(px(4.))
+                    .text_size(px(12.))
+                    .line_height(px(17.))
+                    .text_color(rgb(0x666d8c))
+                    .child(format!("{project} · {}的计划与分配给成员的任务", ld(&leader, false, true))),
+            );
         let header = page_header(
             narrow,
-            title_block(
-                format!("{}任务", ld(&leader, false, true)),
-                format!("{project} · {}的计划与分配给成员的任务", ld(&leader, false, true)),
-            ),
+            heading,
             div()
                 .flex()
                 .gap(px(8.))
