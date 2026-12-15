@@ -1060,6 +1060,62 @@ fn flatten_edge_points(edge: &RoutedEdge, ox: f32, oy: f32, scale: f32) -> Vec<(
     pts
 }
 
+/// 把折线按 `(dash, gap, phase)` 切成流动虚线段。
+/// 直接按整数周期索引 `[k * cycle + shift, k * cycle + shift + dash]` 与每条子段求交，
+/// 彻底避免 `f32` 边界舍入导致 `phase_pos == dash - 1 ULP`、`local + step == local` 的死循环爆内存。
+fn flowing_edge_dashes(
+    pts: &[(f32, f32)],
+    dash: f32,
+    gap: f32,
+    phase: f32,
+) -> Vec<((f32, f32), (f32, f32))> {
+    if pts.len() < 2 || !dash.is_finite() || !gap.is_finite() || !phase.is_finite() {
+        return Vec::new();
+    }
+    let dash = (dash as f64).max(0.5);
+    let gap = (gap as f64).max(0.5);
+    let cycle = (dash + gap).max(2.0);
+    let shift = (phase as f64).rem_euclid(cycle);
+
+    const MAX_DASHES_PER_SEG: i64 = 100_000;
+    let mut out = Vec::new();
+    let mut dist = 0.0f64;
+    for pair in pts.windows(2) {
+        let (x0, y0) = pair[0];
+        let (x1, y1) = pair[1];
+        if !(x0.is_finite() && y0.is_finite() && x1.is_finite() && y1.is_finite()) {
+            continue;
+        }
+        let dx = (x1 - x0) as f64;
+        let dy = (y1 - y0) as f64;
+        let len = dx.hypot(dy);
+        if !len.is_finite() || len < 0.01 {
+            continue;
+        }
+        let seg_start = dist;
+        let seg_end = dist + len;
+        let k_start = ((seg_start - shift - dash) / cycle).floor() as i64;
+        let k_end = ((seg_end - shift) / cycle).floor() as i64 + 1;
+        if k_end >= k_start && (k_end - k_start) <= MAX_DASHES_PER_SEG {
+            for k in k_start..=k_end {
+                let d0 = (k as f64 * cycle + shift).max(seg_start);
+                let d1 = (k as f64 * cycle + shift + dash).min(seg_end);
+                if d1 - d0 <= 1e-4 {
+                    continue;
+                }
+                let t0 = (d0 - seg_start) / len;
+                let t1 = (d1 - seg_start) / len;
+                out.push((
+                    ((x0 as f64 + dx * t0) as f32, (y0 as f64 + dy * t0) as f32),
+                    ((x0 as f64 + dx * t1) as f32, (y0 as f64 + dy * t1) as f32),
+                ));
+            }
+        }
+        dist = seg_end;
+    }
+    out
+}
+
 fn paint_flowing_edge(
     window: &mut Window,
     edge: &RoutedEdge,
@@ -1073,36 +1129,14 @@ fn paint_flowing_edge(
     phase: f32,
 ) {
     let pts = flatten_edge_points(edge, ox, oy, scale);
-    if pts.len() < 2 {
+    let dashes = flowing_edge_dashes(&pts, dash, gap, phase);
+    if dashes.is_empty() {
         return;
     }
-    let cycle = (dash + gap).max(2.0);
-    let shift = phase.rem_euclid(cycle);
-    let mut dist = 0.0f32;
     let mut pb = PathBuilder::stroke(px(stroke_w));
-    for pair in pts.windows(2) {
-        let (x0, y0) = pair[0];
-        let (x1, y1) = pair[1];
-        let len = (x1 - x0).hypot(y1 - y0);
-        if len < 0.01 {
-            continue;
-        }
-        let mut local = 0.0f32;
-        while local < len {
-            let phase_pos = (dist + local - shift).rem_euclid(cycle);
-            if phase_pos < dash {
-                let step = (dash - phase_pos).min(len - local);
-                let t0 = local / len;
-                let t1 = (local + step) / len;
-                pb.move_to(point(px(x0 + (x1 - x0) * t0), px(y0 + (y1 - y0) * t0)));
-                pb.line_to(point(px(x0 + (x1 - x0) * t1), px(y0 + (y1 - y0) * t1)));
-                local += step;
-            } else {
-                let skip = (cycle - phase_pos).min(len - local);
-                local += skip.max(0.01);
-            }
-        }
-        dist += len;
+    for ((x0, y0), (x1, y1)) in dashes {
+        pb.move_to(point(px(x0), px(y0)));
+        pb.line_to(point(px(x1), px(y1)));
     }
     if let Ok(path) = pb.build() {
         window.paint_path(path, color);
@@ -1622,7 +1656,9 @@ impl Hub {
                 .children(drop_all)
         });
 
-        let body = if all_steps.is_empty() {
+        let body = if !is_open {
+            div().into_any_element()
+        } else if all_steps.is_empty() {
             div()
                 .pt(px(10.))
                 .flex()
@@ -2026,21 +2062,23 @@ impl Hub {
                 }
 
                 // 点阵底纹（18px * scale 间距）
-                let step_grid = (18.0 * scale).max(7.0);
-                let start_gx = (pan_x.rem_euclid(step_grid)) + f32::from(bounds.origin.x);
-                let start_gy = (pan_y.rem_euclid(step_grid)) + f32::from(bounds.origin.y);
-                let dot_color = rgba(0x7f74b438);
-                let mut gy = start_gy;
-                while gy < f32::from(bounds.origin.y) + bh {
-                    let mut gx = start_gx;
-                    while gx < f32::from(bounds.origin.x) + bw {
-                        window.paint_quad(fill(
-                            Bounds::new(point(px(gx), px(gy)), size(px(2.0), px(2.0))),
-                            dot_color,
-                        ));
-                        gx += step_grid;
+                if bw.is_finite() && bh.is_finite() && pan_x.is_finite() && pan_y.is_finite() {
+                    let step_grid = (18.0 * scale).max(7.0);
+                    let start_gx = (pan_x.rem_euclid(step_grid)) + f32::from(bounds.origin.x);
+                    let start_gy = (pan_y.rem_euclid(step_grid)) + f32::from(bounds.origin.y);
+                    let dot_color = rgba(0x7f74b438);
+                    let mut gy = start_gy;
+                    while gy < f32::from(bounds.origin.y) + bh {
+                        let mut gx = start_gx;
+                        while gx < f32::from(bounds.origin.x) + bw {
+                            window.paint_quad(fill(
+                                Bounds::new(point(px(gx), px(gy)), size(px(2.0), px(2.0))),
+                                dot_color,
+                            ));
+                            gx += step_grid;
+                        }
+                        gy += step_grid;
                     }
-                    gy += step_grid;
                 }
 
                 // 边与箭头
@@ -2673,9 +2711,9 @@ impl Hub {
 #[cfg(test)]
 mod tests {
     use super::{
-        clamp_title_lines, layout_plan, reveal_pan_for_node, should_show_plan_tip,
-        step_note_non_empty, steps_signature, trace_delay_ms, visible_steps, LayoutNode, GAP_X,
-        GAP_Y, NODE_H, NODE_W, PORT_GAP,
+        clamp_title_lines, flowing_edge_dashes, layout_plan, reveal_pan_for_node,
+        should_show_plan_tip, step_note_non_empty, steps_signature, trace_delay_ms, visible_steps,
+        LayoutNode, GAP_X, GAP_Y, NODE_H, NODE_W, PORT_GAP,
     };
     use crate::types::PlanStep;
 
@@ -2865,5 +2903,37 @@ mod tests {
         let lane3_top = layout.at["stop"].y.min(layout.at["auth"].y);
         assert!(lane2_top >= lane1_bot + GAP_Y, "lane2_top={} should follow lane1_bot={}", lane2_top, lane1_bot);
         assert!(lane3_top >= lane2_bot + GAP_Y, "lane3_top={} should follow lane2_bot={}", lane3_top, lane2_bot);
+    }
+
+    #[test]
+    fn flowing_edge_dashes_terminates_across_float_boundary_phases_and_scales() {
+        // 复现 R6-A 根因：旧版 `while local < len` 在 `f32` 下 `(dist + local - shift).rem_euclid(cycle)`
+        // 落到 `dash - 1 ULP` 时 `local += (dash - phase_pos)` 被舍入回原值，死循环撑爆内存直到 OOM。
+        let pts = vec![(0.0f32, 0.0), (140.0, 0.0), (140.0, 96.0), (360.0, 96.0)];
+        for scale in [0.4f32, 0.5, 0.6, 0.75, 0.9, 1.0, 1.25, 1.5, 2.0] {
+            let dash = (5.0 * scale).max(3.0);
+            let gap = (7.0 * scale).max(3.0);
+            let cycle = dash + gap;
+            for step in 0..240 {
+                let phase = (step as f32) * 0.137;
+                let dashes = flowing_edge_dashes(&pts, dash, gap, phase);
+                // 折线总长 456px，理论虚线段数不会超过 456 / cycle + 每子段最多 2 段跨界
+                let max_expected = (456.0 / cycle).ceil() as usize + pts.len() * 2;
+                assert!(
+                    !dashes.is_empty() && dashes.len() <= max_expected,
+                    "scale={scale}, phase={phase}: unexpected dash count {} (max {max_expected})",
+                    dashes.len()
+                );
+                for ((x0, y0), (x1, y1)) in dashes {
+                    assert!(x0.is_finite() && y0.is_finite() && x1.is_finite() && y1.is_finite());
+                    let seg_len = (x1 - x0).hypot(y1 - y0);
+                    assert!(seg_len <= dash + 0.02, "dash segment {seg_len} exceeds dash={dash}");
+                }
+            }
+        }
+        // 非法或退化输入不应 panic 或死循环
+        assert!(flowing_edge_dashes(&[(0.0, 0.0), (100.0, 0.0)], f32::NAN, 7.0, 0.0).is_empty());
+        assert!(flowing_edge_dashes(&[(0.0, 0.0), (100.0, 0.0)], 5.0, 7.0, f32::INFINITY).is_empty());
+        assert!(flowing_edge_dashes(&[(0.0, 0.0)], 5.0, 7.0, 0.0).is_empty());
     }
 }
