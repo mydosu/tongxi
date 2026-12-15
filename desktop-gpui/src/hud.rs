@@ -330,6 +330,26 @@ fn apply_skip_taskbar(hwnd: isize) {
 #[cfg(not(windows))]
 fn apply_skip_taskbar(_hwnd: isize) {}
 
+/// Windows 11 给每个顶层窗口描一圈细边、切圆角；HUD 是透明浮窗，那圈边会浮在桌面上成一条线，圆角还会切掉胶囊的角。
+#[cfg(windows)]
+fn apply_no_frame(hwnd: isize) {
+    use windows_sys::Win32::Graphics::Dwm::{
+        DwmSetWindowAttribute, DWMWA_BORDER_COLOR, DWMWA_COLOR_NONE, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND,
+    };
+    if hwnd == 0 {
+        return;
+    }
+    let (none, square) = (DWMWA_COLOR_NONE, DWMWCP_DONOTROUND);
+    unsafe {
+        let hwnd = hwnd as *mut _;
+        DwmSetWindowAttribute(hwnd, DWMWA_BORDER_COLOR as u32, (&raw const none).cast(), 4);
+        DwmSetWindowAttribute(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE as u32, (&raw const square).cast(), 4);
+    }
+}
+
+#[cfg(not(windows))]
+fn apply_no_frame(_hwnd: isize) {}
+
 fn current_cursor_pos() -> Option<(i32, i32)> {
     #[cfg(windows)]
     {
@@ -622,7 +642,9 @@ fn open_hud(
     let data_dir_for_view = data_dir.clone();
     let remembered_for_view = Arc::clone(&remembered);
 
-    let open_task = gpui_kit::open_window(options, cx, move |window, cx| {
+    // 不走 gpui_kit::open_window：它套的 Root 由 gpui-component 根插件铺主题白底，HUD 要透出底下的画面。
+    // Root 自己的样式排在插件之后，在第一帧之前把底色改透明就盖掉了。
+    let open_task = cx.open_window(options, move |window, cx| {
         let hwnd = crate::extract_win32_hwnd(window);
         #[cfg(windows)]
         {
@@ -634,6 +656,7 @@ fn open_hud(
                 bounds.height as i32,
             );
             apply_skip_taskbar(hwnd);
+            apply_no_frame(hwnd);
         }
         {
             let mut rt = runtime_for_win.borrow_mut();
@@ -658,13 +681,18 @@ fn open_hud(
         });
         shell_for_open.hide_main_window();
         core_for_open.events.emit("hud:active", &true);
-        cx.new(|cx| HudView::new(hub, data_dir_for_view, remembered_for_view, hwnd, window, cx))
+        let view = cx.new(|cx| HudView::new(hub, data_dir_for_view, remembered_for_view, hwnd, window, cx));
+        cx.new(|cx| {
+            let mut root = gpui_kit::base::Root::new(view, window, cx);
+            root.style().background = Some(transparent_black().into());
+            root
+        })
     });
 
     let rt_after = Rc::clone(runtime);
     let wrapped = cx.spawn(async move |_| match open_task.await {
-        Ok((handle, _)) => {
-            rt_after.borrow_mut().hud_window = Some(handle);
+        Ok(handle) => {
+            rt_after.borrow_mut().hud_window = Some(handle.into());
             Ok(())
         }
         Err(_) => Err("无法创建 HUD 窗口".to_string()),
@@ -680,8 +708,10 @@ fn close_hud(runtime: &Rc<RefCell<HudRuntime>>, cx: &mut App) -> Result<bool, St
     };
     let had_window = handle.is_some();
     if let Some(handle) = handle {
-        let _ = handle.update(cx, |_, window, _| {
-            window.remove_window();
+        // 从 HUD 自己的 × / 快捷键里关时，这个窗口正在 gpui 的更新栈上，当场 update 会失败（window not found），
+        // 窗口就留成一块白板；挪到本轮事件处理完再删。
+        cx.defer(move |cx| {
+            let _ = handle.update(cx, |_, window, _| window.remove_window());
         });
     }
     if had_window {

@@ -5,6 +5,7 @@ use std::{
     collections::{HashMap, HashSet},
     io::Cursor,
     path::PathBuf,
+    rc::Rc,
 };
 
 use base64::Engine;
@@ -2422,7 +2423,15 @@ impl Hub {
             );
 
         // 2. 你的头像（.self-avatar-row）
-        let user_face = ui::face_of(self.own.user.as_deref().or(Some("color:#7f86a3")), "你");
+        // 走 faces 缓存（换头像时清 "user"）：这页有呼吸点时每帧重画，SVG 头像每帧重新栅格化、在 GPU 图集里攒新图。
+        let user_face = match self.faces.get("user") {
+            Some(face) => face.clone(),
+            None => {
+                let face = Rc::new(ui::face_of(self.own.user.as_deref().or(Some("color:#7f86a3")), "你"));
+                self.faces.insert("user".into(), face.clone());
+                face
+            }
+        };
         let user_av_open = self.services.open_avatar_target.as_deref() == Some("user");
         let self_avatar_row = div()
             .relative()

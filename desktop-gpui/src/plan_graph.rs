@@ -2052,8 +2052,10 @@ impl Hub {
         let spin_t = self.brain_jobs.plan.spin_start.elapsed().as_secs_f32().rem_euclid(3.6) / 3.6;
         let hover_lift_state = self.brain_jobs.plan.hover_lift;
         let lift_animating = hover_lift_state.is_some_and(|(_, st)| st.elapsed().as_secs_f32() < 0.14);
-        if has_doing || has_you || has_flow || lift_animating {
+        if lift_animating {
             window.request_animation_frame();
+        } else if has_doing || has_you || has_flow {
+            self.pulse_frame(cx);
         }
 
         let tip_active = self.brain_jobs.plan.tip_node.is_some();

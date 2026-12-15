@@ -425,6 +425,7 @@ pub struct Hub {
     btn_from: Hsla,
     btn_target: Hsla,
     btn_anim_start: Option<Instant>,
+    pulse_frame_pending: bool,
     pub brand: ImageSource,
     pub theme_id: String,
     pub theme_veil: f32,
@@ -517,7 +518,7 @@ impl Hub {
             hud_active: false, main_window: gpui_kit::Window::window_handle(window),
             motion: motion::MotionController::new(Instant::now()),
             thumbs, scroller, input, search, sidebar_scroll: ScrollHandle::new(), sidebar_scrolled: false, faces: HashMap::new(),
-            btn: default_btn, btn_soft: hsla(0., 0., 1., 0.64), btn_from: default_btn, btn_target: default_btn, btn_anim_start: None,
+            btn: default_btn, btn_soft: hsla(0., 0., 1., 0.64), btn_from: default_btn, btn_target: default_btn, btn_anim_start: None, pulse_frame_pending: false,
             brand: ui::svg_image(BRAND).expect("brand.svg"),
             theme_id: "chenwu".into(), theme_veil: 50., theme_focus: 30.0, theme_pastel: true, theme_tinted: false,
             composer_height,
@@ -1298,7 +1299,10 @@ impl Hub {
                 let (w, h) = (f32::from(vp.width), f32::from(vp.height));
                 let bgra = backdrop::compose_flat_bgra(self.picture.as_ref(), &self.mode, &self.veil, w, h, sidebar::width(w), scale);
                 let img = Arc::new(RenderImage::new(vec![image::Frame::new(bgra)]));
-                self.backdrop = Some((key, img.clone()));
+                // 换主题走这里：旧的整窗贴图不手动放掉会一直留在 GPU 图集里，换一次留一张。
+                if let Some((_, old)) = self.backdrop.replace((key, img.clone())) {
+                    let _ = window.drop_image(old);
+                }
                 log(format!("backdrop {}x{} scale {scale} 同步合成 {:.1}ms", (w * scale) as u32, (h * scale) as u32, t.elapsed().as_secs_f32() * 1000.0));
                 img
             }
@@ -1376,7 +1380,10 @@ impl Hub {
                 let (w, h) = (f32::from(vp.width), f32::from(vp.height));
                 let bgra = backdrop::compose_modal_flat_bgra(self.picture.as_ref(), &self.mode, &self.veil, w, h, sidebar::width(w), scale);
                 let img = Arc::new(RenderImage::new(vec![image::Frame::new(bgra)]));
-                self.modal_backdrop = Some((key, img.clone()));
+                // 换主题弹窗里每点一个主题都走这里，旧遮罩不放掉会在 GPU 图集里一张张攒下来。
+                if let Some((_, old)) = self.modal_backdrop.replace((key, img.clone())) {
+                    let _ = window.drop_image(old);
+                }
                 Some(img)
             }
         }
@@ -1412,6 +1419,22 @@ impl Hub {
                 let img = Arc::new(RenderImage::new(vec![image::Frame::new(bgra)]));
                 this.modal_backdrop = Some((key, img));
                 this.modal_backdrop_pending = None;
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// 只剩呼吸点、流光、转圈这类慢循环时按 30 帧重画：整窗重画一帧约 3ms CPU，跟着 120Hz 以上的刷新率满跑，
+    /// 光一个呼吸点就白吃三成多单核。真过渡（悬停、展开、换页、换主题色）照旧 `request_animation_frame` 满帧。
+    pub fn pulse_frame(&mut self, cx: &mut Context<Self>) {
+        if std::mem::replace(&mut self.pulse_frame_pending, true) {
+            return;
+        }
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(Duration::from_millis(33)).await;
+            let _ = this.update(cx, |this, cx| {
+                this.pulse_frame_pending = false;
                 cx.notify();
             });
         })
@@ -1589,15 +1612,18 @@ impl Render for Hub {
                     && self.detail.as_ref().is_some_and(|d| d.project.is_some())
                     && !matches!(self.module.as_deref(), Some("team" | "inquiries" | "brain-jobs"))
                     && self.room.is_none()));
-        let any_busy_pulse = self.btn_anim_start.is_some()
-            || waiting_spinner
+        let live_pulse = waiting_spinner
             || self.runtimes.values().any(|rt| {
                 rt.connection == "connecting"
                     || rt.active.as_ref().is_some_and(|r| data::entry_busy(&r.record.status))
                     || rt.runs.iter().any(|r| data::entry_busy(&r.record.status))
             })
             || dialogs::discussion_busy(self.discussions_latest.as_ref());
-        self.motion.tick_frame(now, any_busy_pulse, window);
+        if self.motion.advance(now) || self.btn_anim_start.is_some() {
+            window.request_animation_frame();
+        } else if live_pulse {
+            self.pulse_frame(cx);
+        }
 
         div()
             .id("hub-root")
@@ -1646,6 +1672,17 @@ impl Render for Hub {
                                 if let Some(host) = cx.try_global::<InProcessHost>() {
                                     if tray::should_enable_tray_and_hotkey(true) {
                                         host.shell.hide_main_window();
+                                        // 收进托盘释放界面内存（用户要的，唤回慢一两秒也行）：等最后一帧画完，
+                                        // 主窗口还藏着、HUD 也没开，才把工作集还给系统。
+                                        let shell = host.shell.clone();
+                                        cx.spawn(async move |cx| {
+                                            cx.background_executor().timer(Duration::from_secs(2)).await;
+                                            let hud_open = cx.update(|cx| hud::is_hud_open(cx));
+                                            if !hud_open && !shell.main_window_visible() {
+                                                gpui_shell::trim_working_set();
+                                            }
+                                        })
+                                        .detach();
                                         return;
                                     }
                                 }

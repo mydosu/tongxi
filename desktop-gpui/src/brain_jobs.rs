@@ -811,7 +811,7 @@ impl Hub {
             .as_deref()
             .is_some_and(|c| data::busy_in(self.runtimes.get(base_agent(&ov.seat)), c));
         if brain_busy {
-            window.request_animation_frame();
+            self.pulse_frame(cx);
         }
         let dot_pulse = if brain_busy {
             self.motion.pulse_01(PULSE_MEMBER_MS)

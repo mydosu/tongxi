@@ -181,6 +181,8 @@ pub(crate) fn apply_member(
     if started.version != Some(plan.metadata.version.clone()) {
         return Err(restore());
     }
+    // 切成功了：原来的「上一个」从此没人引用，连同过期候选、npm 缓存一起清掉（租约还在手里）。
+    let _ = prune_member(&data, layout);
 
     // Succeeded: leave the runtime disconnected if the caller had it down, then report
     // its real final state instead of the boot-time snapshot taken before the stop.
@@ -341,4 +343,65 @@ pub(crate) fn rollback_member(
         runtime.stop();
     }
     Ok(runtime.snapshot())
+}
+
+/// 删掉既切不回去、也切不过去的受管槽位和 npm 下载缓存：每升级一次就留下一整份旧依赖（DSH 一份 0.6～1.3 GB），
+/// 以前从来不删。只留当前、上一个（回退要用），和还能直接切过去的候选（计划没过期、基线就是现在的状态）。
+/// 调用方必须持着这个成员的维护锁：暂存候选、切换、回退都在锁里，才不会删到正在写的槽。
+pub(crate) fn prune_member(data: &Path, layout: &Layout) -> Result<(), String> {
+    let state = service_install::read_state_for(data, layout)?;
+    let root = service_install::root_for(data, layout)?;
+    let Ok(entries) = std::fs::read_dir(root.join("slots")) else {
+        return Ok(());
+    };
+    for entry in entries.flatten() {
+        let Some(id) = entry.file_name().to_str().map(str::to_owned) else { continue };
+        if [&state.active, &state.previous].iter().any(|kept| kept.as_deref() == Some(id.as_str())) {
+            continue;
+        }
+        if service_plans::load_plan(data, layout, &id).is_ok_and(|plan| plan.base_state == state) {
+            continue;
+        }
+        // slot_root_for 只认规范 UUID、拒绝重解析点：不是同席建的东西一律不碰。
+        let Ok(slot) = service_install::slot_root_for(data, layout, &id) else { continue };
+        if std::fs::remove_dir_all(&slot).is_ok() {
+            let _ = std::fs::remove_file(root.join("plans").join(format!("{id}.json")));
+        }
+    }
+    // 只在暂存候选时当 npm 缓存用，删了下次照样装（重新下载）。
+    let _ = std::fs::remove_dir_all(root.join("cache"));
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn prune_keeps_active_and_previous_and_drops_orphan_slots_and_cache() {
+        let data = std::env::temp_dir().join(format!("prune-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&data).unwrap();
+        let root = service_install::root_for(&data, &Layout::DSH).unwrap();
+        let ids: Vec<String> = (0..4).map(|_| uuid::Uuid::new_v4().to_string()).collect();
+        for id in &ids {
+            std::fs::create_dir_all(root.join("slots").join(id).join("node_modules")).unwrap();
+        }
+        std::fs::create_dir_all(root.join("plans")).unwrap();
+        std::fs::write(root.join("plans").join(format!("{}.json", ids[2])), b"{}").unwrap();
+        std::fs::create_dir_all(root.join("cache").join("_cacache")).unwrap();
+        std::fs::write(
+            root.join("state.json"),
+            format!(r#"{{"revision":2,"active":"{}","previous":"{}"}}"#, ids[0], ids[1]),
+        )
+        .unwrap();
+
+        prune_member(&data, &Layout::DSH).unwrap();
+
+        let slots = root.join("slots");
+        assert!(slots.join(&ids[0]).is_dir() && slots.join(&ids[1]).is_dir(), "当前和上一个必须留着");
+        assert!(!slots.join(&ids[2]).exists() && !slots.join(&ids[3]).exists(), "孤儿槽要删");
+        assert!(!root.join("plans").join(format!("{}.json", ids[2])).exists(), "删掉的槽连计划一起删");
+        assert!(!root.join("cache").exists(), "npm 缓存要清");
+        std::fs::remove_dir_all(&data).unwrap();
+    }
 }

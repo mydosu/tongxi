@@ -273,9 +273,16 @@ impl Target {
                     .and_then(Path::parent)
                     .and_then(Path::parent)
                     .ok_or("Hermes 安装路径不完整")?;
-                let mut command = Command::new(python);
+                // 自更新装法下，从旧 .venv 起的进程会被 Hermes 再拉起一个托管 Python 子进程，Windows 上父进程只能挂着等它，
+                // 白占两个进程约 30MB。先问她自己的 resolve_store_python 直接起托管 Python（参数照她重启时的 -u -I），问不出照旧。
+                let store = hermes_store_python(python, repo);
+                let mut command = Command::new(store.as_deref().unwrap_or(python));
+                command.arg("-u");
+                if store.is_some() {
+                    command.arg("-I");
+                }
                 command
-                    .args(["-u", "-c", include_str!("hermes_bridge.py")])
+                    .args(["-c", include_str!("hermes_bridge.py")])
                     .arg(repo)
                     .arg(data);
                 let root = repo.parent().ok_or("Hermes 主目录不存在")?;
@@ -344,6 +351,19 @@ impl Target {
             }
         }
     }
+}
+
+/// Hermes 自己选定的托管 Python（`hermes_cli._launchers.resolve_store_python`）；不是自更新装法或问不出就 None。
+fn hermes_store_python(venv_python: &Path, repo: &Path) -> Option<PathBuf> {
+    const PROBE: &str = "import sys; from pathlib import Path; r = Path(sys.argv[1]); sys.path.insert(0, str(r)); \
+from hermes_cli._launchers import resolve_store_python; print(resolve_store_python(r) or '')";
+    let mut probe = Command::new(venv_python);
+    probe.args(["-I", "-c", PROBE]).arg(repo).stdin(std::process::Stdio::null()).stderr(std::process::Stdio::null());
+    #[cfg(windows)]
+    std::os::windows::process::CommandExt::creation_flags(&mut probe, 0x0800_0000); // CREATE_NO_WINDOW
+    let out = probe.output().ok().filter(|out| out.status.success())?;
+    let path = PathBuf::from(String::from_utf8(out.stdout).ok()?.trim());
+    (path.is_absolute() && path.is_file()).then_some(path)
 }
 
 #[cfg(test)]

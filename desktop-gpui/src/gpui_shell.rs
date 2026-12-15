@@ -141,6 +141,16 @@ impl GpuiShell {
         }
     }
 
+    /// 主窗口这会儿是不是摆在桌面上（没被收进托盘）。
+    pub fn main_window_visible(&self) -> bool {
+        let hwnd = self.hwnd.load(Ordering::SeqCst);
+        #[cfg(windows)]
+        if hwnd != 0 {
+            return unsafe { windows_sys::Win32::UI::WindowsAndMessaging::IsWindowVisible(hwnd as *mut _) != 0 };
+        }
+        hwnd != 0
+    }
+
     #[cfg(test)]
     fn set_exit_hook(&self, hook: impl Fn(i32) + Send + Sync + 'static) {
         *self.exit_hook.lock().unwrap_or_else(|e| e.into_inner()) = Some(Box::new(hook));
@@ -348,6 +358,16 @@ fn focus_hwnd(hwnd: isize) {
             ShowWindow(hwnd, SW_SHOW);
         }
         SetForegroundWindow(hwnd);
+    }
+}
+
+/// 把整个进程的工作集还给系统：任务管理器里的内存从几十 MB 掉到个位数；页留在系统的备用列表里，
+/// 再用到时按需换回（不读盘），所以只在界面收起来以后做。
+pub fn trim_working_set() {
+    #[cfg(windows)]
+    unsafe {
+        use windows_sys::Win32::System::Threading::{GetCurrentProcess, SetProcessWorkingSetSize};
+        SetProcessWorkingSetSize(GetCurrentProcess(), usize::MAX, usize::MAX);
     }
 }
 

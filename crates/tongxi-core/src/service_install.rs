@@ -77,7 +77,7 @@ pub(crate) fn layout_for(service_id: &str) -> Option<Layout> {
 }
 
 /// `state.json` 的模型；出现未知字段即视为损坏，不做任何宽松兜底。
-#[derive(Clone, Debug, Serialize, Deserialize, Default)]
+#[derive(Clone, Debug, Serialize, Deserialize, Default, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct InstallState {
     pub revision: u64,

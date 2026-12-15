@@ -95,7 +95,7 @@ impl Core {
             shutdown.clone(),
         );
 
-        Ok(Arc::new(Self {
+        let core = Arc::new(Self {
             directory,
             store,
             events,
@@ -113,7 +113,19 @@ impl Core {
             gateway: OnceLock::new(),
             shutdown,
             quitting: AtomicBool::new(false),
-        }))
+        });
+        // 启动时顺手清一遍受管成员的旧版本槽（以前升级一次留一份、从不删）；抢不到维护锁就是正在升级，跳过。
+        if !cfg!(test) {
+            let core = core.clone();
+            std::thread::spawn(move || {
+                for layout in [crate::service_install::Layout::DSH, crate::service_install::Layout::CODEX] {
+                    if let Ok(_lease) = core.maintenance.register(layout.slot, "prune", false) {
+                        let _ = crate::service_apply::prune_member(&core.directory, &layout);
+                    }
+                }
+            });
+        }
+        Ok(core)
     }
 
     pub fn with_store<T>(

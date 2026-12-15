@@ -703,18 +703,22 @@ pub fn member_stack(hub: &mut Hub, conv_id: String, roster: &[String], id: &'sta
     let (hovered, spread) = hub.motion.hover(id);
     let lit = open || hovered;
     let gap = crate::motion::lerp(-7., -2., spread);
+    let step = 26. + gap;
     let mut items = Vec::new();
-    for agent in roster.iter().take(5) {
+    for (k, agent) in roster.iter().take(5).enumerate() {
         let face = hub.agent_face(agent);
         let online = hub.runtimes.get(base_agent(agent)).is_some_and(|s| s.connection == "connected");
         let dot = ui::ringed_dot(7., if online { rgb(0x7fc4a0) } else { rgb(0xc4c8d2) }, Some((white(), 2.)));
         // 不带席位角标：网页里在线点正好压在角标上，数字看不见，只在点外露一圈紫边，看着像瑕疵。
-        items.push(div().relative().ml(px(gap)).child(ui::face(&face, 26., 13., 2.))
+        // 按 `.stack-item { margin-left }` 算出每个头像的绝对位置，不逐个用 ml：gpui 会把每段外边距先各自取整到整物理像素，
+        // 几段同时跳 1px，胶囊就几像素一档地伸，散开只剩五六档、末尾还停一下再跳；绝对位置各自取整，头像错开一像素一步地挪。
+        items.push(div().absolute().top_0().left(px(gap + k as f32 * step)).size(px(26.)).child(ui::face(&face, 26., 13., 2.))
             .child(dot.absolute().right(px(-1.)).bottom(px(-1.))));
     }
+    let faces = div().relative().flex_none().w(px(items.len() as f32 * step)).h(px(26.)).children(items);
     let pill = div().flex().items_center().pl(px(10.)).pr(px(7.)).py(px(3.)).rounded_full()
-        .bg(if lit { rgba(0xffffffe6) } else { rgba(0xffffff80) }).border_1().border_color(rgba(0xffffffd9))
-        .children(items)
+        .bg(hsla(0., 0., 1., if open { 0.9 } else { crate::motion::lerp(0.5, 0.9, spread) })).border_1().border_color(rgba(0xffffffd9))
+        .child(faces)
         .child(div().ml(px(6.)).child(icon("panel", 15., if open { rgb(0x7f74b4) } else { rgb(FAINT) })));
     div().id(id).relative().flex_none().cursor_pointer()
         .when(lit, |d| d.child(ui::ring_plate(3., 999., rgba(0xa598d829).into())))

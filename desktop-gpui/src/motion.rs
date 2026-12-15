@@ -2,11 +2,12 @@
 //! 呼吸点与计划图流光、高亮闪烁）。
 //!
 //! 设计：每个动效都是「起点时间 + 时长」的纯状态机，`frame(now)` 算出当前帧的数值；`MotionController` 聚合全部状态机，
-//! 只有存在没播完的过渡或界面里有「活着的」呼吸/流光时才 `request_animation_frame()`，静止时一帧都不请求（0% CPU）。
+//! 只有存在没播完的过渡时才 `request_animation_frame()` 满帧；界面里只剩「活着的」呼吸/流光时由视图按 30 帧补帧
+//! （`Hub::pulse_frame`），静止时一帧都不请求（0% CPU）。
 //! 所有状态机的时间都由调用方传入（`Instant`），测试不需要睡眠。
 //!
 //! 接入方式（#36）：
-//! 1. 视图持有 `motion: MotionController`；`render` 开头 `self.motion.sync(Instant::now())`，结尾 `self.motion.tick_frame(now, live, window)`；
+//! 1. 视图持有 `motion: MotionController`；`render` 开头 `self.motion.sync(Instant::now())`，结尾 `motion.advance(now)` 为真就 `request_animation_frame()`；
 //! 2. 切页/切会话时 `motion.view.trigger(key, now)`；根内容用 `apply_view_enter(el)`，再叠 `view_veil(底色)`；
 //! 3. 侧栏每次布局后用 `glider.set_target(level, y, h, now)` 报告选中项位置（**列表内容坐标**，不含滚动偏移），
 //!    `is_gliding(level)` 为真时把卡片自己的底色藏起来，改画 `render_glider(...)`；
@@ -25,7 +26,7 @@ use std::{
     time::Instant,
 };
 
-use gpui_kit::{div, px, Div, Hsla, Styled, Window};
+use gpui_kit::{div, px, Div, Hsla, Styled};
 
 // ---------------------------------------------------------------------------------------------------------------------
 // 数学核心
@@ -514,10 +515,9 @@ impl MotionController {
 
     // ---- 帧调度 ----
 
-    /// 有没有必要再来一帧：任何过渡没播完，或界面上有活着的呼吸/流光（`has_live_pulse`）。
-    pub fn needs_frame(&self, now: Instant, has_live_pulse: bool) -> bool {
-        has_live_pulse
-            || self.view.animating(now)
+    /// 有没有必要再来一帧：任何过渡没播完。
+    pub fn needs_frame(&self, now: Instant) -> bool {
+        self.view.animating(now)
             || self.glider.animating(now)
             || self.arrivals.animating(now)
             || self.folds.values().any(|f| f.animating(now))
@@ -527,17 +527,12 @@ impl MotionController {
     }
 
     /// 清理播完的记录；返回是否需要下一帧。
-    pub fn advance(&mut self, now: Instant, has_live_pulse: bool) -> bool {
+    pub fn advance(&mut self, now: Instant) -> bool {
         self.now = now;
         self.arrivals.gc(now);
         self.flashes.retain(|_, &mut s| now.saturating_duration_since(s).as_secs_f32() * 1000.0 < FLASH_MS);
         self.hovers.retain(|_, h| std::mem::take(&mut h.seen));
-        self.needs_frame(now, has_live_pulse)
-    }
-
-    /// `render` 末尾调用。静止时不请求帧：窗口一帧都不白跑。
-    pub fn tick_frame(&mut self, now: Instant, has_live_pulse: bool, window: &mut Window) {
-        if self.advance(now, has_live_pulse) { window.request_animation_frame(); }
+        self.needs_frame(now)
     }
 
     // ---- 渲染包装 ----
@@ -818,31 +813,30 @@ mod tests {
     fn controller_idle_requests_no_frames() {
         let b = Instant::now();
         let mut c = MotionController::new(b);
-        assert!(!c.advance(b, false), "空闲不要帧");
-        assert!(c.advance(b, true), "有活着的呼吸才要帧");
+        assert!(!c.advance(b), "空闲不要帧");
         // 各类过渡
         c.view.trigger("a", b);
         c.view.trigger("b", b);
-        assert!(c.needs_frame(at(b, 100), false));
-        assert!(!c.advance(at(b, 500), false));
+        assert!(c.needs_frame(at(b, 100)));
+        assert!(!c.advance(at(b, 500)));
         c.sync(at(b, 600));
         c.open_fold("p1");
         c.open_overlay("dlg", OverlayKind::Modal);
         c.flash("job");
         c.arrivals.observe("s", ["a"], at(b, 600));
         c.arrivals.observe("s", ["a", "b"], at(b, 600));
-        assert!(c.needs_frame(at(b, 700), false));
+        assert!(c.needs_frame(at(b, 700)));
         assert!(c.flash_alpha("job") < 0.01);
         // 弹窗/子栏播完后不再要帧；闪烁最久（1.6s）
-        assert!(c.advance(at(b, 1000), false), "闪烁还在播");
-        assert!(!c.advance(at(b, 2300), false), "全部播完回到静止");
+        assert!(c.advance(at(b, 1000)), "闪烁还在播");
+        assert!(!c.advance(at(b, 2300)), "全部播完回到静止");
         // 幂等：开着的弹窗再次 open 不重播
         c.open_overlay("dlg", OverlayKind::Modal);
         assert_eq!(c.overlay_frame("dlg"), OverlayFrame::REST);
         c.close_overlay("dlg");
         c.sync(at(b, 3000));
         c.open_overlay("dlg", OverlayKind::Modal);
-        assert!(c.needs_frame(at(b, 3001), false));
+        assert!(c.needs_frame(at(b, 3001)));
         c.close_fold("p1");
         assert_eq!(c.fold_frame("p1"), FoldFrame { opacity: 1.0, offset_y: 0.0 });
     }
@@ -852,9 +846,9 @@ mod tests {
         let b = Instant::now();
         let mut c = MotionController::new(b);
         c.glider.set_target(LEVEL_CARD, GliderRect { x: 0.0, y: 0.0, w: 212.0, h: 40.0 }, b);
-        assert!(!c.needs_frame(b, false));
+        assert!(!c.needs_frame(b));
         c.glider.set_target(LEVEL_CARD, GliderRect { x: 0.0, y: 200.0, w: 212.0, h: 40.0 }, b);
-        assert!(c.needs_frame(at(b, 100), false));
-        assert!(!c.needs_frame(at(b, 400), false));
+        assert!(c.needs_frame(at(b, 100)));
+        assert!(!c.needs_frame(at(b, 400)));
     }
 }
