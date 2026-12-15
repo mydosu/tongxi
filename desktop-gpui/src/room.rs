@@ -1,7 +1,7 @@
 //! 项目成员会话页：project_agent_view.ts 的 projectAgentPage + agentChatChrome，记录照 agent_transcript.ts，
 //! 操作照 main.ts 的 bindProjectChatHost / sendProjectAgentChat / steerReply / syncProjectAgentChat。
 
-use std::{collections::{HashMap, HashSet}, rc::Rc, time::Duration};
+use std::{collections::{HashMap, HashSet}, rc::Rc, time::{Duration, Instant}};
 
 use gpui_kit::{
     component::{input::Textarea, message_scroller::MessageScroller},
@@ -11,7 +11,7 @@ use serde_json::json;
 
 use crate::{
     data::{self, busy_in, entry_busy, Entry},
-    harness_key, md, prefs,
+    harness_key, md, motion, prefs,
     snapshot::base_agent,
     text::{Kind, Paragraph, Span},
     transport::invoke,
@@ -251,7 +251,7 @@ impl Hub {
         if let Some(r) = self.room.as_ref() { for q in r.detail.chat_questions.iter() { questions.entry(q.message_id.clone()).or_default().push(q.clone()); } }
         let arrive = crate::chat::arrive_frames(self, &chat, entries.iter().map(|e| e.id.as_str()));
         let (total, empty) = (entries.len(), entries.is_empty());
-        let ec = Rc::new(EntryCx { names, shared: self.shared.clone(), hub: cx.weak_entity(), btn: self.btn, btn_soft: self.btn_soft, thumbs: self.thumbs.clone(), chat: chat.clone(), questions, total });
+        let ec = Rc::new(EntryCx { names, shared: self.shared.clone(), hub: cx.weak_entity(), btn: self.btn, btn_soft: self.btn_soft, thumbs: self.thumbs.clone(), chat: chat.clone(), questions, total, disclosures: self.motion.disclosures.clone(), now: self.motion.now() });
         // 滚到底的浮动按钮：Tauri 是 agent_transcript.ts 的「回到最新 ↓」（`<button class="agent-jump-latest">`），
         // 出现条件 = 用户往上翻了（`this.jump.hidden = this.following`，离底 64px 内算跟随），
         // 样式照 agent_transcript.css:59 / theme.css:241：胶囊、padding 6px 12px、圆角 20、1px #e1e6ef、
@@ -324,6 +324,8 @@ struct EntryCx {
     chat: String,
     questions: HashMap<String, Vec<ChatQuestion>>,
     total: usize,
+    disclosures: motion::DisclosureTracker,
+    now: Instant,
 }
 
 /// 成员交回卡片头（handoff.ts 的 handoffHtml + theme.css .handoff-*）：三色状态胶囊、等宽任务号、分支名（悬停显示工作树）。
@@ -366,8 +368,8 @@ fn entry(e: &Entry, ix: usize, c: &EntryCx, cx: &mut App) -> AnyElement {
             let last = flow.len().saturating_sub(1);
             for (k, part) in flow.iter().enumerate() {
                 match part.kind {
-                    data::FlowKind::Thought => parts.push(crate::chat::thought_view(format!("{}:{k}", e.id), &part.text, busy && k == last, ix, true, hub)),
-                    data::FlowKind::Tool => if let Some(ev) = e.tools.iter().find(|t| t.event_id == part.text) { parts.push(crate::chat::tool_line(&e.id, ev, ix, true, hub)); },
+                    data::FlowKind::Thought => parts.push(crate::chat::thought_view(format!("{}:{k}", e.id), &part.text, busy && k == last, ix, true, hub, &c.disclosures, c.now, cx)),
+                    data::FlowKind::Tool => if let Some(ev) = e.tools.iter().find(|t| t.event_id == part.text) { parts.push(crate::chat::tool_line(&e.id, ev, ix, true, hub, &c.disclosures, c.now, cx)); },
                     data::FlowKind::Text => parts.push(div().mb(px(10.)).child(md_of(&part.text, seq.wrapping_add(k as u64 + 1), cx)).into_any_element()),
                     // agent_transcript.ts 的 agent-turn-steer：插话画在回复里被打断的位置，白 .3 淡底、上下各 12。
                     data::FlowKind::Steer => if let Some(s) = e.steers.get(&part.text) {
@@ -384,8 +386,8 @@ fn entry(e: &Entry, ix: usize, c: &EntryCx, cx: &mut App) -> AnyElement {
         }
         None => {
             let plain = data::plain_thought(&e.thought);
-            if !plain.is_empty() && e.agent { parts.push(crate::chat::thought_view(format!("{}:plain", e.id), &plain, busy, ix, true, hub)); }
-            if e.agent { if let Some(t) = crate::chat::tool_summary(&e.id, &crate::chat::loose_tools(e, None), ix, true, hub) { parts.push(t); } }
+            if !plain.is_empty() && e.agent { parts.push(crate::chat::thought_view(format!("{}:plain", e.id), &plain, busy, ix, true, hub, &c.disclosures, c.now, cx)); }
+            if e.agent { if let Some(t) = crate::chat::tool_summary(&e.id, &crate::chat::loose_tools(e, None), ix, true, hub, &c.disclosures, c.now, cx) { parts.push(t); } }
             let waiting = if busy && e.thought.is_empty() && e.tools.is_empty() { "正在等待原生输出…" } else { "" };
             let text = if e.body.is_empty() { waiting.to_string() } else { e.body.clone() };
             if !text.is_empty() {

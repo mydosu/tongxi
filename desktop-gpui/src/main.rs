@@ -955,6 +955,11 @@ impl Hub {
         self.selected = Some(id.clone());
         prefs::set("hub.selected", &id);
         if changed_conv {
+            // 立即丢弃旧会话的视图缓存，避免新会话异步返回前的那一帧残留原会话画面。
+            self.detail = None;
+            self.room = None;
+            self.chat = None;
+            self.team = None;
             // 同步先定好当前群已知的模块（对齐 main.ts:898-901），避免切群首帧沿用上一群的 self.module 导致滑块跳两下。
             if let Some(rooms) = self.rooms_by_group.get(&id).filter(|r| !r.is_empty()) {
                 let saved = prefs::get(&format!("hub.project-module.{id}")).unwrap_or_else(|| "team".into());
@@ -1024,7 +1029,7 @@ impl Hub {
         if self.selected.as_deref() != Some(&group) || self.screen != Screen::Chat { return self.select_conversation(group, window, cx); }
         self.switching = Some(Instant::now());
         self.module = Some(module.clone());
-        self.expanded = Some(group.clone());
+        self.set_sidebar_expanded(Some(group.clone()));
         self.team = None;
         self.chat = None;
         if matches!(module.as_str(), "team" | "inquiries" | "brain-jobs") {
@@ -1032,7 +1037,12 @@ impl Hub {
             if module == "inquiries" { self.refresh_inquiries(group, cx); }
             else if module == "brain-jobs" { self.refresh_brain_jobs(group, cx); }
             self.page_ready();
-        } else { self.open_room(group, module, window, cx); }
+        } else {
+            if self.room.as_ref().is_some_and(|r| r.group != group || r.agent != module) {
+                self.room = None;
+            }
+            self.open_room(group, module, window, cx);
+        }
         cx.notify();
     }
 
@@ -1500,6 +1510,75 @@ impl Hub {
             }
         }).detach();
     }
+    pub(crate) fn set_sidebar_expanded(&mut self, next: Option<String>) {
+        if self.expanded == next {
+            return;
+        }
+        let now = Instant::now();
+        if let Some(prev) = self.expanded.as_deref() {
+            self.motion.disclosures.toggle_static(&format!("sidebar-subnav-{prev}"), false, now);
+        }
+        if let Some(curr) = next.as_deref() {
+            self.motion.disclosures.toggle_static(&format!("sidebar-subnav-{curr}"), true, now);
+        }
+        self.expanded = next;
+    }
+
+    pub(crate) fn current_view_key(&self) -> String {
+        match self.screen {
+            Screen::Services => "services".to_string(),
+            Screen::Chat => format!(
+                "chat:{}:{}",
+                self.selected.as_deref().unwrap_or(""),
+                self.module.as_deref().unwrap_or("")
+            ),
+        }
+    }
+
+    /// 当前路由对应的数据是否已就绪（避免切会话异步返回前的过渡帧提前消耗换页动效或残留旧会话）。
+    fn active_view_ready(&self) -> bool {
+        if self.boot_error.is_some() || !self.booted {
+            return false;
+        }
+        match self.screen {
+            Screen::Services => true,
+            Screen::Chat => {
+                let Some(detail) = self.detail.as_ref() else { return false; };
+                if self.selected.as_deref() != Some(detail.conversation.id.as_str()) {
+                    return false;
+                }
+                if detail.project.is_some() {
+                    match self.module.as_deref() {
+                        Some("team" | "inquiries" | "brain-jobs") => true,
+                        Some(m) => self.room.as_ref().is_some_and(|r| r.group == detail.conversation.id && r.agent == m),
+                        None => false,
+                    }
+                } else {
+                    true
+                }
+            }
+        }
+    }
+
+    /// 思考 / 工具块展开收起动画期间：每帧重测对应行高，并在必要时解除 tail 吸底，保证点击行纹丝不动。
+    fn sync_disclosure_animations(&mut self, view_key: &str, now: Instant, cx: &mut Context<Self>) {
+        let rows = self.motion.disclosures.take_remeasure_rows(view_key, now);
+        if rows.is_empty() {
+            return;
+        }
+        let top = self.scroller.read(cx).logical_scroll_top();
+        self.scroller.update(cx, |s, cx| {
+            if s.is_following_tail() && top.item_ix < s.item_count() {
+                s.scroll_to_offset(top, cx);
+            }
+            let n = s.item_count();
+            for ix in rows {
+                if ix < n {
+                    s.remeasure_items(ix..ix + 1, cx);
+                }
+            }
+        });
+    }
 }
 
 impl Render for Hub {
@@ -1507,15 +1586,12 @@ impl Render for Hub {
         let now = Instant::now();
         self.motion.sync(now);
         self.tick_btn_transition(now);
-        let view_key = match self.screen {
-            Screen::Services => "services".to_string(),
-            Screen::Chat => format!(
-                "chat:{}:{}",
-                self.selected.as_deref().unwrap_or(""),
-                self.module.as_deref().unwrap_or("")
-            ),
-        };
-        self.motion.view.trigger(&view_key, now);
+        let view_ready = self.active_view_ready();
+        let view_key = self.current_view_key();
+        if view_ready {
+            self.motion.view.trigger(&view_key, now);
+        }
+        self.sync_disclosure_animations(&view_key, now, cx);
 
         let bg = self.ensure_backdrop(window, cx);
         let modal_bg = self.ensure_modal_backdrop(window, cx);
@@ -1527,9 +1603,11 @@ impl Render for Hub {
             window.on_next_frame(move |_, _| log(format!("首帧画完（下一帧开始）{:.1}ms epoch {}", started.elapsed().as_secs_f32() * 1000.0, epoch_ms())));
             self.start_tests(window, cx);
         }
-        if let Some(t) = self.switching.take().filter(|_| self.room.is_some() || self.module.as_deref().is_some_and(|m| matches!(m, "team" | "inquiries" | "brain-jobs")) || self.detail.is_some()) {
-            let n = self.room.as_ref().map_or(0, |r| r.entries.len());
-            window.on_next_frame(move |_, _| log(format!("切换 {n} 条：到下一帧 {:.1}ms", t.elapsed().as_secs_f32() * 1000.0)));
+        if view_ready {
+            if let Some(t) = self.switching.take() {
+                let n = self.room.as_ref().map_or(0, |r| r.entries.len());
+                window.on_next_frame(move |_, _| log(format!("切换 {n} 条：到下一帧 {:.1}ms", t.elapsed().as_secs_f32() * 1000.0)));
+            }
         }
         self.tick_autoscroll(window, cx);
 
@@ -1746,15 +1824,29 @@ impl Hub {
             return pages::services(self, narrow, window, cx).into_any_element();
         }
         let Some(detail) = &self.detail else {
+            // 切会话期间本地读取仅需数毫秒：留干净空白过渡，不闪加载菊花也不残留旧会话。
+            if self.switching.is_some() {
+                return div().flex_1().into_any_element();
+            }
             return pages::wait_page("正在打开…".into(), spin_01).into_any_element();
         };
+        if self.selected.as_deref() != Some(detail.conversation.id.as_str()) {
+            return div().flex_1().into_any_element();
+        }
         if detail.project.is_some() {
             match self.module.as_deref() {
                 Some("team") => return pages::team(self, narrow, window, cx).into_any_element(),
                 Some("inquiries") => return pages::inquiries(self, narrow, window, cx).into_any_element(),
                 Some("brain-jobs") => return pages::brain_jobs(self, narrow, window, cx).into_any_element(),
-                Some(_) if self.room.is_some() => return self.room_page(narrow, window, cx).into_any_element(),
-                _ => return pages::wait_page("正在载入会话…".into(), spin_01).into_any_element(),
+                Some(m) if self.room.as_ref().is_some_and(|r| r.group == detail.conversation.id && r.agent == m) => {
+                    return self.room_page(narrow, window, cx).into_any_element();
+                }
+                _ => {
+                    if self.switching.is_some() {
+                        return div().flex_1().into_any_element();
+                    }
+                    return pages::wait_page("正在载入会话…".into(), spin_01).into_any_element();
+                }
             }
         }
         pages::chat(self, narrow, window, cx).into_any_element()

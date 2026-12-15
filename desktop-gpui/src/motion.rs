@@ -26,7 +26,11 @@ use std::{
     time::Instant,
 };
 
-use gpui_kit::{div, px, Div, Hsla, Styled};
+use gpui_kit::{
+    div, px, relative, AnyElement, App, Bounds, ContentMask, Display, Div, Element, ElementId,
+    FlexDirection, GlobalElementId, Hsla, InspectorElementId, IntoElement, LayoutId, Overflow,
+    ParentElement, Pixels, Point, Style, Styled, Window,
+};
 
 // ---------------------------------------------------------------------------------------------------------------------
 // 数学核心
@@ -301,6 +305,273 @@ impl FoldTransition {
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
+// 思考 / 工具块展开收起（对齐 src/theme.css details::details-content 的 300ms 高度过渡 + overflow: clip）
+// ---------------------------------------------------------------------------------------------------------------------
+
+pub const DISCLOSURE_MS: f32 = 220.0;
+
+#[inline]
+fn ease_out_cubic(t: f32) -> f32 {
+    let inv = 1.0 - clamp01(t);
+    1.0 - inv * inv * inv
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum DisclosureState {
+    Closed,
+    Open,
+    Animating { progress: f32, opening: bool },
+}
+
+#[derive(Clone)]
+struct DisclosureAnim {
+    opening: bool,
+    from: f32,
+    t: Timed,
+    row_ix: Option<usize>,
+    view_key: Option<String>,
+}
+
+impl DisclosureAnim {
+    fn progress(&self, now: Instant) -> f32 {
+        let to = if self.opening { 1.0 } else { 0.0 };
+        let e = self.t.raw(now).map_or(1.0, ease_out_cubic);
+        lerp(self.from, to, e)
+    }
+}
+
+#[derive(Default)]
+struct DisclosureInner {
+    anims: HashMap<String, DisclosureAnim>,
+    heights: HashMap<String, f32>,
+}
+
+/// 聊天气泡 / 成员会话里思考与工具块的展开/收起状态机。
+///
+/// 内部使用 `Rc<RefCell<...>>`，克隆为 O(1) 指针拷贝，可在 `MessageScroller` 行渲染闭包中直接读取状态，
+/// 并在 `DisclosureClip::prepaint` 中回写实测自然高度，支持展开、收起及中途反向。
+#[derive(Clone, Default)]
+pub struct DisclosureTracker {
+    inner: Rc<RefCell<DisclosureInner>>,
+}
+
+impl DisclosureTracker {
+    /// 用户点击展开或收起某块（虚拟列表里的消息行）：若正在反向播，从当前进度接着走，不跳。
+    pub fn toggle(&self, key: &str, open_now: bool, row_ix: usize, view_key: String, now: Instant) {
+        self.toggle_inner(key, open_now, Some(row_ix), Some(view_key), now);
+    }
+
+    /// 非虚拟列表容器（如侧栏协作会话子栏）的展开/收起动画：不触发聊天列表 remeasure，但同样 300ms 高度裁剪过渡。
+    pub fn toggle_static(&self, key: &str, open_now: bool, now: Instant) {
+        self.toggle_inner(key, open_now, None, None, now);
+    }
+
+    fn toggle_inner(&self, key: &str, open_now: bool, row_ix: Option<usize>, view_key: Option<String>, now: Instant) {
+        let mut inner = self.inner.borrow_mut();
+        let from = inner
+            .anims
+            .get(key)
+            .map(|a| a.progress(now))
+            .unwrap_or(if open_now { 0.0 } else { 1.0 });
+        let mut t = Timed::default();
+        t.start(now, DISCLOSURE_MS);
+        inner.anims.insert(
+            key.to_owned(),
+            DisclosureAnim { opening: open_now, from, t, row_ix, view_key },
+        );
+    }
+
+    /// 渲染时查询该块的当前展示态：静止展开返回 `Open`（不重播动画），动画中返回 `Animating`，收起返回 `Closed`。
+    pub fn state(&self, key: &str, open: bool, now: Instant) -> DisclosureState {
+        let inner = self.inner.borrow();
+        if let Some(anim) = inner.anims.get(key) {
+            if anim.t.active(now) {
+                return DisclosureState::Animating {
+                    progress: anim.progress(now),
+                    opening: anim.opening,
+                };
+            }
+            return if anim.opening { DisclosureState::Open } else { DisclosureState::Closed };
+        }
+        if open { DisclosureState::Open } else { DisclosureState::Closed }
+    }
+
+    pub fn record_height(&self, key: &str, height: f32) {
+        if height > 0.5 {
+            self.inner.borrow_mut().heights.insert(key.to_owned(), height);
+        }
+    }
+
+    pub fn measured_height(&self, key: &str) -> Option<f32> {
+        self.inner.borrow().heights.get(key).copied()
+    }
+
+    pub fn animating(&self, now: Instant) -> bool {
+        self.inner.borrow().anims.values().any(|a| a.t.active(now))
+    }
+
+    /// 每帧 `Hub::render` 开头调用：返回当前视图里需要 `remeasure_items` 的行号集合（含刚播完需收尾的一帧），
+    /// 并清理已播完或属于旧视图的动画记录。
+    pub fn take_remeasure_rows(&self, view_key: &str, now: Instant) -> Vec<usize> {
+        let mut inner = self.inner.borrow_mut();
+        let mut rows: Vec<usize> = Vec::new();
+        let mut done: Vec<String> = Vec::new();
+        for (k, anim) in inner.anims.iter() {
+            if let Some(vk) = anim.view_key.as_deref() {
+                if vk != view_key {
+                    done.push(k.clone());
+                    continue;
+                }
+            }
+            if let Some(ix) = anim.row_ix {
+                if !rows.contains(&ix) {
+                    rows.push(ix);
+                }
+            }
+            if !anim.t.active(now) {
+                done.push(k.clone());
+            }
+        }
+        for k in done {
+            inner.anims.remove(&k);
+        }
+        rows.sort_unstable();
+        rows
+    }
+
+    /// 把折叠块正文包成可顺滑高度展开/收起的裁剪容器；静止收起时返回 `None`。
+    /// Open 态与 Animating 态保持完全相同的外/内层布局树结构，确保动画结束切换时 0px 位移跳变。
+    pub fn wrap(&self, key: &str, open: bool, now: Instant, build: impl FnOnce() -> AnyElement) -> Option<AnyElement> {
+        match self.state(key, open, now) {
+            DisclosureState::Closed => None,
+            DisclosureState::Open => Some(
+                DisclosureClip {
+                    key: key.to_owned(),
+                    child: div().w_full().flex_none().child(build()).into_any_element(),
+                    tracker: self.clone(),
+                    progress: None,
+                    opening: false,
+                }
+                .into_any_element(),
+            ),
+            DisclosureState::Animating { progress, opening } => {
+                let opacity = lerp(0.25, 1.0, progress);
+                Some(
+                    DisclosureClip {
+                        key: key.to_owned(),
+                        child: div().w_full().flex_none().opacity(opacity).child(build()).into_any_element(),
+                        tracker: self.clone(),
+                        progress: Some(progress),
+                        opening,
+                    }
+                    .into_any_element(),
+                )
+            }
+        }
+    }
+}
+
+/// 折叠内容高度裁剪容器：
+/// - 静止展开（`progress == None`）与动画态共用同一层 FlexColumn 外壳，仅切 `height: Auto` vs `px(clip_h)`，
+///   消除结束帧元素树切换带来的布局抖动与卡顿位移；
+/// - 内部 `flex_none()` 保持自然高度不压扁，动画态用 `with_content_mask` 裁剪并取整像素高度。
+pub struct DisclosureClip {
+    key: String,
+    child: AnyElement,
+    tracker: DisclosureTracker,
+    progress: Option<f32>,
+    opening: bool,
+}
+
+impl Element for DisclosureClip {
+    type RequestLayoutState = (LayoutId, bool);
+    type PrepaintState = ();
+
+    fn id(&self) -> Option<ElementId> { None }
+    fn source_location(&self) -> Option<&'static std::panic::Location<'static>> { None }
+
+    fn request_layout(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, (LayoutId, bool)) {
+        let child_id = self.child.request_layout(window, cx);
+        let mut style = Style::default();
+        style.display = Display::Flex;
+        style.flex_direction = FlexDirection::Column;
+        style.size.width = relative(1.0).into();
+
+        let clipped = if let Some(p) = self.progress {
+            let cached = self.tracker.measured_height(&self.key);
+            // 首次收起但还没测过高度时先按 Auto 渲染一帧量出自然高度，避免闪跳到 0。
+            if !self.opening && cached.is_none() {
+                false
+            } else {
+                // 展开首帧至少保留 2px 高度，防止列表在高度增量为 0 时误判贴底而重新开启 tail-follow。
+                let clip_h = match cached {
+                    Some(h) => {
+                        let raw = (h * p).round();
+                        if self.opening { raw.max(2.0).min(h.round()) } else { raw.max(0.0) }
+                    }
+                    None => 2.0,
+                };
+                style.size.height = px(clip_h).into();
+                style.overflow = Point { x: Overflow::Visible, y: Overflow::Hidden };
+                true
+            }
+        } else {
+            false
+        };
+
+        let outer_id = window.request_layout(style, [child_id], cx);
+        (outer_id, (child_id, clipped))
+    }
+
+    fn prepaint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        state: &mut (LayoutId, bool),
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        let (cid, clipped) = *state;
+        let child_bounds = window.layout_bounds(cid);
+        self.tracker.record_height(&self.key, f32::from(child_bounds.size.height));
+        if clipped {
+            window.with_content_mask(Some(ContentMask { bounds }), |window| {
+                self.child.prepaint(window, cx);
+            });
+        } else {
+            self.child.prepaint(window, cx);
+        }
+    }
+
+    fn paint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        state: &mut (LayoutId, bool),
+        _: &mut (),
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        let (_, clipped) = *state;
+        if clipped {
+            window.with_content_mask(Some(ContentMask { bounds }), |window| {
+                self.child.paint(window, cx);
+            });
+        } else {
+            self.child.paint(window, cx);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
 // 新消息浮现
 // ---------------------------------------------------------------------------------------------------------------------
 
@@ -437,6 +708,7 @@ pub struct MotionController {
     pub glider: SidebarGlider,
     pub arrivals: ArrivalTracker,
     pub pulse: PulseClock,
+    pub disclosures: DisclosureTracker,
     folds: HashMap<String, FoldTransition>,
     overlays: HashMap<String, OverlayAnim>,
     flashes: HashMap<String, Instant>,
@@ -461,6 +733,7 @@ impl MotionController {
             glider: SidebarGlider::default(),
             arrivals: ArrivalTracker::default(),
             pulse: PulseClock::new(now),
+            disclosures: DisclosureTracker::default(),
             folds: HashMap::new(),
             overlays: HashMap::new(),
             flashes: HashMap::new(),
@@ -520,6 +793,7 @@ impl MotionController {
         self.view.animating(now)
             || self.glider.animating(now)
             || self.arrivals.animating(now)
+            || self.disclosures.animating(now)
             || self.folds.values().any(|f| f.animating(now))
             || self.overlays.values().any(|o| o.animating(now))
             || self.hovers.values().any(|h| h.t.active(now))
@@ -850,5 +1124,56 @@ mod tests {
         c.glider.set_target(LEVEL_CARD, GliderRect { x: 0.0, y: 200.0, w: 212.0, h: 40.0 }, b);
         assert!(c.needs_frame(at(b, 100)));
         assert!(!c.needs_frame(at(b, 400)));
+    }
+
+    #[test]
+    fn disclosure_tracker_opens_reverses_closes_and_settles() {
+        let b = Instant::now();
+        let c = MotionController::new(b);
+        // 静止默认态不触发动画
+        assert_eq!(c.disclosures.state("k1", false, b), DisclosureState::Closed);
+        assert_eq!(c.disclosures.state("k1", true, b), DisclosureState::Open);
+        assert!(!c.needs_frame(b));
+
+        // 展开：0 -> 1，300ms
+        c.disclosures.toggle("k1", true, 3, "v1".into(), b);
+        assert!(c.needs_frame(at(b, 50)));
+        let mid = match c.disclosures.state("k1", true, at(b, 100)) {
+            DisclosureState::Animating { progress, opening } => {
+                assert!(opening);
+                assert!(progress > 0.0 && progress < 1.0);
+                progress
+            }
+            other => panic!("expected animating, got {other:?}"),
+        };
+        assert_eq!(c.disclosures.take_remeasure_rows("v1", at(b, 100)), vec![3]);
+
+        // 中途反向收起：从当前进度往回走，不跳回 1.0
+        c.disclosures.toggle("k1", false, 3, "v1".into(), at(b, 100));
+        match c.disclosures.state("k1", false, at(b, 150)) {
+            DisclosureState::Animating { progress, opening } => {
+                assert!(!opening);
+                assert!(progress < mid && progress > 0.0);
+            }
+            other => panic!("expected reversing close, got {other:?}"),
+        }
+
+        // 播完后：返回一次收尾行号并清理，随后回到静止（0 帧）
+        assert_eq!(c.disclosures.take_remeasure_rows("v1", at(b, 450)), vec![3]);
+        assert_eq!(c.disclosures.state("k1", false, at(b, 450)), DisclosureState::Closed);
+        assert!(c.disclosures.take_remeasure_rows("v1", at(b, 460)).is_empty());
+        assert!(!c.needs_frame(at(b, 460)));
+
+        // 切视图自动丢弃旧视图动画，不跨会话误触
+        c.disclosures.toggle("k2", true, 7, "v1".into(), at(b, 500));
+        assert!(c.disclosures.take_remeasure_rows("v2", at(b, 510)).is_empty());
+        assert!(!c.needs_frame(at(b, 510)));
+
+        // 非虚拟列表（如侧栏子栏）动画不产生 remeasure 行号，且不受切视图影响，播完自动清理
+        c.disclosures.toggle_static("sidebar-subnav-g1", true, at(b, 600));
+        assert!(c.needs_frame(at(b, 700)));
+        assert!(c.disclosures.take_remeasure_rows("v2", at(b, 700)).is_empty());
+        assert!(c.disclosures.take_remeasure_rows("v3", at(b, 950)).is_empty());
+        assert!(!c.needs_frame(at(b, 950)));
     }
 }

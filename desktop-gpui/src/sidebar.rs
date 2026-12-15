@@ -125,7 +125,6 @@ struct GliderHost {
     module_bounds: BoundsCell,
     now: Instant,
     color: Hsla,
-    bar_color: Hsla,
 }
 
 impl Element for GliderHost {
@@ -156,7 +155,7 @@ impl Element for GliderHost {
     }
 
     fn paint(&mut self, _: Option<&GlobalElementId>, _: Option<&InspectorElementId>, list_bounds: Bounds<Pixels>, _: &mut (), _: &mut (), window: &mut Window, cx: &mut App) {
-        let mut paint_rect = |level: usize, radius: f32, with_bar: bool| {
+        let mut paint_rect = |level: usize, radius: f32| {
             if !self.glider.is_gliding(level, self.now) {
                 return;
             }
@@ -168,16 +167,9 @@ impl Element for GliderHost {
                 size: size(px(r.w), px(r.h)),
             };
             window.paint_quad(fill(bounds, self.color).corner_radii(px(radius)));
-            if with_bar {
-                let bar = Bounds {
-                    origin: point(bounds.origin.x, bounds.origin.y + px(13.)),
-                    size: size(px(3.), px((r.h - 26.0).max(0.0))),
-                };
-                window.paint_quad(fill(bar, self.bar_color).corner_radii(px(3.)));
-            }
         };
-        paint_rect(motion::LEVEL_CARD, 12.0, true);
-        paint_rect(motion::LEVEL_MODULE, 8.0, false);
+        paint_rect(motion::LEVEL_CARD, 12.0);
+        paint_rect(motion::LEVEL_MODULE, 8.0);
         self.list.paint(window, cx);
     }
 }
@@ -670,7 +662,6 @@ impl Hub {
                         module_bounds: module_bounds_cell,
                         now,
                         color: self.btn.opacity(0.14),
-                        bar_color: self.btn,
                     }),
             )
             // 底部：成员与服务（数字是已连接的成员数）、主题背景。
@@ -1023,18 +1014,7 @@ impl Hub {
             .cursor_pointer()
             .when(is_dragging_self, |d| d.opacity(0.45))
             .when(active, |d| {
-                let d = d.when(!gliding_card, |d| {
-                    d.bg(self.btn.opacity(0.14)).child(
-                        div()
-                            .absolute()
-                            .left_0()
-                            .top(px(13.))
-                            .w(px(3.))
-                            .h(px(34.))
-                            .rounded(px(3.))
-                            .bg(self.btn),
-                    )
-                });
+                let d = d.when(!gliding_card, |d| d.bg(self.btn.opacity(0.14)));
                 capture_bounds(d, card_bounds_cell.clone())
             })
             .when(!active, |d| {
@@ -1257,18 +1237,23 @@ impl Hub {
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                         .on_click(cx.listener(move |this, _, _, cx| {
                             cx.stop_propagation();
-                            if this.expanded.as_deref() == Some(&id_expand) {
-                                this.expanded = None;
+                            let next = if this.expanded.as_deref() == Some(&id_expand) {
+                                None
                             } else {
-                                this.expanded = Some(id_expand.clone());
-                                this.motion.open_fold(&format!("fold-{id_expand}"));
-                            }
+                                Some(id_expand.clone())
+                            };
+                            this.set_sidebar_expanded(next);
                             cx.notify();
                         })),
                 )
             });
 
-        if !expanded {
+        let subnav_key = format!("sidebar-subnav-{id}");
+        let now = self.motion.now();
+        if matches!(
+            self.motion.disclosures.state(&subnav_key, expanded, now),
+            motion::DisclosureState::Closed
+        ) {
             return div().child(row).into_any_element();
         }
         let leader = self.leader.clone();
@@ -1439,23 +1424,27 @@ impl Hub {
                     .into_any_element(),
             );
         }
-        let fold_key = format!("fold-{id}");
+        // 所有上下间距收进 DisclosureClip 内部（不放在外层 .mb(5.)），避免收起末帧突然跳 5px。
         let subnav = div()
-            .relative()
-            .mt(px(3.))
-            .mb(px(4.))
-            .ml(px(32.))
-            .pl(px(9.))
-            .border_l_1()
-            .border_color(rgba(0xa598d859))
-            .flex()
-            .flex_col()
-            .gap(px(2.))
-            .children(kids);
+            .w_full()
+            .pt(px(3.))
+            .pb(px(9.))
+            .pl(px(32.))
+            .child(
+                div()
+                    .relative()
+                    .pl(px(9.))
+                    .border_l_1()
+                    .border_color(rgba(0xa598d859))
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.))
+                    .children(kids),
+            );
+        let wrapped = self.motion.disclosures.wrap(&subnav_key, expanded, now, || subnav.into_any_element());
         div()
-            .mb(px(5.))
             .child(row)
-            .child(self.motion.apply_fold_in(&fold_key, subnav))
+            .children(wrapped)
             .into_any_element()
     }
 }

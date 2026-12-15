@@ -10,14 +10,19 @@ use std::{
 };
 
 use gpui_kit::{
-    component::{input::{Textarea, TextareaState}, message_scroller::MessageScroller},
+    base::{InteractiveElementExt as _, ScrollBounce},
+    component::{
+        input::{Textarea, TextareaState},
+        message_scroller::MessageScroller,
+        scroll::{Scrollbar, ScrollbarMode},
+    },
     prelude::FluentBuilder as _, *,
 };
 use serde_json::json;
 
 use crate::{
     data::{self, entry_busy, Attachment, Entry},
-    harness_key, inquiries::IGNORED_ANSWER, md, prefs,
+    harness_key, inquiries::IGNORED_ANSWER, md, motion, prefs,
     snapshot::base_agent,
     text::{Kind as TextKind, Paragraph, Span},
     thumb,
@@ -154,6 +159,7 @@ thread_local! {
     // 思考 / 工具的展开：用户点过的记下来，没点过的按默认（思考中展开、其余收起）。
     static CHOSEN: RefCell<HashMap<String, bool>> = RefCell::new(HashMap::new());
     static SCROLLS: RefCell<HashMap<String, ScrollHandle>> = RefCell::new(HashMap::new());
+    static BOX_FOCUSES: RefCell<HashMap<String, FocusHandle>> = RefCell::new(HashMap::new());
     static OPENING_CLIENT: Cell<bool> = Cell::new(false);
     static DRAG: RefCell<Option<ComposerDrag>> = RefCell::new(None);
     // 失败重试复用同一个 messageId（后端据此幂等）；正在停下上一条回复、停下后再发的会话。
@@ -179,6 +185,10 @@ pub fn disclosed(key: &str, default: bool) -> bool { CHOSEN.with(|m| m.borrow().
 
 fn scroll_handle(key: &str) -> ScrollHandle { SCROLLS.with(|m| m.borrow_mut().entry(key.to_string()).or_default().clone()) }
 
+fn box_focus_handle(key: &str, cx: &mut App) -> FocusHandle {
+    BOX_FOCUSES.with(|m| m.borrow_mut().entry(key.to_string()).or_insert_with(|| cx.focus_handle()).clone())
+}
+
 /// 把一个铺满父元素的浮层放到整个窗口上（页面只占右侧，弹窗要盖住侧栏）。
 fn window_overlay(window: &Window, child: AnyElement) -> AnyElement {
     let vp = window.viewport_size();
@@ -186,10 +196,22 @@ fn window_overlay(window: &Window, child: AnyElement) -> AnyElement {
 }
 
 impl Hub {
-    /// 展开 / 收起一块（思考、工具）；行高变了，通知虚拟列表重新量这一行。
+    /// 展开 / 收起一块（思考、工具）：解除 tail 吸底锁定以保持本行不动、向下展开，并起播高度展开/收起动效。
     pub fn toggle_disclosure(&mut self, key: String, now: bool, ix: usize, cx: &mut Context<Self>) {
-        CHOSEN.with(|m| m.borrow_mut().insert(key, !now));
-        self.scroller.update(cx, |s, cx| s.remeasure_items(ix..ix + 1, cx));
+        let next = !now;
+        CHOSEN.with(|m| m.borrow_mut().insert(key.clone(), next));
+        let view_key = self.current_view_key();
+        self.motion.disclosures.toggle(&key, next, ix, view_key, Instant::now());
+        let top = self.scroller.read(cx).logical_scroll_top();
+        self.scroller.update(cx, |s, cx| {
+            // 列表贴底跟随时 remeasure 会把底边粘住、把点击行往上顶飞；先钉死当前视口顶部偏移再重测。
+            if s.is_following_tail() && top.item_ix < s.item_count() {
+                s.scroll_to_offset(top, cx);
+            }
+            if ix < s.item_count() {
+                s.remeasure_items(ix..ix + 1, cx);
+            }
+        });
         cx.notify();
     }
 
@@ -440,9 +462,96 @@ pub fn composer_drag_root(root: Div, cx: &mut Context<Hub>) -> Div {
 
 // ---------------- 思考 / 工具的展开视图（私聊 chat 与成员会话 room 各一套数值） ----------------
 
+/// 限高可滚动容器（带常显细垂直滑条，对齐 Tauri 版 overflow: auto + overscroll-behavior: contain）：
+/// - `outer` 负责圆角、底色、边框与 `max_h` 裁边，不直接承载内容，避免 GPUI 在同节点 `max_h + overflow_y_scroll` 下截断文本；
+/// - 中层 `scroll_area` 挂 `overflow_y_scroll` + `track_scroll` + `lock_scroll_axis`，并包一层 `gpui_kit::base::ScrollBounce`：
+///   外层 `MessageScroller` 同样用 `ScrollBounce` 在 Capture 阶段按全局 `ScrollOwner` 抢占滚轮，
+///   内层包 `ScrollBounce` 才能在 Capture 阶段覆盖 `ScrollOwner` 接管滚轮并阻止穿透到主会话（不溢出时不抢占）；
+/// - 内层 `content` 设 `flex_none()` 且不挂 `max_h`，确保长文本/多行输出完整排版并可滚到底；
+/// - 点击/拖滑条时把焦点转给本框，支持键盘上下翻页。
+fn scrollable_box(
+    id: impl Into<SharedString>,
+    handle: &ScrollHandle,
+    max_h: f32,
+    outer: Div,
+    content: Div,
+    cx: &mut App,
+) -> Stateful<Div> {
+    let id: SharedString = id.into();
+    let area_id = SharedString::from(format!("{id}-area"));
+    let bounce_id = SharedString::from(format!("{id}-bounce"));
+    let sb_id = SharedString::from(format!("{id}-sb"));
+    let focus = box_focus_handle(id.as_ref(), cx);
+    let click_focus = focus.clone();
+    let h_key = handle.clone();
+    let scroll_area = div()
+        .id(area_id)
+        .w_full()
+        .min_w_0()
+        .min_h_0()
+        .flex()
+        .flex_col()
+        .overflow_y_scroll()
+        .track_scroll(handle)
+        .lock_scroll_axis()
+        .child(content.w_full().min_w_0().flex_none());
+    outer
+        .id(id)
+        .w_full()
+        .min_w_0()
+        .max_h(px(max_h))
+        .relative()
+        .flex()
+        .flex_col()
+        .overflow_hidden()
+        .track_focus(&focus)
+        // 点击或拖动框内/滑条时把焦点转给当前框，不让外层 msg-area 抢焦点。
+        .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+            window.focus(&click_focus, cx);
+            cx.stop_propagation();
+        })
+        .on_key_down(move |ev: &KeyDownEvent, window, cx| {
+            if ev.keystroke.modifiers.control || ev.keystroke.modifiers.alt {
+                return;
+            }
+            let max_y = h_key.max_offset().y;
+            if max_y <= px(0.5) {
+                return;
+            }
+            let cur = h_key.offset();
+            let page = (h_key.bounds().size.height - px(24.)).max(px(60.));
+            let next_y = match ev.keystroke.key.as_str() {
+                "up" => Some((cur.y + px(40.)).min(px(0.))),
+                "down" => Some((cur.y - px(40.)).max(-max_y)),
+                "pageup" => Some((cur.y + page).min(px(0.))),
+                "pagedown" => Some((cur.y - page).max(-max_y)),
+                "home" => Some(px(0.)),
+                "end" => Some(-max_y),
+                _ => None,
+            };
+            if let Some(y) = next_y {
+                h_key.set_offset(point(cur.x, y));
+                window.refresh();
+                cx.stop_propagation();
+            }
+        })
+        .child(ScrollBounce::new(bounce_id, handle, scroll_area))
+        .child(
+            div()
+                .absolute()
+                .inset_0()
+                .child(
+                    Scrollbar::vertical(handle)
+                        .id(sb_id)
+                        .mode(ScrollbarMode::Always)
+                        .viewport_from_layout(),
+                ),
+        )
+}
+
 /// 思考：收起一行「› 已思考 / 思考中」，点开看全文。chat 的数值照 .thought（11px/18.15、最高 220），
 /// room 照 .agent-turn-thought（等宽 12px/1.85、最高 250、左 2px 线）。流式贴底：已经在底部才继续跟。
-pub fn thought_view(key: String, text: &str, live: bool, ix: usize, member: bool, hub: &WeakEntity<Hub>) -> AnyElement {
+pub fn thought_view(key: String, text: &str, live: bool, ix: usize, member: bool, hub: &WeakEntity<Hub>, disclosures: &motion::DisclosureTracker, now: Instant, cx: &mut App) -> AnyElement {
     let open = disclosed(&key, live);
     let handle = scroll_handle(&key);
     if open && live {
@@ -450,22 +559,38 @@ pub fn thought_view(key: String, text: &str, live: bool, ix: usize, member: bool
         if max <= px(0.) || (-handle.offset().y + px(8.)) >= max { handle.scroll_to_bottom(); }
     }
     let (toggle_key, hub) = (key.clone(), hub.clone());
-    let pill = div().id(SharedString::from(format!("thought-{key}"))).flex().items_center().gap(px(6.)).px(px(8.)).py(px(if member { 2. } else { 3. })).rounded_full()
-        .bg(rgba(0xffffff61)).border_1().border_color(rgba(0xffffffa8)).cursor_pointer().hover(|d| d.bg(rgba(0xffffffb3)))
+    let pill = div().id(SharedString::from(format!("thought-{key}"))).flex().items_center().gap(px(5.)).py(px(2.)).cursor_pointer()
         .text_size(px(if member { 12. } else { 11. })).text_color(rgb(if member { 0x8993a2 } else { 0x7b838d }))
+        .hover(|d| d.text_color(rgb(0x4b5373)))
         .on_click(move |_, _, cx| { let (k, h) = (toggle_key.clone(), hub.clone()); let _ = h.update(cx, |this, cx| this.toggle_disclosure(k, open, ix, cx)); })
         .child(div().text_size(px(12.)).child(if open { "⌄" } else { "›" }))
         .child(if live { "思考中…" } else { "已思考" });
-    let body = open.then(|| {
-        let base = div().id(SharedString::from(format!("thought-body-{key}"))).track_scroll(&handle).overflow_y_scroll().mt(px(if member { 10. } else { 6. }));
-        if member {
-            base.max_h(px(250.)).pl(px(14.)).py(px(4.)).border_l_2().border_color(rgb(0xe7ebf1)).font_family(ui::MONO).text_size(px(12.)).line_height(px(22.2)).text_color(rgb(0x8490a2)).child(text.to_string())
+    let body = disclosures.wrap(&key, open, now, || {
+        let box_el = if member {
+            scrollable_box(
+                format!("thought-body-{key}"),
+                &handle,
+                250.,
+                div().border_l_2().border_color(rgb(0xe7ebf1)),
+                div().pl(px(14.)).pr(px(14.)).py(px(4.)).font_family(ui::MONO).text_size(px(12.)).line_height(px(22.2)).text_color(rgb(0x8490a2)).child(text.to_string()),
+                cx,
+            )
         } else {
-            base.max_h(px(220.)).px(px(11.)).py(px(9.)).rounded_tr(px(8.)).rounded_br(px(8.)).border_l_2().border_color(rgb(0xdfe2e6)).bg(rgba(0xffffff4d))
-                .child(Paragraph::new(vec![Span { text: text.to_string(), kind: TextKind::Plain }], 11., 18.15, rgb(0x6a727c).into()))
-        }
+            scrollable_box(
+                format!("thought-body-{key}"),
+                &handle,
+                220.,
+                div().rounded_tr(px(8.)).rounded_br(px(8.)).border_l_2().border_color(rgb(0xdfe2e6)).bg(rgba(0xffffff4d)),
+                div().pl(px(11.)).pr(px(14.)).py(px(9.)).child(Paragraph::new(vec![Span { text: text.to_string(), kind: TextKind::Plain }], 11., 18.15, rgb(0x6a727c).into())),
+                cx,
+            )
+        };
+        div().w_full().pt(px(if member { 10. } else { 6. })).child(box_el).into_any_element()
     });
-    div().flex().flex_col().items_start().mt(px(if member { 0. } else { 8. })).mb(px(if member { 14. } else { 6. })).child(pill).children(body).into_any_element()
+    div().w_full().flex().flex_col().items_start()
+        .when(member, |d| d.mb(px(14.)))
+        .when(!member, |d| d.pl(px(3.)).mt(px(8.)).mb(px(6.)))
+        .child(pill).children(body).into_any_element()
 }
 
 /// 工具块里输入/输出 `pre` 的三套数值，全部照 `src/` 的 CSS：
@@ -482,43 +607,63 @@ enum ToolPre {
     Agent,
 }
 
-fn tool_pre(text: &str, kind: ToolPre, key: &str) -> Stateful<Div> {
-    let (mt, mb, ml, px_, py_, radius, max, size, line, bg, color) = match kind {
+fn tool_pre(text: &str, kind: ToolPre, key: &str, cx: &mut App) -> Div {
+    let (pt, pb, pl, px_, py_, radius, max, size, line, bg, color) = match kind {
         ToolPre::Inline => (4., 6., 26., 10., 8., 6., 220., 11., 17.6, rgba(0xffffff4d), 0x57677b),
         ToolPre::Event => (5., 0., 0., 7., 7., 5., 180., 10., 16., rgba(0xffffffff), 0x737d89),
         ToolPre::Agent => (8., 8., 0., 12., 10., 6., 280., 12., 20.4, rgba(0xf7f8faff), 0x748195),
     };
-    div().id(SharedString::from(key.to_string())).overflow_y_scroll().max_h(px(max))
-        .mt(px(mt)).mb(px(mb)).ml(px(ml)).px(px(px_)).py(px(py_)).rounded(px(radius)).bg(bg).font_family(ui::MONO)
-        .text_size(px(size)).line_height(px(line)).text_color(rgb(color)).child(text.to_string())
+    let handle = scroll_handle(key);
+    let inner = scrollable_box(
+        key.to_string(),
+        &handle,
+        max,
+        div().rounded(px(radius)).bg(bg),
+        div()
+            .pl(px(px_))
+            .pr(px(px_ + 6.))
+            .py(px(py_))
+            .font_family(ui::MONO)
+            .text_size(px(size))
+            .line_height(px(line))
+            .text_color(rgb(color))
+            .child(text.to_string()),
+        cx,
+    );
+    div().w_full().min_w_0().pt(px(pt)).pb(px(pb)).pl(px(pl)).child(inner)
 }
 
 /// 穿插在回复里的单次工具调用（tool_activity.ts 的 toolLine）：「›_ 标题 [进行中/失败]」，点开看输入输出。
 /// `member` = 成员会话页（agent_transcript.css 的 `.agent-tool-detail`：左边缩进 15px、块间距 9px）。
-pub fn tool_line(entry_id: &str, e: &RunToolEvent, ix: usize, member: bool, hub: &WeakEntity<Hub>) -> AnyElement {
+pub fn tool_line(entry_id: &str, e: &RunToolEvent, ix: usize, member: bool, hub: &WeakEntity<Hub>, disclosures: &motion::DisclosureTracker, now: Instant, cx: &mut App) -> AnyElement {
     let key = format!("tool:{entry_id}:{}", e.event_id);
     let open = disclosed(&key, false);
     let status = match e.status.as_str() { "running" => "进行中", "failed" => "失败", _ => "" };
     let glyph_bg = match e.status.as_str() { "running" => 0x6f8fb8, "failed" => 0xc46a6a, _ => 0x9aa3ad };
     let (k, hub) = (key.clone(), hub.clone());
     let head_color = if member { 0x748195 } else { 0x7b838d };
-    div().flex().flex_col()
-        .when(member, |d| d.ml(px(15.)).mt(px(9.)))
-        .when(!member, |d| d.mx(px(2.)).my(px(4.)))
+    let body = disclosures.wrap(&key, open, now, || {
+        div().w_full().children(
+            [e.input.as_deref(), e.output.as_deref()].into_iter().flatten().filter(|t| !t.is_empty()).enumerate()
+                .map(|(i, t)| tool_pre(t, if member { ToolPre::Agent } else { ToolPre::Inline }, &format!("{key}-pre{i}"), cx))
+        ).into_any_element()
+    });
+    div().w_full().flex().flex_col()
+        .when(member, |d| d.mt(px(9.)))
+        .when(!member, |d| d.pl(px(3.)).my(px(4.)))
         .text_size(px(12.)).text_color(rgb(head_color)).min_w_0()
-        .child(div().id(SharedString::from(key.clone())).flex().items_center().gap(px(8.)).px(px(4.)).py(px(3.)).rounded(px(6.)).cursor_pointer().hover(|d| d.bg(rgb(0xf0f2f4)))
+        .child(div().id(SharedString::from(key.clone())).flex().items_center().gap(px(8.)).pl(px(0.)).pr(px(4.)).py(px(3.)).rounded(px(6.)).cursor_pointer().hover(|d| d.bg(rgb(0xf0f2f4)))
             .on_click(move |_, _, cx| { let (k, h) = (k.clone(), hub.clone()); let _ = h.update(cx, |this, cx| this.toggle_disclosure(k, open, ix, cx)); })
-            .child(div().flex_none().px(px(3.)).py(px(1.)).rounded(px(3.)).bg(rgb(glyph_bg)).font_family(ui::MONO).text_size(px(10.)).font_weight(FontWeight::SEMIBOLD).text_color(white()).child("›_"))
+            // 显式行高 12px（对齐 styles.css .tool-glyph 的 10px Cascadia Code normal 行高），避免 GPUI 默认 1.618 行高把小图标上下拉过宽。
+            .child(div().flex_none().px(px(3.)).py(px(1.)).rounded(px(3.)).bg(rgb(glyph_bg)).font_family(ui::MONO).text_size(px(10.)).line_height(px(12.)).font_weight(FontWeight::SEMIBOLD).text_color(white()).child("›_"))
             .child(div().min_w_0().truncate().child(if e.title.is_empty() { e.kind.clone() } else { e.title.clone() }))
             .when(!status.is_empty(), |d| d.child(div().flex_none().text_color(rgb(0xa0a8b2)).child(status))))
-        .when(open, |d| d.child(div().children(
-            [e.input.as_deref(), e.output.as_deref()].into_iter().flatten().filter(|t| !t.is_empty()).enumerate()
-                .map(|(i, t)| tool_pre(t, if member { ToolPre::Agent } else { ToolPre::Inline }, &format!("{key}-pre{i}"))))))
+        .children(body)
         .into_any_element()
 }
 
 /// 没有位置标记的工具调用汇总（tool_activity.ts 的 toolActivity）：「› 最近一项  完成 · N 项」，点开逐项看。
-pub fn tool_summary(entry_id: &str, events: &[RunToolEvent], ix: usize, member: bool, hub: &WeakEntity<Hub>) -> Option<AnyElement> {
+pub fn tool_summary(entry_id: &str, events: &[RunToolEvent], ix: usize, member: bool, hub: &WeakEntity<Hub>, disclosures: &motion::DisclosureTracker, now: Instant, cx: &mut App) -> Option<AnyElement> {
     let last = events.last()?;
     let key = format!("tools:{entry_id}");
     let open = disclosed(&key, false);
@@ -529,25 +674,30 @@ pub fn tool_summary(entry_id: &str, events: &[RunToolEvent], ix: usize, member: 
         .child(div().flex_none().text_color(rgb(FAINT)).child(if open { "⌄" } else { "›" }))
         .child(div().min_w_0().truncate().child(if last.title.is_empty() { last.kind.clone() } else { last.title.clone() }))
         .child(div().flex_none().text_size(px(11.)).text_color(rgb(0x8491a1)).child(format!("{} · {} 项", data::tool_status(&last.status), events.len())));
-    let history = open.then(|| {
+    let history = disclosures.wrap(&key, open, now, || {
         let handle = scroll_handle(&format!("{key}-history"));
-        let mut list = div().id(SharedString::from(format!("{key}-history"))).track_scroll(&handle).overflow_y_scroll().max_h(px(240.)).ml(px(if member { 15. } else { 4. })).mt(px(4.)).flex().flex_col();
+        let mut list = div().flex().flex_col().pr(px(10.));
         for ev in events {
             let ek = format!("tooldetail:{entry_id}:{}", ev.event_id);
             let eopen = disclosed(&ek, false);
             let (k, hub3) = (ek.clone(), hub.clone());
             let title = if ev.title.is_empty() { ev.kind.clone() } else { ev.title.clone() };
+            let detail_body = disclosures.wrap(&ek, eopen, now, || {
+                div().w_full().children([ev.input.as_deref(), ev.output.as_deref()].into_iter().flatten().filter(|t| !t.is_empty()).enumerate()
+                    .map(|(i, t)| tool_pre(t, if member { ToolPre::Agent } else { ToolPre::Event }, &format!("{ek}-pre{i}"), cx))).into_any_element()
+            });
             list = list.child(div().mt(px(if member { 9. } else { 5. })).px(px(if member { 0. } else { 8. })).py(px(if member { 0. } else { 6. })).text_color(rgb(0x748195))
                 .when(!member, |d| d.border_l_2().border_color(rgb(0xdfe3e8)).bg(rgba(0xffffff4d)))
                 .child(div().id(SharedString::from(ek.clone())).flex().items_center().justify_between().gap(px(10.)).text_size(px(12.)).cursor_pointer()
                     .on_click(move |_, _, cx| { let (k, h) = (k.clone(), hub3.clone()); let _ = h.update(cx, |this, cx| this.toggle_disclosure(k, eopen, ix, cx)); })
                     .child(div().min_w_0().truncate().child(title)).child(div().flex_none().text_color(rgb(0x9ca6b3)).child(data::tool_status(&ev.status))))
-                .when(eopen, |d| d.child(div().children([ev.input.as_deref(), ev.output.as_deref()].into_iter().flatten().filter(|t| !t.is_empty()).enumerate()
-                    .map(|(i, t)| tool_pre(t, if member { ToolPre::Agent } else { ToolPre::Event }, &format!("{ek}-pre{i}")))))));
+                .children(detail_body));
         }
-        list
+        div().w_full().pt(px(4.)).pl(px(if member { 15. } else { 4. }))
+            .child(scrollable_box(format!("{key}-history"), &handle, 240., div(), list, cx))
+            .into_any_element()
     });
-    Some(div().flex().flex_col().items_start().my(px(6.)).child(head).children(history).into_any_element())
+    Some(div().w_full().flex().flex_col().items_start().when(!member, |d| d.pl(px(3.))).my(px(6.)).child(head).children(history).into_any_element())
 }
 
 /// 回复里还没被「穿插」带走的工具调用（旧消息没有位置标记）。
@@ -1315,7 +1465,7 @@ pub fn page(hub: &mut Hub, narrow: bool, window: &mut Window, cx: &mut Context<H
     let arrive = arrive_frames(hub, &conversation.id, rows.iter().map(|e| e.id.as_str()));
     let mut questions: HashMap<String, Vec<ChatQuestion>> = HashMap::new();
     for q in detail.chat_questions.iter() { questions.entry(q.message_id.clone()).or_default().push(q.clone()); }
-    let ctx = Rc::new(RowCx { direct, conversation: conversation.id.clone(), faces, names, questions, hub: cx.weak_entity(), btn: hub.btn, btn_soft: hub.btn_soft, thumbs: hub.thumbs.clone() });
+    let ctx = Rc::new(RowCx { direct, conversation: conversation.id.clone(), faces, names, questions, hub: cx.weak_entity(), btn: hub.btn, btn_soft: hub.btn_soft, thumbs: hub.thumbs.clone(), disclosures: hub.motion.disclosures.clone(), now: hub.motion.now() });
     let empty = rows.is_empty();
     // Tauri 的普通私聊/群聊没有「回到最新」浮动按钮（只有成员会话的 agent_transcript 有），所以这里关掉。
     let list = MessageScroller::new("chat", hub.scroller.clone(), move |ix, _, cx| arrive_wrap(row(&rows[ix], ix, &ctx, cx), arrive.get(&rows[ix].id)))
@@ -1656,6 +1806,8 @@ pub struct RowCx {
     pub btn: Hsla,
     pub btn_soft: Hsla,
     pub thumbs: Entity<Thumbs>,
+    pub disclosures: motion::DisclosureTracker,
+    pub now: Instant,
 }
 
 /// .bubble：自己发的淡紫蓝渐变气泡（右），成员回复透明 / 淡白（左）。
@@ -1760,8 +1912,8 @@ fn row(e: &Entry, ix: usize, c: &RowCx, cx: &mut App) -> AnyElement {
             let last = flow.len().saturating_sub(1);
             for (k, part) in flow.iter().enumerate() {
                 match part.kind {
-                    data::FlowKind::Thought => parts.push(thought_view(format!("{}:{k}", e.id), &part.text, busy && k == last, ix, false, hub)),
-                    data::FlowKind::Tool => if let Some(ev) = e.tools.iter().find(|t| t.event_id == part.text) { parts.push(tool_line(&e.id, ev, ix, false, hub)); },
+                    data::FlowKind::Thought => parts.push(thought_view(format!("{}:{k}", e.id), &part.text, busy && k == last, ix, false, hub, &c.disclosures, c.now, cx)),
+                    data::FlowKind::Tool => if let Some(ev) = e.tools.iter().find(|t| t.event_id == part.text) { parts.push(tool_line(&e.id, ev, ix, false, hub, &c.disclosures, c.now, cx)); },
                     data::FlowKind::Text => parts.push(bubble_for(&part.text, k, cx)),
                     // main.ts：插话之前的回复留在原处，插话按你自己的消息画在后面，之后的回复在插话下面另起一条。
                     data::FlowKind::Steer => if let Some(s) = e.steers.get(&part.text) {
@@ -1789,8 +1941,8 @@ fn row(e: &Entry, ix: usize, c: &RowCx, cx: &mut App) -> AnyElement {
         None => {
             if direct && !own {
                 let plain = data::plain_thought(&e.thought);
-                if !plain.is_empty() { parts.push(thought_view(format!("{}:plain", e.id), &plain, busy, ix, false, hub)); }
-                if let Some(t) = tool_summary(&e.id, &loose_tools(e, None), ix, false, hub) { parts.push(t); }
+                if !plain.is_empty() { parts.push(thought_view(format!("{}:plain", e.id), &plain, busy, ix, false, hub, &c.disclosures, c.now, cx)); }
+                if let Some(t) = tool_summary(&e.id, &loose_tools(e, None), ix, false, hub, &c.disclosures, c.now, cx) { parts.push(t); }
             }
             let empty_hint = if e.status == "streaming" { "正在等待回复…".to_string() }
                 else if e.status == "interrupted" { "已停止，尚无回复内容。".to_string() }
