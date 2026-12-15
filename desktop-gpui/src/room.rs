@@ -293,7 +293,7 @@ impl Hub {
         });
         let handle = crate::chat::composer_handle(self, th, cx);
         let can_send = !sending && !blocked && !self.is_staging(&chat);
-        let composer = div().id("room-composer").flex_none().border_t_1().border_color(rgba(LINE)).px(px(24.)).pt(px(12.)).pb(px(14.)).flex().flex_col().gap(px(8.)).mx(px(-20.)).mt(px(6.))
+        let composer = div().id("room-composer").relative().flex_none().border_t_1().border_color(rgba(LINE)).px(px(24.)).pt(px(12.)).pb(px(14.)).flex().flex_col().gap(px(8.)).mx(px(-20.)).mt(px(6.))
             .on_drop(cx.listener(move |this, paths: &ExternalPaths, _, cx| this.stage_external_paths_for_room(chat_drop.clone(), paths.paths().to_vec(), cx)))
             .child(handle)
             .when_some(tray, |d, t| d.child(t))

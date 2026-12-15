@@ -148,6 +148,20 @@ pub fn hover_tip(text: impl Into<SharedString>) -> impl Fn(&mut Window, &mut App
 }
 
 /// 一圈「描边」：网页里是 box-shadow 0 0 0 Npx，GPUI 用扩散半径为 N 的零模糊阴影。
+/// 圆形（或大圆角）元素外的一圈（CSS `box-shadow: 0 0 0 Wpx`）。gpui 画 spread 阴影时圆角不跟着放大，
+/// 小圆外那圈会画成圆角方框；所以改成一块四边各大出 `w`、圆角 `radius` 的底板，放在被圈元素前面（底下）。
+/// 父元素要 `relative`（或本身 absolute），且不能有自己的底色（底色会盖在底板下面，看不到圈）。
+pub fn ring_plate(w: f32, radius: f32, color: Hsla) -> Div {
+    div().absolute().top(px(-w)).left(px(-w)).right(px(-w)).bottom(px(-w)).rounded(px(radius)).bg(color)
+}
+
+/// 带外圈的圆点：`size` 大小可接着定位，`halo` 为 `None` 时就是普通圆点。
+pub fn ringed_dot(size: f32, color: impl Into<Hsla>, halo: Option<(Hsla, f32)>) -> Div {
+    div().relative().size(px(size)).flex_none()
+        .when_some(halo, |d, (c, w)| d.child(ring_plate(w, size / 2. + w, c)))
+        .child(div().size_full().rounded_full().bg(color.into()))
+}
+
 pub fn ring(color: Hsla, width: f32) -> BoxShadow {
     BoxShadow {
         color,
@@ -255,18 +269,26 @@ pub fn group_face_of(value: Option<&str>) -> Face {
 
 /// 头像：图片铺满、纯色写首字、纯色群头像画白色群图标；外圈一道白边 + 淡紫投影（avatar 的 box-shadow）。
 pub fn face(f: &Face, size: f32, radius: f32, ring_w: f32) -> AnyElement {
-    let shadow = if ring_w > 0. {
-        let mut s = vec![ring(rgba(0xfffffff2).into(), ring_w)];
-        if ring_w < 2. {
-            s.push(BoxShadow {
-                color: rgba(0x7e74be47).into(),
-                offset: point(px(0.), px(3.)),
-                blur_radius: px(10.),
-                spread_radius: px(0.),
-                inset: false,
-            });
-        }
-        s
+    let face = face_body(f, size, radius, ring_w);
+    if ring_w <= 0. {
+        return face;
+    }
+    // 白圈（box-shadow: 0 0 0 Wpx 白 .95）垫在底下，见 ring_plate。
+    div().relative().size(px(size)).flex_none()
+        .child(ring_plate(ring_w, radius + ring_w, rgba(0xfffffff2).into()))
+        .child(face)
+        .into_any_element()
+}
+
+fn face_body(f: &Face, size: f32, radius: f32, ring_w: f32) -> AnyElement {
+    let shadow = if ring_w > 0. && ring_w < 2. {
+        vec![BoxShadow {
+            color: rgba(0x7e74be47).into(),
+            offset: point(px(0.), px(3.)),
+            blur_radius: px(10.),
+            spread_radius: px(0.),
+            inset: false,
+        }]
     } else {
         Vec::new()
     };
@@ -343,21 +365,23 @@ pub fn face_with_badge(
                 .absolute()
                 .right(px(offset))
                 .bottom(px(offset))
-                .min_w(px(badge_h))
-                .h(px(badge_h))
-                .px(px(3.))
-                .rounded(px(badge_h / 2.0))
-                .bg(btn)
-                .shadow(vec![ring(white(), 1.5)])
-                .flex()
-                .items_center()
-                .justify_center()
-                .font_family("Segoe UI")
-                .text_size(px(font_sz))
-                .line_height(px(badge_h))
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(white())
-                .child(num.to_string()),
+                .child(ring_plate(1.5, badge_h / 2.0 + 1.5, white()))
+                .child(div()
+                    .min_w(px(badge_h))
+                    .h(px(badge_h))
+                    .px(px(3.))
+                    .rounded(px(badge_h / 2.0))
+                    .bg(btn)
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .font_family("Segoe UI")
+                    .text_size(px(font_sz))
+                    .line_height(px(badge_h))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(white())
+                    .child(num.to_string()),
+                ),
         )
         .into_any_element()
 }
@@ -836,7 +860,8 @@ pub fn estimate_textarea_height(
 }
 
 /// 输入框顶部 9px 隐形拖拽调高把手（theme.css .composer-resizer，G-027）：
-/// 悬停或拖动时亮起 `btn` 细线，双击恢复默认高度。
+/// 悬停或拖动时亮起 `btn` 细线，双击恢复默认高度。绝对定位压在输入带顶线上下各 4px（`top: -5px`），
+/// 不占排版；输入带要 `relative`，把手放第一个子元素，免得盖住往上弹的浮层。
 #[allow(dead_code)]
 pub fn composer_resizer(
     id: impl Into<ElementId>,
@@ -849,9 +874,11 @@ pub fn composer_resizer(
     div()
         .id(id)
         .group(group_id.clone())
-        .w_full()
+        .absolute()
+        .left_0()
+        .right_0()
+        .top(px(-5.))
         .h(px(9.))
-        .mt(px(-5.))
         .cursor_ns_resize()
         .flex()
         .items_center()
@@ -866,9 +893,9 @@ pub fn composer_resizer(
         .child(
             div()
                 .w_full()
-                .h(px(if dragging { 2. } else { 1. }))
+                .h(px(1.))
                 .bg(if dragging { btn } else { transparent_black() })
-                .group_hover(group_id, move |d| d.h(px(2.)).bg(btn.opacity(0.75))),
+                .group_hover(group_id, move |d| d.bg(btn)),
         )
 }
 

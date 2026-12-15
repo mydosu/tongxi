@@ -850,13 +850,11 @@ impl Hub {
             .px(px(4.))
             .pt(px(4.))
             .pb(px(6.))
-            .child(
-                div()
-                    .size(px(9.))
-                    .rounded_full()
-                    .bg(if brain_busy { rgb(0x4a9f7b) } else { rgb(0xc6c9d8) })
-                    .shadow(vec![ui::ring(rgba(dot_ring_color).into(), dot_ring_spread)]),
-            )
+            .child(ui::ringed_dot(
+                9.,
+                if brain_busy { rgb(0x4a9f7b) } else { rgb(0xc6c9d8) },
+                Some((rgba(dot_ring_color).into(), dot_ring_spread)),
+            ))
             .child(div().text_size(px(14.)).font_weight(FontWeight::SEMIBOLD).text_color(rgba(INK)).child(format!(
                 "{}{}",
                 ld(leader, false, true),

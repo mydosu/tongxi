@@ -429,12 +429,12 @@ pub fn page(hub: &mut Hub, narrow: bool, window: &mut Window, cx: &mut Context<H
     let attach = crate::attachments::attach_button("team-attach")
         .on_click(cx.listener(move |this, _, _, cx| this.pick_attachments_for_room(group_attach.clone(), cx)));
     let side = if narrow { 25. } else { 20. };
-    let composer = div().id("team-composer").flex_none().border_t_1().border_color(rgba(LINE)).mx(px(-side)).mb(px(-14.)).mt(px(6.))
+    let composer = div().id("team-composer").relative().flex_none().border_t_1().border_color(rgba(LINE)).mx(px(-side)).mb(px(-14.)).mt(px(6.))
         .px(px(24.)).pt(px(12.)).pb(px(14.)).flex().flex_col().gap(px(6.))
         .on_drop(cx.listener(move |this, paths: &ExternalPaths, _, cx| this.stage_external_paths_for_room(group_drop.clone(), paths.paths().to_vec(), cx)))
         .child(handle)
         .when_some(tray, |d, t| d.child(t))
-        .child(div().h(px(th)).mb(px(8.)).mt(px(2.)).text_size(px(14.)).line_height(px(24.5)).text_color(rgb(0x3f444c))
+        .child(div().h(px(th)).mb(px(8.)).mt(px(12.)).text_size(px(14.)).line_height(px(24.5)).text_color(rgb(0x3f444c))
             .child(textarea))
         .child(div().flex().items_center().gap(px(8.)).h(px(38.)).child(div().flex_1())
             .child(div().flex().items_center().gap(px(6.)).child(attach).child(save).child(send)));

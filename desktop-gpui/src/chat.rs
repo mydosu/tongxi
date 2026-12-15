@@ -697,21 +697,29 @@ pub fn icon_button(id: impl Into<ElementId>, name: &'static str) -> Stateful<Div
 }
 
 /// 成员头像栈（.member-stack / .stack-item / .stack-dot / .stack-toggle）：26px 圆头像叠着，右下角在线点。
+/// 悬停时头像散开（margin-left -7 → -2，.2s var(--ease)），被压住的在线点露出来；悬停或面板开着时白 .9 底 + 3px 淡紫外圈。
 pub fn member_stack(hub: &mut Hub, conv_id: String, roster: &[String], id: &'static str, cx: &mut Context<Hub>) -> Stateful<Div> {
     let open = hub.member_panel.open && hub.member_panel.conversation_id == conv_id;
+    let (hovered, spread) = hub.motion.hover(id);
+    let lit = open || hovered;
+    let gap = crate::motion::lerp(-7., -2., spread);
     let mut items = Vec::new();
     for agent in roster.iter().take(5) {
         let face = hub.agent_face(agent);
         let online = hub.runtimes.get(base_agent(agent)).is_some_and(|s| s.connection == "connected");
-        let seat = hub.seat_number(agent);
-        items.push(div().relative().ml(px(-7.)).child(ui::face_with_badge(&face, 26., 13., 2., seat.as_deref(), hub.btn)).child(
-            div().absolute().right(px(-1.)).bottom(px(-1.)).size(px(7.)).rounded_full()
-                .bg(if online { rgb(0x7fc4a0) } else { rgb(0xc4c8d2) }).shadow(vec![ui::ring(white().into(), 2.)])));
+        let dot = ui::ringed_dot(7., if online { rgb(0x7fc4a0) } else { rgb(0xc4c8d2) }, Some((white(), 2.)));
+        // 不带席位角标：网页里在线点正好压在角标上，数字看不见，只在点外露一圈紫边，看着像瑕疵。
+        items.push(div().relative().ml(px(gap)).child(ui::face(&face, 26., 13., 2.))
+            .child(dot.absolute().right(px(-1.)).bottom(px(-1.))));
     }
-    div().id(id).flex().items_center().flex_none().pl(px(10.)).pr(px(7.)).py(px(3.)).rounded_full()
-        .bg(if open { rgba(0xffffffeb) } else { rgba(0xffffff80) }).border_1().border_color(rgba(0xffffffd9)).cursor_pointer()
-        .hover(|d| d.bg(rgba(0xffffffe6))).children(items)
-        .child(div().ml(px(6.)).child(icon("panel", 15., rgb(FAINT))))
+    let pill = div().flex().items_center().pl(px(10.)).pr(px(7.)).py(px(3.)).rounded_full()
+        .bg(if lit { rgba(0xffffffe6) } else { rgba(0xffffff80) }).border_1().border_color(rgba(0xffffffd9))
+        .children(items)
+        .child(div().ml(px(6.)).child(icon("panel", 15., if open { rgb(0x7f74b4) } else { rgb(FAINT) })));
+    div().id(id).relative().flex_none().cursor_pointer()
+        .when(lit, |d| d.child(ui::ring_plate(3., 999., rgba(0xa598d829).into())))
+        .child(pill)
+        .on_hover(cx.listener(move |this, hovering: &bool, _, cx| { this.motion.set_hover(id, *hovering, 200.); cx.notify(); }))
         .on_click(cx.listener(move |this, _, window, cx| this.toggle_member_panel(conv_id.clone(), window, cx)))
 }
 
@@ -1129,8 +1137,8 @@ pub fn title_with_badge(id: &'static str, title: impl Into<SharedString>, subtit
     div().id(id).flex().flex_col().min_w_0()
         .child(div().flex().items_center().min_w_0()
             .child(div().min_w_0().truncate().text_size(px(17.)).line_height(px(25.)).font_weight(FontWeight::SEMIBOLD).text_color(rgba(INK)).child(title.into()))
-            .when_some(badge.filter(|_| !narrow), |d, (ok, tip)| d.child(div().id("conn-badge").ml(px(9.)).size(px(7.)).flex_none().rounded_full()
-                .bg(if ok { rgb(0x4a9f7b) } else { rgb(0xc6c9d8) }).when(ok, |d| d.shadow(vec![ui::ring(rgba(0x4a9f7b29).into(), 3.)])).tooltip(ui::hover_tip(tip)))))
+            .when_some(badge.filter(|_| !narrow), |d, (ok, tip)| d.child(ui::ringed_dot(7., if ok { rgb(0x4a9f7b) } else { rgb(0xc6c9d8) }, ok.then(|| (rgba(0x4a9f7b29).into(), 3.)))
+                .id("conn-badge").ml(px(9.)).tooltip(ui::hover_tip(tip)))))
         .child(div().mt(px(4.)).text_size(px(12.)).line_height(px(17.)).text_color(rgb(0x666d8c)).truncate().child(subtitle.into()))
 }
 
@@ -1328,10 +1336,11 @@ pub fn page(hub: &mut Hub, narrow: bool, window: &mut Window, cx: &mut Context<H
             col
         });
         div().flex_1().min_h_0().flex().flex_col().items_center().justify_center().gap(px(10.))
-            .children(hero_src.map(|src| div().size(px(96.)).mb(px(2.)).rounded_full()
-                // .albion-hero：白 .75 圈 5px、淡紫圈 6px、下面一团淡紫影；图本身也要圆（GPUI 的 overflow 只裁方框）。
-                .shadow(vec![ui::ring(rgba(0xffffffbf).into(), 5.), ui::ring(rgba(0xa598d840).into(), 6.),
-                    BoxShadow { color: rgba(0x7e74be4d).into(), offset: point(px(0.), px(18.)), blur_radius: px(44.), spread_radius: px(0.), inset: false }])
+            .children(hero_src.map(|src| div().relative().size(px(96.)).mb(px(2.)).rounded_full()
+                // .albion-hero：白 .75 圈 5px、淡紫圈 6px（垫底的圆，见 ui::ring_plate）、下面一团淡紫影；图本身也要圆（GPUI 的 overflow 只裁方框）。
+                .shadow(vec![BoxShadow { color: rgba(0x7e74be4d).into(), offset: point(px(0.), px(18.)), blur_radius: px(44.), spread_radius: px(0.), inset: false }])
+                .child(ui::ring_plate(6., 54., rgba(0xa598d840).into()))
+                .child(ui::ring_plate(5., 53., rgba(0xffffffbf).into()))
                 .child(img(src).size(px(96.)).rounded_full().object_fit(ObjectFit::Cover))))
             .child(div().text_size(px(18.)).font_weight(FontWeight::SEMIBOLD).text_color(rgb(0x4b5373)).child(text))
             .children(suggestions)
@@ -1415,7 +1424,7 @@ pub fn page(hub: &mut Hub, narrow: bool, window: &mut Window, cx: &mut Context<H
         .child(handle)
         .children(panels)
         .when_some(tray, |d, t| d.child(t))
-        .child(div().h(px(th)).mb(px(8.)).mt(px(2.)).text_size(px(14.)).line_height(px(24.5)).text_color(rgb(0x3f444c))
+        .child(div().h(px(th)).mb(px(8.)).mt(px(12.)).text_size(px(14.)).line_height(px(24.5)).text_color(rgb(0x3f444c))
             .child(textarea))
         .child(div().flex().items_center().gap(px(8.)).h(px(38.)).child(tools).child(actions));
 

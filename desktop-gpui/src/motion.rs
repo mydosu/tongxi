@@ -418,7 +418,20 @@ pub fn flash_alpha(started: Instant, now: Instant) -> f32 {
 // 统一控制器
 // ---------------------------------------------------------------------------------------------------------------------
 
+/// 跟着悬停来回的 CSS transition：0（没悬停）↔ 1（悬停），中途反向从当前值接着走，不跳。
+/// `seen`：这一帧画到了没有；元素悬停着被换掉（切页）就收不到移出事件，帧尾把没画到的清掉，免得下次出来还停在悬停态。
+#[derive(Clone, Copy, Default)]
+struct HoverTween { on: bool, from: f32, t: Timed, seen: bool }
+
+impl HoverTween {
+    fn value(&self, now: Instant) -> f32 {
+        let to = if self.on { 1.0 } else { 0.0 };
+        self.t.raw(now).map_or(to, |t| lerp(self.from, to, ease_tongxi(t)))
+    }
+}
+
 pub struct MotionController {
+    hovers: HashMap<String, HoverTween>,
     pub view: ViewTransition,
     pub glider: SidebarGlider,
     pub arrivals: ArrivalTracker,
@@ -442,6 +455,7 @@ fn shift<E: Styled>(el: E, opacity: f32, dx: f32, dy: f32) -> E {
 impl MotionController {
     pub fn new(now: Instant) -> Self {
         Self {
+            hovers: HashMap::new(),
             view: ViewTransition::default(),
             glider: SidebarGlider::default(),
             arrivals: ArrivalTracker::default(),
@@ -474,10 +488,25 @@ impl MotionController {
 
     pub fn flash(&mut self, key: &str) { self.flashes.insert(key.to_owned(), self.now); }
 
+    /// 悬停进出（`on_hover` 里调）：用真实时刻起播，`self.now` 是上一帧的，空闲久了会把过渡直接跳过。
+    pub fn set_hover(&mut self, key: &str, on: bool, ms: f32) {
+        let now = Instant::now();
+        let h = self.hovers.entry(key.to_owned()).or_default();
+        if h.on == on { return; }
+        let mut t = Timed::default();
+        t.start(now, ms);
+        *h = HoverTween { on, from: h.value(now), t, seen: h.seen };
+    }
+
     // ---- 取值 ----
 
     pub fn pulse_01(&self, period_ms: f32) -> f32 { self.pulse.pulse_01(self.now, period_ms) }
     pub fn dash_offset(&self, speed_px_per_sec: f32, dash_cycle: f32) -> f32 { self.pulse.dash_offset(self.now, speed_px_per_sec, dash_cycle) }
+    /// 渲染时取：（是否悬停中，过渡进度 0..1）。
+    pub fn hover(&mut self, key: &str) -> (bool, f32) {
+        let now = self.now;
+        self.hovers.get_mut(key).map_or((false, 0.0), |h| { h.seen = true; (h.on, h.value(now)) })
+    }
     pub fn flash_alpha(&self, key: &str) -> f32 { self.flashes.get(key).map_or(0.0, |&s| flash_alpha(s, self.now)) }
     pub fn fold_frame(&self, key: &str) -> FoldFrame { self.folds.get(key).map_or(FoldFrame { opacity: 1.0, offset_y: 0.0 }, |f| f.frame(self.now)) }
     pub fn overlay_frame(&self, key: &str) -> OverlayFrame { self.overlays.get(key).map_or(OverlayFrame::REST, |o| o.frame(self.now)) }
@@ -493,6 +522,7 @@ impl MotionController {
             || self.arrivals.animating(now)
             || self.folds.values().any(|f| f.animating(now))
             || self.overlays.values().any(|o| o.animating(now))
+            || self.hovers.values().any(|h| h.t.active(now))
             || self.flashes.values().any(|&s| now.saturating_duration_since(s).as_secs_f32() * 1000.0 < FLASH_MS)
     }
 
@@ -501,6 +531,7 @@ impl MotionController {
         self.now = now;
         self.arrivals.gc(now);
         self.flashes.retain(|_, &mut s| now.saturating_duration_since(s).as_secs_f32() * 1000.0 < FLASH_MS);
+        self.hovers.retain(|_, h| std::mem::take(&mut h.seen));
         self.needs_frame(now, has_live_pulse)
     }
 
@@ -561,6 +592,18 @@ impl MotionController {
 mod tests {
     use super::*;
     use std::time::Duration;
+
+    #[test]
+    fn hover_tween_eases_toward_target_and_rests_there() {
+        let start = Instant::now();
+        let mut t = Timed::default();
+        t.start(start, 200.0);
+        let out = HoverTween { on: false, from: 0.6, t, seen: false };
+        assert!((out.value(start) - 0.6).abs() < 1e-6, "反向从当前值接着走");
+        assert!((out.value(start + Duration::from_millis(100)) - lerp(0.6, 0.0, ease_tongxi(0.5))).abs() < 1e-6);
+        assert_eq!(out.value(start + Duration::from_millis(200)), 0.0);
+        assert_eq!(HoverTween::default().value(start), 0.0);
+    }
 
     fn at(base: Instant, ms: u64) -> Instant { base + Duration::from_millis(ms) }
 

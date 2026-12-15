@@ -1907,13 +1907,12 @@ impl Hub {
                     .gap(px(8.))
                     .child(div().w(px(30.)).flex_none().text_size(px(12.)).text_color(rgb(0x7f86a3)).child("连接"))
                     .child(
-                        div()
-                            .size(px(7.))
-                            .flex_none()
-                            .rounded_full()
-                            .bg(if connection == "connected" { rgb(0x4a9f7b) } else { rgb(0xc6c9d8) })
-                            .when(busy, |d| d.opacity(0.55 + 0.45 * pulse))
-                            .when(connection == "connected", |d| d.shadow(vec![ui::ring(rgba(0x4a9f7b24).into(), 3.0)])),
+                        ui::ringed_dot(
+                            7.,
+                            if connection == "connected" { rgb(0x4a9f7b) } else { rgb(0xc6c9d8) },
+                            (connection == "connected").then(|| (rgba(0x4a9f7b24).into(), 3.0)),
+                        )
+                        .when(busy, |d| d.opacity(0.55 + 0.45 * pulse)),
                     )
                     .child(div().flex_none().text_size(px(12.)).text_color(rgb(0x4b5373)).child(conn_detail))
                     .child(div().flex_1().min_w_0().truncate().text_right().text_size(px(12.)).text_color(rgb(0x7f86a3)).child(ver_text))
