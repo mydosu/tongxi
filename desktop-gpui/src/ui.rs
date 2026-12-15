@@ -121,14 +121,14 @@ impl Render for HoverTipView {
                 BoxShadow {
                     color: rgba(0x50568c29).into(),
                     offset: point(px(0.), px(8.)),
-                    blur_radius: px(24.),
+                    blur_radius: crate::ui::css_blur(24.),
                     spread_radius: px(0.),
                     inset: false,
                 },
                 BoxShadow {
                     color: rgba(0xffffffff).into(),
                     offset: point(px(0.), px(1.)),
-                    blur_radius: px(0.),
+                    blur_radius: crate::ui::css_blur(0.),
                     spread_radius: px(0.),
                     inset: true,
                 },
@@ -148,6 +148,12 @@ pub fn hover_tip(text: impl Into<SharedString>) -> impl Fn(&mut Window, &mut App
 }
 
 /// 一圈「描边」：网页里是 box-shadow 0 0 0 Npx，GPUI 用扩散半径为 N 的零模糊阴影。
+/// 照抄 CSS `box-shadow` 的模糊半径用这个：gpui 把 `blur_radius` 直接当高斯 σ，CSS 的模糊半径是 2σ，
+/// 原样填进去投影会糊一倍、铺开一倍远。
+pub fn css_blur(css_px: f32) -> Pixels {
+    px(css_px / 2.)
+}
+
 /// 圆形（或大圆角）元素外的一圈（CSS `box-shadow: 0 0 0 Wpx`）。gpui 画 spread 阴影时圆角不跟着放大，
 /// 小圆外那圈会画成圆角方框；所以改成一块四边各大出 `w`、圆角 `radius` 的底板，放在被圈元素前面（底下）。
 /// 父元素要 `relative`（或本身 absolute），且不能有自己的底色（底色会盖在底板下面，看不到圈）。
@@ -166,7 +172,7 @@ pub fn ring(color: Hsla, width: f32) -> BoxShadow {
     BoxShadow {
         color,
         offset: point(px(0.), px(0.)),
-        blur_radius: px(0.),
+        blur_radius: crate::ui::css_blur(0.),
         spread_radius: px(width),
         inset: false,
     }
@@ -285,7 +291,7 @@ fn face_body(f: &Face, size: f32, radius: f32, ring_w: f32) -> AnyElement {
         vec![BoxShadow {
             color: rgba(0x7e74be47).into(),
             offset: point(px(0.), px(3.)),
-            blur_radius: px(10.),
+            blur_radius: crate::ui::css_blur(10.),
             spread_radius: px(0.),
             inset: false,
         }]
@@ -667,7 +673,7 @@ pub fn modal_shell(
                 .shadow(vec![BoxShadow {
                     color: rgba(0x464a8238).into(),
                     offset: point(px(0.), px(24.)),
-                    blur_radius: px(80.),
+                    blur_radius: crate::ui::css_blur(80.),
                     spread_radius: px(0.),
                     inset: false,
                 }])
@@ -799,7 +805,7 @@ pub fn dropdown_overlay(
             .shadow(vec![BoxShadow {
                 color: rgba(0x464a8224).into(),
                 offset: point(px(0.), px(12.)),
-                blur_radius: px(28.),
+                blur_radius: crate::ui::css_blur(28.),
                 spread_radius: px(0.),
                 inset: false,
             }])

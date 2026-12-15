@@ -1247,7 +1247,7 @@ impl Hub {
                                         .shadow(vec![BoxShadow {
                                             color: rgba(0x6260a829).into(),
                                             offset: point(px(0.), px(2.)),
-                                            blur_radius: px(8.),
+                                            blur_radius: crate::ui::css_blur(8.),
                                             spread_radius: px(0.),
                                             inset: false,
                                         }])

@@ -1586,7 +1586,7 @@ impl Render for Hub {
                 .shadow(vec![BoxShadow {
                     color: rgba(0x464a8233).into(),
                     offset: point(px(0.), px(10.)),
-                    blur_radius: px(30.),
+                    blur_radius: crate::ui::css_blur(30.),
                     spread_radius: px(0.),
                     inset: false,
                 }])
@@ -2452,6 +2452,22 @@ fn main() {
         theme.font_size = px(14.);
         // 输入框占位字的颜色（gpui-kit 全局只有这一个）：取输入区的 #a2acba，侧栏搜索框网页里是 #989ca2。
         theme.colors.muted_foreground = rgb(0xa2acba).into();
+        // 滑条照网页 theme.css：`scrollbar-width: thin`、rgb(150 146 196 / .4)，悬停 .55。组件库默认是 6px（悬停 8px）的灰条，太粗。
+        {
+            let base = gpui_kit::base::Theme::global_mut(cx);
+            let (thumb, hover): (Hsla, Hsla) = (rgba(0x9692c466).into(), rgba(0x9692c48c).into());
+            let styles = base
+                .scrollbar
+                .styles()
+                .clone()
+                .thumb(|s| s.bg(thumb).width(px(4.)).radius(px(2.)))
+                .thumb_hover(|s| s.bg(hover).width(px(5.)).radius(px(2.5)))
+                .thumb_active(|s| s.bg(hover).width(px(5.)).radius(px(2.5)));
+            base.scrollbar = gpui_kit::base::ScrollbarTheme::new()
+                .with_mode(base.scrollbar.mode())
+                .with_motion(base.scrollbar.motion())
+                .with_styles(styles);
+        }
         // 默认尺寸对齐 tauri.conf.json（1260×850，最小 920×640，标题「同席 · Agent Hub」），并按主屏尺寸合理夹取（G-029）。
         let (default_w, default_h) = cx
             .primary_display()

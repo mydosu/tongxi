@@ -1342,7 +1342,7 @@ pub fn page(hub: &mut Hub, narrow: bool, window: &mut Window, cx: &mut Context<H
         div().flex_1().min_h_0().flex().flex_col().items_center().justify_center().gap(px(10.))
             .children(hero_src.map(|src| div().relative().size(px(96.)).mb(px(2.)).rounded_full()
                 // .albion-hero：白 .75 圈 5px、淡紫圈 6px（垫底的圆，见 ui::ring_plate）、下面一团淡紫影；图本身也要圆（GPUI 的 overflow 只裁方框）。
-                .shadow(vec![BoxShadow { color: rgba(0x7e74be4d).into(), offset: point(px(0.), px(18.)), blur_radius: px(44.), spread_radius: px(0.), inset: false }])
+                .shadow(vec![BoxShadow { color: rgba(0x7e74be4d).into(), offset: point(px(0.), px(18.)), blur_radius: crate::ui::css_blur(44.), spread_radius: px(0.), inset: false }])
                 .child(ui::ring_plate(6., 54., rgba(0xa598d840).into()))
                 .child(ui::ring_plate(5., 53., rgba(0xffffffbf).into()))
                 .child(img(src).size(px(96.)).rounded_full().object_fit(ObjectFit::Cover))))
@@ -1605,7 +1605,7 @@ fn model_panel(hub: &Hub, chat: &Chat, conv_id: &str, roster: &[String], setting
             this.set_session_setting(Some(None), Some(None), cx)
         })));
     div().w(px(680.)).max_w(relative(1.)).rounded(px(16.)).px(px(16.)).pt(px(14.)).pb(px(10.)).bg(rgba(0xfbfbfffb)).border_1().border_color(rgba(0xffffffeb)).when(archived, |d| d.opacity(0.9))
-        .shadow(vec![BoxShadow { color: rgba(0x5a60a024).into(), offset: point(px(0.), px(8.)), blur_radius: px(24.), spread_radius: px(0.), inset: false }])
+        .shadow(vec![BoxShadow { color: rgba(0x5a60a024).into(), offset: point(px(0.), px(8.)), blur_radius: crate::ui::css_blur(24.), spread_radius: px(0.), inset: false }])
         .flex().flex_col().gap(px(12.)).on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation()).child(grid).child(foot)
 }
 
@@ -1623,7 +1623,7 @@ fn discussion_panel(hub: &Hub, conv_id: &str, roster: &[String], participants: &
     }
     let cid_modal = conv_id.to_string();
     div().rounded(px(16.)).px(px(16.)).py(px(14.)).bg(rgba(0xfbfbfffb)).border_1().border_color(rgba(0xffffffeb))
-        .shadow(vec![BoxShadow { color: rgba(0x5a60a024).into(), offset: point(px(0.), px(8.)), blur_radius: px(24.), spread_radius: px(0.), inset: false }])
+        .shadow(vec![BoxShadow { color: rgba(0x5a60a024).into(), offset: point(px(0.), px(8.)), blur_radius: crate::ui::css_blur(24.), spread_radius: px(0.), inset: false }])
         .flex().flex_col().gap(px(9.))
         .child(div().flex().items_center().gap(px(8.))
             .child(div().flex_none().text_size(px(11.)).text_color(rgb(FAINT)).child("参与讨论")).child(chips)

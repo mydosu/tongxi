@@ -1623,7 +1623,7 @@ impl Hub {
                                 .shadow(vec![BoxShadow {
                                     color: rgba(0x464a8238).into(),
                                     offset: point(px(0.), px(12.)),
-                                    blur_radius: px(28.),
+                                    blur_radius: crate::ui::css_blur(28.),
                                     spread_radius: px(0.),
                                     inset: false,
                                 }])
@@ -2327,7 +2327,7 @@ impl Hub {
                             d.shadow(vec![BoxShadow {
                                 color: if is_lifted { rgba(0x5a60962b).into() } else { rgba(0x6064a017).into() },
                                 offset: point(px(0.), px(if is_lifted { 6. } else { 4. })),
-                                blur_radius: px(if is_lifted { 18. } else { 14. }),
+                                blur_radius: crate::ui::css_blur(if is_lifted { 18. } else { 14. }),
                                 spread_radius: px(0.),
                                 inset: false,
                             }])
@@ -2484,7 +2484,7 @@ impl Hub {
                 .shadow(vec![BoxShadow {
                     color: rgba(0x5a609629).into(),
                     offset: point(px(0.), px(10.)),
-                    blur_radius: px(28.),
+                    blur_radius: crate::ui::css_blur(28.),
                     spread_radius: px(0.),
                     inset: false,
                 }])

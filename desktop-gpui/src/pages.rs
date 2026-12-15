@@ -108,7 +108,7 @@ pub fn wait_page(text: String, spin_01: f32) -> Div {
                 .shadow(vec![BoxShadow {
                     color: rgba(0x50568c14).into(),
                     offset: point(px(0.), px(4.)),
-                    blur_radius: px(16.),
+                    blur_radius: crate::ui::css_blur(16.),
                     spread_radius: px(0.),
                     inset: false,
                 }])

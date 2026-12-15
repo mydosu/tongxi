@@ -559,9 +559,9 @@ pub fn toggle_hud(core: &Arc<Core>, _shell: &Arc<GpuiShell>, cx: &mut App) {
 pub fn close_and_focus_main(_core: &Arc<Core>, shell: &Arc<GpuiShell>, cx: &mut App) {
     if let Some(global) = cx.try_global::<HudGlobal>().cloned() {
         let _ = set_hud_enabled_on_app(&global.runtime, false, cx);
-    } else {
-        shell.focus_main_window();
     }
+    // close_hud 只在 HUD 开着时才唤回主窗口；主窗口单纯收进托盘时也得拉出来。
+    shell.focus_main_window();
 }
 
 pub fn set_hud_enabled(enabled: bool, cx: &mut App) -> Result<bool, String> {
@@ -1389,8 +1389,7 @@ impl Render for HudView {
                     .cursor_grab()
                     .hover(|d| d.bg(rgb(0xeef0f2)).text_color(rgb(0x4b5059)))
                     .tooltip(ui::hover_tip("按住拖动 HUD"))
-                    .window_control_area(WindowControlArea::Drag)
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    // 按下冒泡给胶囊的 begin_bar_drag。别挂原生拖动区再拦事件：拦下就算「已处理」，系统拖动不会启动。
                     .child("⋮⋮"),
             )
             // 附件按钮（30×30 圆 = styles.css `html[data-hud] .composer .attachment-picker`；order 1）
@@ -1577,11 +1576,11 @@ impl Render for HudView {
                 MouseButton::Left,
                 cx.listener(|this, _, window, _| this.begin_bar_drag(window)),
             )
-            // 网页版是 0 6px 22px，但胶囊离窗口边只有 8px，投影在窗口边被切成一个直边方框；收到边距以内。
+            // 网页版是 0 6px 22px，但胶囊离窗口边只有 8px，投影铺到窗口边被切成一个直边方框；收到 3σ 不出边距。
             .shadow(vec![BoxShadow {
                 color: rgba(0x14181e24).into(),
-                offset: point(px(0.), px(2.)),
-                blur_radius: px(8.),
+                offset: point(px(0.), px(1.)),
+                blur_radius: crate::ui::css_blur(6.),
                 spread_radius: px(0.),
                 inset: false,
             }])

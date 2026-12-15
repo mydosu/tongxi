@@ -230,7 +230,7 @@ fn modal_secondary_button(
         .shadow(vec![BoxShadow {
             color: rgba(0x464a8214).into(),
             offset: point(px(0.), px(2.)),
-            blur_radius: px(6.),
+            blur_radius: crate::ui::css_blur(6.),
             spread_radius: px(0.),
             inset: false,
         }])
@@ -1622,7 +1622,7 @@ impl Hub {
                         .shadow(vec![BoxShadow {
                             color: rgba(0x464a8229).into(),
                             offset: point(px(0.), px(10.)),
-                            blur_radius: px(28.),
+                            blur_radius: crate::ui::css_blur(28.),
                             spread_radius: px(0.),
                             inset: false,
                         }])
@@ -1723,14 +1723,14 @@ impl Hub {
                 BoxShadow {
                     color: rgba(0x2834482e).into(),
                     offset: point(px(0.), px(8.)),
-                    blur_radius: px(28.),
+                    blur_radius: crate::ui::css_blur(28.),
                     spread_radius: px(0.),
                     inset: false,
                 },
                 BoxShadow {
                     color: rgba(0x28344812).into(),
                     offset: point(px(0.), px(2.)),
-                    blur_radius: px(8.),
+                    blur_radius: crate::ui::css_blur(8.),
                     spread_radius: px(0.),
                     inset: false,
                 },
@@ -2109,7 +2109,7 @@ impl Hub {
                             .shadow(vec![BoxShadow {
                                 color: rgba(0x464a8214).into(),
                                 offset: point(px(0.), px(2.)),
-                                blur_radius: px(6.),
+                                blur_radius: crate::ui::css_blur(6.),
                                 spread_radius: px(0.),
                                 inset: false,
                             }])

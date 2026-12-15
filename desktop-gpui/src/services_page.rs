@@ -385,7 +385,7 @@ fn chip_btn(id: impl Into<ElementId>, label: impl Into<SharedString>, disabled: 
         .shadow(vec![BoxShadow {
             color: rgba(0x5a609612).into(),
             offset: point(px(0.), px(1.)),
-            blur_radius: px(3.),
+            blur_radius: crate::ui::css_blur(3.),
             spread_radius: px(0.),
             inset: false,
         }])
@@ -1600,7 +1600,7 @@ impl Hub {
             .shadow(vec![BoxShadow {
                 color: rgba(0x464a8238).into(),
                 offset: point(px(0.), px(16.)),
-                blur_radius: px(40.),
+                blur_radius: crate::ui::css_blur(40.),
                 spread_radius: px(0.),
                 inset: false,
             }])
@@ -2143,7 +2143,7 @@ impl Hub {
                             .shadow(vec![BoxShadow {
                                 color: rgba(0x464a8233).into(),
                                 offset: point(px(0.), px(16.)),
-                                blur_radius: px(40.),
+                                blur_radius: crate::ui::css_blur(40.),
                                 spread_radius: px(0.),
                                 inset: false,
                             }])
