@@ -4,5 +4,5 @@ members = ["crates/tongxi-core"]
 exclude = ["desktop-gpui", "mobile"]
 
 [workspace.package]
-version = "4.0.2"
+version = "4.0.3"
 edition = "2021"
