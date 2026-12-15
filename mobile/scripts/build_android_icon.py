@@ -1,11 +1,11 @@
 """生成安卓自适应图标的前景：只画 brand.svg 里那两只交织的菱形，透明底。
 
-为什么要单独出这张图：`src-tauri/icons/icon.png` 是带圆角底板和描边的整张图，
+为什么要单独出这张图：`desktop-gpui/icons/icon.png` 是带圆角底板和描边的整张图，
 直接塞进自适应图标会被启动器再套一层形状，看起来像「框中框」。前景只留菱形，
 底板由 res/drawable/ic_launcher_background.xml 的渐变补上。
 
 不碰的文件：mipmap-*/ic_launcher.png、ic_launcher_round.png（旧版安卓的方形/圆形
-图标，仍用 scripts/build_icon.py 出的带底板图）、src-tauri/icons/ 下的桌面图标。
+图标，仍用 scripts/build_icon.py 出的带底板图）、desktop-gpui/icons/ 下的桌面图标。
 
 用法（换图标后重跑）：py mobile/scripts/build_android_icon.py
 """

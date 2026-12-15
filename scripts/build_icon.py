@@ -27,7 +27,7 @@ with sync_playwright() as playwright:
         page.close()
     browser.close()
 
-directory = root / 'src-tauri' / 'icons'
+directory = root / 'desktop-gpui' / 'icons'
 directory.mkdir(parents=True, exist_ok=True)
 (directory / 'icon.png').write_bytes(pngs[256])
 

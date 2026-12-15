@@ -9,7 +9,7 @@ from datetime import datetime
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 OUT = pathlib.Path(r"D:\AI\tongxi\_tmp\gpui\ref")
-DB = r"D:\AI\tongxi\_tmp\gpui\hub-copy.db"
+DB = r"D:\AI\tongxi\_tmp\gpui\test-data\hub.db"
 GROUP = sys.argv[1] if len(sys.argv) > 1 else "同席开发"
 W, H = (int(sys.argv[2]), int(sys.argv[3])) if len(sys.argv) > 3 else (946, 818)
 OUT.mkdir(parents=True, exist_ok=True)
@@ -19,7 +19,7 @@ meta = dict(db.execute("select key, value from metadata"))
 
 NAMES = {"hermes-win": "Hermes", "codex-win": "Codex", "dsh-win": "DSH", "claude-win": "Claude", "opencode-win": "OpenCode", "antigravity-win": "Antigravity", "albion-wsl": "陪伴"}
 SUB = {"hermes-win": "Hermes Agent", "codex-win": "Codex CLI", "dsh-win": "DeepSeek Harness", "claude-win": "Claude Code", "opencode-win": "OpenCode", "antigravity-win": "Antigravity"}
-NATIVE = ROOT / "src-tauri" / "src" / "native_avatars"
+NATIVE = ROOT / "crates" / "tongxi-core" / "src" / "native_avatars"
 
 
 def svg_url(text): return "data:image/svg+xml;base64," + base64.b64encode(text.encode()).decode()
@@ -174,7 +174,8 @@ for sender, content, at, status, thought in msgs:
 
 css = "".join(f'<link rel="stylesheet" href="{(ROOT / "src" / f).as_uri()}">' for f in ["styles.css", "agent_transcript.css", "theme.css"])
 brand = (ROOT / "src" / "assets" / "brand.svg").as_uri()
-bg = db.execute("select image from backgrounds where id=?", (json.loads(meta["gpui_sample_theme"])["id"].split(":", 1)[1],)).fetchone()[0]
+theme = json.loads(json.loads(pathlib.Path(DB).with_name("local-storage.json").read_text(encoding="utf-8"))["hub.theme"])
+bg = db.execute("select image from backgrounds where id=?", (theme["id"].split(":", 1)[1],)).fetchone()[0]
 page = f"""<!DOCTYPE html><html lang="zh-CN" data-bg-mode="figure" style="--veil:.0224;--panel-alpha:.1648;--panel-blur:1.68px;--fill-blur:11.68px;--btn:hsl(248 34% 64%);--btn-hover:hsl(248 34% 58%)"><head><meta charset="utf-8">{css}</head><body>
 <div id="app"><div class="theme-backdrop" aria-hidden="true"><div class="bg-layer figure visible measured" style="--bg-img:url('{bg}');--bg-ar:700 / 1026"></div><div class="bg-layer"></div><div class="bg-veil"></div></div>
 <div class="shell"><aside class="sidebar">

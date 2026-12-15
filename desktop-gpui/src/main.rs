@@ -1,7 +1,7 @@
 //! 同席新桌面前端（GPUI）。照 src/ 的 TS 源码一比一移植：状态和流程照 main.ts，页面照各自的 ts 文件，样式照三份 CSS。
 //! 数据只走 transport（invoke / listen）：默认进程内直连 `tongxi_core::core::Core`，也兼容 `--gateway` 网关或 `--db` 只读副本。
 //!
-//! 用法：tongxi-gpui.exe [--in-process --data-dir 目录] [--gateway http://地址:端口 --token-db 那份库的 hub.db | --token 令牌] [--db 副本路径]
+//! 用法：local-agent-hub.exe [--in-process --data-dir 目录] [--gateway http://地址:端口 --token-db 那份库的 hub.db | --token 令牌] [--db 副本路径]
 //!                       [--veil 0-100] [--open 会话id] [--scroll-to 条号] [--autoscroll] [--switch-test]
 #![windows_subsystem = "windows"]
 
@@ -54,8 +54,7 @@ use transport::invoke;
 use types::*;
 use ui::{Face, INK, SANS};
 
-const DEFAULT_DB: &str = r"D:\AI\tongxi\_tmp\gpui\hub-copy.db";
-const BUILTIN_THEMES: &str = r"D:\AI\tongxi\src\assets\themes";
+const DEFAULT_DB: &str = r"D:\AI\tongxi\_tmp\gpui\test-data\hub.db";
 const BRAND: &str = include_str!("../../src/assets/brand.svg");
 const BACKDROP_DEBOUNCE_MS: u64 = 80;
 const SEARCH_DEBOUNCE_MS: u64 = 180;
@@ -1264,8 +1263,7 @@ impl Hub {
             if picture.is_none() {
                 let builtin = if custom.is_some() { "chenwu".to_string() } else { saved.id };
                 pastel = builtin != "plain";
-                picture = image::open(format!(r"{BUILTIN_THEMES}\{builtin}.webp")).ok().map(|i| i.to_rgba8())
-                    .or_else(|| theme_picker::builtin_picture(&builtin));
+                picture = theme_picker::builtin_picture(&builtin);
             }
             let _ = this.update(cx, |this, cx| {
                 // 按钮色 hsl(h 34% 64%)，取自背景图（accent.ts）；450ms 平滑过渡（G-026）。

@@ -14,7 +14,7 @@ public static class W {
 }
 '@
 [W]::SetProcessDPIAware() | Out-Null
-$h = (Get-Process tongxi-gpui-sample -ErrorAction Stop | Where-Object MainWindowHandle -ne 0 | Select-Object -First 1).MainWindowHandle
+$h = (Get-Process local-agent-hub -ErrorAction Stop | Where-Object MainWindowHandle -ne 0 | Select-Object -First 1).MainWindowHandle
 $r = New-Object W+RECT; [W]::GetWindowRect($h, [ref]$r) | Out-Null
 $c = New-Object W+RECT; [W]::GetClientRect($h, [ref]$c) | Out-Null
 $o = New-Object W+POINT; [W]::ClientToScreen($h, [ref]$o) | Out-Null

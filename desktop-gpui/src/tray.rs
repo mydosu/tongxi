@@ -19,7 +19,7 @@ pub const TRAY_TOOLTIP: &str = "同席 · Agent Hub";
 pub const MENU_SHOW_ID: &str = "show";
 pub const MENU_QUIT_ID: &str = "quit";
 
-const TRAY_ICON_PNG: &[u8] = include_bytes!("../../src-tauri/icons/icon.png");
+const TRAY_ICON_PNG: &[u8] = include_bytes!("../icons/icon.png");
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TrayAction {

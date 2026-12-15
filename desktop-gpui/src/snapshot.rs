@@ -84,8 +84,7 @@ impl Hub {
     // ---------- 命令 ----------
 
     fn app_info(&self) -> AppInfo {
-        const CONF: &str = include_str!("../../src-tauri/tauri.conf.json");
-        AppInfo { milestone: 7, database_path: String::new(), hud_shortcut: false, autoconnect: Some(false), version: CONF.split("\"version\"").nth(1).and_then(|s| s.split('"').nth(1)).unwrap_or("").into() }
+        AppInfo { milestone: 7, database_path: String::new(), hud_shortcut: false, autoconnect: Some(false), version: env!("CARGO_PKG_VERSION").into() }
     }
 
     fn leader_name(&self) -> String { self.meta("leader_name").unwrap_or("Leader").to_string() }

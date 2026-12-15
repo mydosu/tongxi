@@ -108,7 +108,7 @@ export interface ServiceUpdateStatus {
   rollback_available: boolean;
 }
 
-/// 桌面网关（src-tauri/src/remote_gateway.rs）：手机靠它打开同一份前端。
+/// 桌面网关（crates/tongxi-core/src/remote_gateway.rs）：手机靠它打开同一份前端。
 export interface RemoteGatewayStatus {
   enabled: boolean; running: boolean;
   /// 绑定地址 `100.x.y.z:47680`，不含令牌，可以铺在页面上。

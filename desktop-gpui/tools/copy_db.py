@@ -1,34 +1,24 @@
-"""只读 online backup 正式库到 _tmp/gpui/hub-copy.db，供 GPUI 小样用。
+"""把正式库只读 online backup 成一个测试数据目录（<目录>\\hub.db），顺带抄当前主题，供测试版 --data-dir 用。
 
-当前主题（hub.theme）不在库里，在 WebView2 的 localStorage（leveldb）里：复制出来只读扫一遍，
-取最后一条写进副本的 metadata（键 gpui_sample_theme）。正式库和 WebView 目录都只读。
+用法：python desktop-gpui\\tools\\copy_db.py [目录]，默认 D:\\AI\\tongxi\\_tmp\\gpui\\test-data。
+主题取正式版的 local-storage.json；还没换过 GPUI 的库就从 WebView2 的 localStorage（leveldb）里扫。正式库只读。
 """
-import os, pathlib, re, shutil, sqlite3, tempfile
-APP = pathlib.Path(os.environ["LOCALAPPDATA"]) / "local.personal.agenthub"
-SRC = APP / "hub.db"
-DST = pathlib.Path(r"D:\AI\tongxi\_tmp\gpui\hub-copy.db")
-DST.unlink(missing_ok=True)
-s = sqlite3.connect(f"file:{SRC.as_posix()}?mode=ro", uri=True, timeout=15)
-d = sqlite3.connect(str(DST)); s.backup(d); s.close()
+import json, os, pathlib, re, sqlite3, sys
 
-theme = None
-ls = APP / "webview" / "EBWebView" / "Default" / "Local Storage" / "leveldb"
-with tempfile.TemporaryDirectory() as tmp:
-    files = sorted(ls.glob("*.ldb")) + sorted(ls.glob("*.log"))  # log 比 ldb 新
-    for f in files:
-        data = shutil.copy(f, tmp) and pathlib.Path(tmp, f.name).read_bytes()
-        for m in re.finditer(rb'\{"id":"[^"]+","veil":\d+(?:\.\d+)?\}', data):
+APP = pathlib.Path(os.environ["LOCALAPPDATA"]) / "local.personal.agenthub"
+DST = pathlib.Path(sys.argv[1] if len(sys.argv) > 1 else r"D:\AI\tongxi\_tmp\gpui\test-data")
+DST.mkdir(parents=True, exist_ok=True)
+(DST / "hub.db").unlink(missing_ok=True)
+s = sqlite3.connect(f"file:{(APP / 'hub.db').as_posix()}?mode=ro", uri=True, timeout=15)
+d = sqlite3.connect(str(DST / "hub.db")); s.backup(d); s.close(); d.close()
+
+prefs = APP / "local-storage.json"
+theme = json.loads(prefs.read_text(encoding="utf-8")).get("hub.theme") if prefs.exists() else None
+if not theme:
+    ls = APP / "webview" / "EBWebView" / "Default" / "Local Storage" / "leveldb"
+    for f in sorted(ls.glob("*.ldb")) + sorted(ls.glob("*.log")):  # log 比 ldb 新
+        for m in re.finditer(rb'\{"id":"[^"]+","veil":\d+(?:\.\d+)?\}', f.read_bytes()):
             theme = m.group().decode()
 if theme:
-    d.execute("insert into metadata(key,value) values('gpui_sample_theme',?) on conflict(key) do update set value=excluded.value", (theme,))
-    d.commit()
-d.close()
-# 新桌面版的「localStorage」（prefs.rs）：把 WebView 里的 hub.theme 迁过去，已有的不覆盖。
-if theme:
-    import json
-    prefs = pathlib.Path(os.environ["LOCALAPPDATA"]) / "tongxi-gpui" / "local-storage.json"
-    prefs.parent.mkdir(parents=True, exist_ok=True)
-    data = json.loads(prefs.read_text(encoding="utf-8")) if prefs.exists() else {}
-    data.setdefault("hub.theme", theme)
-    prefs.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
-print("ok", DST.stat().st_size, "theme", theme)
+    (DST / "local-storage.json").write_text(json.dumps({"hub.theme": theme}, ensure_ascii=False, indent=2), encoding="utf-8")
+print("ok", DST, (DST / "hub.db").stat().st_size, "theme", theme)

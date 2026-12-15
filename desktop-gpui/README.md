@@ -1,17 +1,28 @@
-# 同席 GPUI 小样
+# 同席桌面端（GPUI）
 
-把现在的「项目成员会话」那一屏（侧栏 + 会话页，v3.9.15 扁平化之后的样子）原样搬到 GPUI，量观感、内存、长会话滚动和中文输入法。
-只读打开正式库的副本，不碰后端。结构和文字照 `src/main.ts`、`project_agent_view.ts`、`agent_transcript.ts`，数值照三份 CSS
-在 Chromium 里算出来的计算样式（`tools/gen_ref.py`）。
+v4.0.0 起的桌面界面，替换了原来的 Tauri + WebView2 外壳。同一个进程里直接调 `crates/tongxi-core`，
+远程网关继续把 `dist/` 里的网页前端供给手机（构建时用 `embedded-assets` 嵌进 exe）。
+界面照网页前端（`src/`）一比一搬过来；以后桌面改了界面，手机那套网页也要跟着改。
 
 ```powershell
-python desktop-gpui\tools\copy_db.py          # 正式库只读备份到 D:\AI\tongxi\_tmp\gpui\hub-copy.db，顺带抄出当前主题
-cd desktop-gpui; cargo build --release        # rust-toolchain.toml 固定 1.100.1（gpui-pre 0.3.16 需要），不动全局 stable
-.\target\release\tongxi-gpui-sample.exe       # 默认打开消息最多的项目成员会话（3906 条）
+npm run desktop:build    # 网页前端打包 → cargo build --release --features embedded-assets → 签名并留档到 release\vX.Y.Z\
+cd desktop-gpui; cargo test
 ```
 
-参数：`--open 会话id`（打开某个项目成员会话）、`--veil 0-100`（覆盖主题浓淡）、`--scroll-to 条号`、`--autoscroll`（每帧挪一条，底→顶→底，帧时间写日志）、
-`--switch-test`（自动来回切会话记耗时）、`--db 路径`。日志在 `D:\AI\tongxi\_tmp\gpui\sample.log`。
+`rust-toolchain.toml` 固定 1.100.1（gpui 需要），只在本目录生效，不动全局 stable。
 
-工具：`tools\gen_ref.py` 用同一份副本拼出同一屏的静态 DOM、加载真实 CSS 用 Chromium 渲染，导出计算样式和位置（对数值用）；
-`tools\mem.ps1` 取内存；`tools\shot.ps1` 截窗口客户区（PrintWindow，不动鼠标）；`tools\compare.py` 左右拼对照图。
+## 测试版
+
+默认数据目录就是正式版的 `%LOCALAPPDATA%\local.personal.agenthub`，所以测试版一定要换数据目录和网关端口，别和正式版抢库：
+
+```powershell
+python desktop-gpui\tools\copy_db.py   # 正式库只读备份成 _tmp\gpui\test-data\hub.db，顺带抄主题
+$env:AGENT_HUB_GATEWAY_PORT = '47682'; $env:AGENT_HUB_AUTOCONNECT = '0'
+.\desktop-gpui\target\release\local-agent-hub.exe --in-process --data-dir D:\AI\tongxi\_tmp\gpui\test-data
+```
+
+其他参数：`--gateway http://地址:端口 --token-db hub.db`（连正在跑的同席网关）、`--db 副本路径`（只读打开库副本）。
+设 `AGENT_HUB_GPUI_LOG=文件路径` 才写调试日志。
+
+工具：`tools\gen_ref.py` 用库副本拼出网页同一屏、在 Chromium 里导出计算样式（对数值用）；`tools\mem.ps1` 取内存；
+`tools\shot.ps1` 截窗口客户区（PrintWindow，不动鼠标）；`tools\compare.py` 左右拼对照图。

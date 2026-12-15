@@ -4,7 +4,7 @@
 
 <br />
 
-[![Release](https://img.shields.io/github/v/release/mydosu/tongxi?style=flat-square&color=a598d8&label=Release)](https://github.com/mydosu/tongxi/releases/latest) [![Windows](https://img.shields.io/badge/Windows-10%20%7C%2011-8fd3b6?style=flat-square)](#quick-start) [![Tauri](https://img.shields.io/badge/Tauri-2-f0b8a0?style=flat-square)](https://v2.tauri.app/) [![License](https://img.shields.io/github/license/mydosu/tongxi?style=flat-square&color=b6bbd6&label=License)](LICENSE)
+[![Release](https://img.shields.io/github/v/release/mydosu/tongxi?style=flat-square&color=a598d8&label=Release)](https://github.com/mydosu/tongxi/releases/latest) [![Windows](https://img.shields.io/badge/Windows-10%20%7C%2011-8fd3b6?style=flat-square)](#quick-start) [![GPUI](https://img.shields.io/badge/GPUI-Rust-f0b8a0?style=flat-square)](https://github.com/zed-industries/zed/tree/main/crates/gpui) [![License](https://img.shields.io/github/license/mydosu/tongxi?style=flat-square&color=b6bbd6&label=License)](LICENSE)
 
 **[Download latest release](https://github.com/mydosu/tongxi/releases/latest)** · **[📖 Quickstart tutorial (Chinese)](docs/上手教程.md)** · [Quick start](#quick-start) · [Supported members](#supported-members) · [Project collaboration](#project-collaboration) · [On your phone](#on-your-phone) · [FAQ](#faq) · [简体中文](README.zh-CN.md)
 
@@ -22,7 +22,7 @@
 
 ## What is Tongxi?
 
-Tongxi (同席 / Agent Hub) is a Windows desktop application (single exe, portable, ~9 MB). It brings the AI agent command-line interfaces (CLIs) already installed on your PC into a single window and lets them work together, each doing what it is good at:
+Tongxi (同席 / Agent Hub) is a Windows desktop application (single exe, portable, ~54 MB). It brings the AI agent command-line interfaces (CLIs) already installed on your PC into a single window and lets them work together, each doing what it is good at:
 
 - **Project collaboration**: Bind a local code repository to a group and pick a **Leader**. You say one sentence; the Leader turns it into a plan, hands steps to suitable members who write code in parallel in their own Git worktrees, then reviews and merges what comes back.
 - **Watches (待机)**: Reminders, routine checks, or a command run every few minutes; the Leader is woken only when something changes.
@@ -72,7 +72,7 @@ For a step-by-step walkthrough with screenshots, see **[📖 Quickstart tutorial
 
 | Step | Description |
 |:---:|---|
-| **1. Prerequisites** | Windows 10 / 11 with [WebView2 Runtime](https://developer.microsoft.com/microsoft-edge/webview2/) (preinstalled on Windows 11). No Node.js yet? Installing a member from inside Tongxi sets it up first. |
+| **1. Prerequisites** | Windows 10 / 11; no extra runtime to install. No Node.js yet? Installing a member from inside Tongxi sets it up first. |
 | **2. Download & Run** | Download the portable `Agent-Hub-vX.Y.Z.exe` from [Releases](https://github.com/mydosu/tongxi/releases/latest), place it in a **folder where you have write permissions** (e.g. `D:\Tools\` or your user directory; not `C:\Program Files`, so auto-updates work). Double-click to run; later versions install with one click inside the app. |
 | **3. Connect Members** | On launch, Tongxi automatically scans for installed agents. For uninstalled members, click "Install" (下载安装) under "Members & services（成员与服务）", or install manually using the table below. |
 | **4. Start Chatting** | Click "＋ New session（新建会话）" at the top of the sidebar to start a 1:1 or group chat; in a group, click "Select project folder（选择项目目录）" to start project collaboration. |
@@ -241,20 +241,22 @@ When a CLI or runtime is not installed in default paths, or to override default 
 
 <br />
 
-Tongxi is built with **Tauri 2 + Native TypeScript + Rust**:
-- **Desktop Shell**: Tauri 2 + system WebView2, providing borderless windowing, system tray, OS-level Job Object (terminating child processes on app exit), and global `Ctrl+Shift+H` HUD mode.
-- **Frontend UI**: TypeScript 5 + Vite 6, native DOM and CSS; Markdown and math formulas rendered via custom renderer and KaTeX.
-- **Backend Core**: Rust 2021 + SQLite (rusqlite, statically compiled), handling process lifecycle, protocol bridging, and Git worktree management.
+Tongxi is built with **Rust + GPUI** (since v4.0.0; earlier versions used Tauri 2 + WebView2):
+- **Desktop UI** (`desktop-gpui/`): GPUI (the GPU UI framework behind the Zed editor) + gpui-kit, drawing the borderless window, frosted backgrounds, Markdown and math, plus the system tray and the global `Ctrl+Shift+H` HUD mode.
+- **Backend Core** (`crates/tongxi-core/`): Rust 2021 + SQLite (rusqlite, statically compiled), handling process lifecycle, protocol bridging, Git worktree management, and an OS-level Job Object (terminating child processes on app exit). The desktop UI calls it directly in the same process.
+- **Phone & remote**: the remote gateway serves the same command table over HTTP and embeds the web frontend from `src/` (TypeScript 5 + Vite 6, native DOM and CSS, KaTeX) in the exe for phones; the Android thin shell lives in `mobile/`.
 
 **Local development commands**:
 
 ```powershell
 npm ci --no-audit --no-fund
-npm run build                                   # Frontend type-check & bundle
-cargo test --manifest-path src-tauri/Cargo.toml # Backend Rust tests
-npm run desktop                                 # Start local dev mode
-npm run desktop:build                           # Build release single-exe and archive
+npm run build                       # Web frontend (for phones): type-check & bundle
+cargo test --workspace              # Backend core tests
+cd desktop-gpui; cargo test; cd ..  # Desktop UI tests
+npm run desktop:build               # Build, sign and archive the release single exe (needs the release key)
 ```
+
+To run a test build next to your daily one (separate data directory), see [desktop-gpui/README.md](desktop-gpui/README.md) (Chinese).
 
 </details>
 

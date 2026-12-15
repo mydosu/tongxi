@@ -1,6 +1,6 @@
 [package]
-name = "tongxi-gpui-sample"
-version = "3.9.15"
+name = "local-agent-hub"
+version = "4.0.0"
 edition = "2021"
 publish = false
 

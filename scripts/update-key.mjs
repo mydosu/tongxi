@@ -1,5 +1,5 @@
 // 发版签名密钥：私钥只放在本机（默认 ~/.tongxi/update-signing-key.pem，可用 TONGXI_SIGNING_KEY 指定），
-// 公钥写进 src-tauri/src/updater.rs 的 PUBLIC_KEY。私钥丢了以后的版本就没法自动更新，务必另外备份。
+// 公钥写进 crates/tongxi-core/src/updater.rs 的 PUBLIC_KEY。私钥丢了以后的版本就没法自动更新，务必另外备份。
 import { generateKeyPairSync, createPrivateKey, createPublicKey, sign } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';

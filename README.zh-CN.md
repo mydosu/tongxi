@@ -4,7 +4,7 @@
 
 <br />
 
-[![Release](https://img.shields.io/github/v/release/mydosu/tongxi?style=flat-square&color=a598d8&label=%E7%89%88%E6%9C%AC)](https://github.com/mydosu/tongxi/releases/latest) [![Windows](https://img.shields.io/badge/Windows-10%20%7C%2011-8fd3b6?style=flat-square)](#快速开始) [![Tauri](https://img.shields.io/badge/Tauri-2-f0b8a0?style=flat-square)](https://v2.tauri.app/) [![License](https://img.shields.io/github/license/mydosu/tongxi?style=flat-square&color=b6bbd6&label=%E8%AE%B8%E5%8F%AF)](LICENSE)
+[![Release](https://img.shields.io/github/v/release/mydosu/tongxi?style=flat-square&color=a598d8&label=%E7%89%88%E6%9C%AC)](https://github.com/mydosu/tongxi/releases/latest) [![Windows](https://img.shields.io/badge/Windows-10%20%7C%2011-8fd3b6?style=flat-square)](#快速开始) [![GPUI](https://img.shields.io/badge/GPUI-Rust-f0b8a0?style=flat-square)](https://github.com/zed-industries/zed/tree/main/crates/gpui) [![License](https://img.shields.io/github/license/mydosu/tongxi?style=flat-square&color=b6bbd6&label=%E8%AE%B8%E5%8F%AF)](LICENSE)
 
 **[下载最新版](https://github.com/mydosu/tongxi/releases/latest)** · **[新手上手教程](docs/上手教程.md)** · [快速开始](#快速开始) · [支持成员](#支持的成员) · [项目协作](#项目协作) · [手机上用](#手机上用) · [常见问题](#常见问题) · [更新日志](docs/更新日志.md) · [English](README.md)
 
@@ -20,7 +20,7 @@
 
 ## 什么是同席？
 
-同席（Tongxi / Agent Hub）是一个 Windows 桌面应用（单 exe，免安装，约 9 MB）。它把你电脑上已经装好的多个 AI agent 命令行（CLI）接进同一个窗口，让它们各展所长、一起干活：
+同席（Tongxi / Agent Hub）是一个 Windows 桌面应用（单 exe，免安装，约 54 MB）。它把你电脑上已经装好的多个 AI agent 命令行（CLI）接进同一个窗口，让它们各展所长、一起干活：
 
 - **项目协作**：把本地代码仓库绑进群聊，选一位 **Leader** 带队。你说一句话，它拆成计划、派给合适的成员，成员在各自的 Git 工作树里并行写代码，交回后由它把关合并。
 - **待机**：到点提醒、定时巡检，或者隔几分钟跑一条命令，有变化才叫醒 Leader。
@@ -70,7 +70,7 @@
 
 | 步骤 | 说明 |
 |:---:|---|
-| **1. 准备环境** | Windows 10 / 11，需要 [WebView2 Runtime](https://developer.microsoft.com/microsoft-edge/webview2/)（Win11 自带）。没装 Node.js 也没关系，在同席里一键安装成员时会先把它装好。 |
+| **1. 准备环境** | Windows 10 / 11，不用另装运行时。没装 Node.js 也没关系，在同席里一键安装成员时会先把它装好。 |
 | **2. 下载运行** | 从 [Releases](https://github.com/mydosu/tongxi/releases/latest) 下载单文件 `Agent-Hub-vX.Y.Z.exe`，放入你**有写权限的目录**（如 `D:\Tools\` 或用户个人目录，请勿放 `C:\Program Files` 以免影响自动更新）。双击即可运行，以后在应用里点一下就能更新。 |
 | **3. 接入成员** | 启动后自动扫描本机已安装的 agent。未安装的成员可在「成员与服务」里点击「下载安装」，或根据下方表格手动安装。 |
 | **4. 开始使用** | 侧栏已有默认会话；也可点「＋ 新建会话」开新会话；在群聊中绑定本地文件夹即可开启 Leader 带队协作。 |
@@ -239,20 +239,22 @@ Leader 在项目协作中通过一组专属 MCP 工具调度整个团队：
 
 <br />
 
-同席采用 **Tauri 2 + 原生 TypeScript + Rust** 构建：
-- **桌面外壳**：Tauri 2 + 系统 WebView2，提供无边框窗口、托盘、系统级 Job Object（退出时一并结束子进程）与全局 `Ctrl+Shift+H` HUD 模式。
-- **前端界面**：TypeScript 5 + Vite 6，原生 DOM 与 CSS，Markdown 与数学公式通过定制渲染器与 KaTeX 解析。
-- **后端核心**：Rust 2021 + SQLite（rusqlite，内置静态编译），负责进程调度、协议转接与 Git 工作树管理。
+同席采用 **Rust + GPUI** 构建（v4.0.0 起，之前是 Tauri 2 + WebView2）：
+- **桌面界面**（`desktop-gpui/`）：GPUI（Zed 编辑器的 GPU 界面框架）+ gpui-kit，自绘无边框窗口、磨砂背景、Markdown 与数学公式，托盘、全局 `Ctrl+Shift+H` HUD 模式。
+- **后端核心**（`crates/tongxi-core/`）：Rust 2021 + SQLite（rusqlite，内置静态编译），负责进程调度、协议转接、Git 工作树管理与系统级 Job Object（退出时一并结束子进程）；桌面界面在同一个进程里直接调用。
+- **手机与远程**：远程网关用同一份命令表走 HTTP，把 `src/` 的网页前端（TypeScript 5 + Vite 6，原生 DOM 与 CSS，KaTeX 公式）嵌在 exe 里供手机打开；安卓薄壳在 `mobile/`。
 
 **本地开发与编译命令**：
 
 ```powershell
 npm ci --no-audit --no-fund
-npm run build                                   # 前端类型检查与打包
-cargo test --manifest-path src-tauri/Cargo.toml # 后端 Rust 测试
-npm run desktop                                 # 本地开发模式启动
-npm run desktop:build                           # 编译发布版单 exe 并留档
+npm run build                       # 网页前端（手机用）类型检查与打包
+cargo test --workspace              # 后端核心测试
+cd desktop-gpui; cargo test; cd ..  # 桌面界面测试
+npm run desktop:build               # 编译发布版单 exe、签名并留档（要发版私钥）
 ```
+
+测试版怎么跑（换数据目录，别和正式版抢库）见 [desktop-gpui/README.md](desktop-gpui/README.md)。
 
 </details>
 

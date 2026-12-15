@@ -4,7 +4,7 @@
 
 use std::{
     collections::BTreeMap,
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{Mutex, OnceLock},
 };
 
@@ -57,9 +57,52 @@ fn flush(st: &PrefsStore) {
 
 /// 绑定数据目录，把偏好文件隔离存到 `data_dir/local-storage.json`（G-006）。
 pub fn init(data_dir: PathBuf) {
+    let path = data_dir.join("local-storage.json");
     let mut st = store().lock().unwrap_or_else(|e| e.into_inner());
-    st.path = Some(data_dir.join("local-storage.json"));
+    st.path = Some(path.clone());
     st.cache = None;
+    // 从 Tauri 版（≤3.9.15）升上来的第一次启动：主题还在 WebView2 的 localStorage 里，搬过来；偏好文件已存在就不碰。
+    if !path.exists() {
+        if let Some(theme) = legacy_webview_theme(&data_dir) {
+            ensure_loaded(&mut st).insert(crate::theme_picker::THEME_PREF_KEY.into(), theme);
+            flush(&st);
+        }
+    }
+}
+
+/// 在 Tauri 版 WebView2 的 leveldb 原始字节里找最后一条 `{"id":"…","veil":N}`（和 tools/copy_db.py 同一办法）。
+/// shortcut: 不解 snappy、不按序号比新旧，值被压碎或留有旧值时可能拿不到或拿到旧的；有人反馈主题丢了再换真正的 leveldb 读取。
+fn legacy_webview_theme(data_dir: &Path) -> Option<String> {
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    #[allow(dead_code)]
+    struct Theme {
+        id: String,
+        veil: f64,
+    }
+    let dir = ["webview", "EBWebView", "Default", "Local Storage", "leveldb"]
+        .iter()
+        .fold(data_dir.to_path_buf(), |p, part| p.join(part));
+    let mut files: Vec<PathBuf> = std::fs::read_dir(dir)
+        .ok()?
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| matches!(p.extension().and_then(|x| x.to_str()), Some("ldb" | "log")))
+        .collect();
+    // .ldb 按文件号排，.log（最近的写入）放最后。
+    files.sort_by_key(|p| (p.extension().is_some_and(|x| x == "log"), p.clone()));
+    let needle = br#"{"id":""#;
+    let mut last = None;
+    for bytes in files.iter().filter_map(|p| std::fs::read(p).ok()) {
+        for start in (0..bytes.len()).filter(|&i| bytes[i..].starts_with(needle)) {
+            let tail = &bytes[start..bytes.len().min(start + 200)];
+            let Some(end) = tail.iter().position(|&b| b == b'}') else { continue };
+            if serde_json::from_slice::<Theme>(&tail[..=end]).is_ok() {
+                last = std::str::from_utf8(&tail[..=end]).ok().map(String::from);
+            }
+        }
+    }
+    last
 }
 
 /// 返回当前生效的偏好文件路径。
@@ -189,5 +232,23 @@ mod tests {
         assert!(raw.contains("hub.draft.1"));
 
         // 临时目录与路径由 IsolatedPrefs 的 Drop 恢复/清理。
+    }
+
+    #[test]
+    fn first_init_takes_theme_from_tauri_webview_storage_once() {
+        let isolated = testing::IsolatedPrefs::new("webview");
+        let data = isolated.dir().join("data");
+        let leveldb = data.join("webview").join("EBWebView").join("Default").join("Local Storage").join("leveldb");
+        std::fs::create_dir_all(&leveldb).unwrap();
+        std::fs::write(leveldb.join("000005.ldb"), b"\x01\r?theme\x01{\"id\":\"old\",\"veil\":30}\x00").unwrap();
+        std::fs::write(leveldb.join("000009.log"), b"x{\"id\":\"n/a\"}\x01{\"id\":\"custom:ab\",\"veil\":93}{\"id\":").unwrap();
+
+        init(data.clone());
+        assert_eq!(get("hub.theme").as_deref(), Some(r#"{"id":"custom:ab","veil":93}"#));
+
+        // 偏好文件已经有了，就不再从 WebView2 搬（用户在新版里改过的主题不被冲掉）。
+        set("hub.theme", r#"{"id":"plain","veil":50}"#);
+        init(data);
+        assert_eq!(get("hub.theme").as_deref(), Some(r#"{"id":"plain","veil":50}"#));
     }
 }
