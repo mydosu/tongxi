@@ -330,11 +330,17 @@ fn apply_skip_taskbar(hwnd: isize) {
 #[cfg(not(windows))]
 fn apply_skip_taskbar(_hwnd: isize) {}
 
-/// Windows 11 给每个顶层窗口描一圈细边、切圆角；HUD 是透明浮窗，那圈边会浮在桌面上成一条线，圆角还会切掉胶囊的角。
+/// HUD 是透明浮窗，窗口框画出来的东西都会浮在桌面上：标题栏样式让 DWM 在顶边画一条 1px 标题栏色细线
+/// （系统开了「标题栏显示主题色」时是主题色），Windows 11 还会再描一圈边、切圆角。去掉标题栏改成弹出窗口，
+/// 外框位置不变（HUD 位置按外框存取），内容区铺满原来的外框。
 #[cfg(windows)]
 fn apply_no_frame(hwnd: isize) {
     use windows_sys::Win32::Graphics::Dwm::{
         DwmSetWindowAttribute, DWMWA_BORDER_COLOR, DWMWA_COLOR_NONE, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND,
+    };
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GetWindowLongPtrW, SetWindowLongPtrW, SetWindowPos, GWL_STYLE, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE,
+        SWP_NOSIZE, SWP_NOZORDER, WS_CAPTION, WS_POPUP,
     };
     if hwnd == 0 {
         return;
@@ -342,6 +348,13 @@ fn apply_no_frame(hwnd: isize) {
     let (none, square) = (DWMWA_COLOR_NONE, DWMWCP_DONOTROUND);
     unsafe {
         let hwnd = hwnd as *mut _;
+        let style = GetWindowLongPtrW(hwnd, GWL_STYLE);
+        let next = (style & !(WS_CAPTION as isize)) | WS_POPUP as isize;
+        if next != style {
+            SetWindowLongPtrW(hwnd, GWL_STYLE, next);
+            let keep = SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED;
+            SetWindowPos(hwnd, std::ptr::null_mut(), 0, 0, 0, 0, keep);
+        }
         DwmSetWindowAttribute(hwnd, DWMWA_BORDER_COLOR as u32, (&raw const none).cast(), 4);
         DwmSetWindowAttribute(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE as u32, (&raw const square).cast(), 4);
     }
@@ -1564,10 +1577,11 @@ impl Render for HudView {
                 MouseButton::Left,
                 cx.listener(|this, _, window, _| this.begin_bar_drag(window)),
             )
+            // 网页版是 0 6px 22px，但胶囊离窗口边只有 8px，投影在窗口边被切成一个直边方框；收到边距以内。
             .shadow(vec![BoxShadow {
                 color: rgba(0x14181e24).into(),
-                offset: point(px(0.), px(6.)),
-                blur_radius: px(22.),
+                offset: point(px(0.), px(2.)),
+                blur_radius: px(8.),
                 spread_radius: px(0.),
                 inset: false,
             }])
