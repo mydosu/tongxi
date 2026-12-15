@@ -18,8 +18,10 @@
 #![allow(dead_code)] // F-1~F-5 将陆续接入 glider / arrivals / folds / overlays / flash 等方法
 
 use std::{
+    cell::RefCell,
     collections::{HashMap, HashSet},
     f32::consts::TAU,
+    rc::Rc,
     time::Instant,
 };
 
@@ -139,10 +141,23 @@ pub const LEVEL_CARD: usize = 0; // .conversation.active
 pub const LEVEL_MODULE: usize = 1; // .project-module-row.active
 
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub struct GliderRect { pub y: f32, pub h: f32 }
+pub struct GliderRect {
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+}
 
-#[derive(Default, Clone, Copy)]
-struct GliderLevel { target: Option<GliderRect>, from: Option<GliderRect>, started: Option<Instant>, duration: f32 }
+#[derive(Default, Clone)]
+struct GliderLevel {
+    key: Option<String>,
+    est_target: Option<GliderRect>,
+    target: Option<GliderRect>,
+    from: Option<GliderRect>,
+    started: Option<Instant>,
+    duration: f32,
+    measured: bool,
+}
 
 impl GliderLevel {
     fn rect(&self, now: Instant) -> Option<GliderRect> {
@@ -151,47 +166,115 @@ impl GliderLevel {
         let t = now.saturating_duration_since(started).as_secs_f32() * 1000.0 / self.duration;
         if t >= 1.0 { return Some(to) }
         let e = ease_tongxi(t);
-        Some(GliderRect { y: lerp(from.y, to.y, e), h: lerp(from.h, to.h, e) })
+        Some(GliderRect {
+            x: lerp(from.x, to.x, e),
+            y: lerp(from.y, to.y, e),
+            w: lerp(from.w, to.w, e),
+            h: lerp(from.h, to.h, e),
+        })
     }
     fn gliding(&self, now: Instant) -> bool {
         self.started.is_some_and(|s| (now.saturating_duration_since(s).as_secs_f32() * 1000.0) < self.duration && self.from.is_some())
     }
 }
 
-#[derive(Default)]
-pub struct SidebarGlider { levels: [GliderLevel; 2] }
+#[derive(Default, Clone)]
+pub struct SidebarGlider {
+    levels: Rc<RefCell<[GliderLevel; 2]>>,
+}
 
 /// motion.ts：`min(460, 260 + |dy| / 4)` ms。
 pub fn glide_duration_ms(from_y: f32, to_y: f32) -> f32 { (260.0 + (to_y - from_y).abs() / 4.0).min(460.0) }
 
+fn moved_pos(a: GliderRect, b: GliderRect) -> bool {
+    (a.x - b.x).abs() >= 1.0 || (a.y - b.y).abs() >= 1.0 || (a.h - b.h).abs() >= 1.0
+}
+
 impl SidebarGlider {
     /// 报告某层选中项现在的位置（列表内容坐标）。位置没变就什么都不做；变了就从「此刻看上去的位置」接着滑，
     /// 所以半路换目标不会跳。该层原本没有选中项（收起的子栏、刚进来）时直接落位不滑，免得从侧栏外面飞进来。
-    pub fn set_target(&mut self, level: usize, y: f32, h: f32, now: Instant) {
-        let to = GliderRect { y, h };
-        let lv = &mut self.levels[level];
-        if lv.target.is_some_and(|t| (t.y - y).abs() < 1.0 && (t.h - h).abs() < 1.0) { return; }
+    pub fn set_target(&mut self, level: usize, to: GliderRect, now: Instant) {
+        let mut levels = self.levels.borrow_mut();
+        let lv = &mut levels[level];
+        if let Some(t) = lv.target.filter(|t| !moved_pos(*t, to)) {
+            if !lv.gliding(now) && (t.w - to.w).abs() >= 1.0 {
+                lv.target = Some(GliderRect { w: to.w, ..t });
+            }
+            return;
+        }
         let from = lv.rect(now);
         lv.target = Some(to);
+        lv.est_target = Some(to);
         lv.from = None;
         lv.started = None;
-        if let Some(from) = from.filter(|f| (f.y - y).abs() >= 1.0 || (f.h - h).abs() >= 1.0) {
+        lv.measured = true;
+        if let Some(from) = from.filter(|f| moved_pos(*f, to)) {
             lv.from = Some(from);
             lv.started = Some(now);
-            lv.duration = glide_duration_ms(from.y, y);
+            lv.duration = glide_duration_ms(from.y, to.y);
+        }
+    }
+
+    /// 渲染阶段登记某层选中项的标识与估算位置：
+    /// 切换瞬间立刻进入滑行状态（好让当前帧就把卡片底色藏起来、并在帧末请求下一帧），实际坐标在 prepaint 量到后再精确收口。
+    pub fn begin_target(&self, level: usize, key: &str, est: GliderRect, now: Instant) {
+        let mut levels = self.levels.borrow_mut();
+        let lv = &mut levels[level];
+        let key_changed = lv.key.as_deref() != Some(key);
+        let est_moved = lv.est_target.is_some_and(|e| moved_pos(e, est));
+        if !key_changed && !est_moved {
+            return;
+        }
+        let from = lv.rect(now);
+        lv.key = Some(key.to_owned());
+        lv.est_target = Some(est);
+        lv.target = Some(est);
+        lv.from = None;
+        lv.started = None;
+        lv.measured = false;
+        if let Some(from) = from.filter(|f| moved_pos(*f, est)) {
+            lv.from = Some(from);
+            lv.started = Some(now);
+            lv.duration = glide_duration_ms(from.y, est.y);
+        }
+    }
+
+    /// prepaint 量到列表内容坐标里的真实 `Bounds` 后更新终点，避免 DPI 取整造成的像素漂移。
+    pub fn commit_measured_target(&self, level: usize, exact: GliderRect, now: Instant) {
+        let mut levels = self.levels.borrow_mut();
+        let lv = &mut levels[level];
+        if lv.target.is_none() {
+            return;
+        }
+        if lv.gliding(now) {
+            lv.target = Some(exact);
+            lv.measured = true;
+            if let Some(from) = lv.from {
+                if !moved_pos(from, exact) {
+                    lv.from = None;
+                    lv.started = None;
+                } else {
+                    lv.duration = glide_duration_ms(from.y, exact.y);
+                }
+            }
+        } else {
+            lv.target = Some(exact);
+            lv.from = None;
+            lv.started = None;
+            lv.measured = true;
         }
     }
 
     /// 该层没有选中项了。
-    pub fn clear_target(&mut self, level: usize) { self.levels[level] = GliderLevel::default(); }
+    pub fn clear_target(&self, level: usize) { self.levels.borrow_mut()[level] = GliderLevel::default(); }
 
     /// 此刻滑块应该画在哪；没有选中项时 `None`。
-    pub fn rect(&self, level: usize, now: Instant) -> Option<GliderRect> { self.levels[level].rect(now) }
+    pub fn rect(&self, level: usize, now: Instant) -> Option<GliderRect> { self.levels.borrow()[level].rect(now) }
 
     /// 正在滑：此时卡片自己的底色要藏起来，由滑块代画。
-    pub fn is_gliding(&self, level: usize, now: Instant) -> bool { self.levels[level].gliding(now) }
+    pub fn is_gliding(&self, level: usize, now: Instant) -> bool { self.levels.borrow()[level].gliding(now) }
 
-    pub fn animating(&self, now: Instant) -> bool { self.levels.iter().any(|l| l.gliding(now)) }
+    pub fn animating(&self, now: Instant) -> bool { self.levels.borrow().iter().any(|l| l.gliding(now)) }
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
@@ -466,11 +549,11 @@ impl MotionController {
         shift(el, f.opacity, f.offset_x, f.offset_y)
     }
 
-    /// 侧栏滑块：只在滑行期间返回（此时该层的卡片底色要藏起来）。`x`/`w` 是选中项的左边与宽度，容器需 `relative`。
-    pub fn render_glider(&self, level: usize, x: f32, w: f32, radius: f32, color: Hsla) -> Option<Div> {
+    /// 侧栏滑块：只在滑行期间返回（此时该层的卡片底色要藏起来）。坐标是列表内容坐标，容器需 `relative`。
+    pub fn render_glider(&self, level: usize, radius: f32, color: Hsla) -> Option<Div> {
         if !self.glider.is_gliding(level, self.now) { return None; }
         let r = self.glider.rect(level, self.now)?;
-        Some(div().absolute().left(px(x)).top(px(r.y)).w(px(w)).h(px(r.h)).rounded(px(radius)).bg(color))
+        Some(div().absolute().left(px(r.x)).top(px(r.y)).w(px(r.w)).h(px(r.h)).rounded(px(radius)).bg(color))
     }
 }
 
@@ -532,15 +615,16 @@ mod tests {
     fn glider_snaps_first_then_glides_and_retargets_midway() {
         let b = Instant::now();
         let mut g = SidebarGlider::default();
+        let r = |x, y, w, h| GliderRect { x, y, w, h };
         assert!(g.rect(0, b).is_none());
-        g.set_target(0, 100.0, 40.0, b);
-        assert_eq!(g.rect(0, b), Some(GliderRect { y: 100.0, h: 40.0 }));
+        g.set_target(0, r(0.0, 100.0, 212.0, 40.0), b);
+        assert_eq!(g.rect(0, b), Some(r(0.0, 100.0, 212.0, 40.0)));
         assert!(!g.is_gliding(0, b), "首次落位不滑");
         // 同位置不重起
-        g.set_target(0, 100.4, 40.0, b);
+        g.set_target(0, r(0.0, 100.4, 212.0, 40.0), b);
         assert!(!g.animating(b));
         // 滑到 300：时长 260 + 200/4 = 310ms
-        g.set_target(0, 300.0, 40.0, b);
+        g.set_target(0, r(0.0, 300.0, 212.0, 40.0), b);
         assert!(g.is_gliding(0, b));
         assert_eq!(g.rect(0, b).unwrap().y, 100.0);
         let half = g.rect(0, at(b, 100)).unwrap().y;
@@ -548,13 +632,13 @@ mod tests {
         assert!(g.is_gliding(0, at(b, 309)) && !g.is_gliding(0, at(b, 311)));
         assert_eq!(g.rect(0, at(b, 311)).unwrap().y, 300.0);
         // 半路改去 50：从当前位置接续，不跳
-        g.set_target(0, 300.0, 40.0, at(b, 400));
-        g.set_target(0, 600.0, 40.0, at(b, 400));
+        g.set_target(0, r(0.0, 300.0, 212.0, 40.0), at(b, 400));
+        g.set_target(0, r(0.0, 600.0, 212.0, 40.0), at(b, 400));
         let mid = g.rect(0, at(b, 500)).unwrap().y;
         let before = g.rect(0, at(b, 400)).unwrap().y;
         assert_eq!(before, 300.0);
         assert!(mid > 300.0 && mid < 600.0);
-        g.set_target(0, 50.0, 40.0, at(b, 500));
+        g.set_target(0, r(0.0, 50.0, 212.0, 40.0), at(b, 500));
         assert!((g.rect(0, at(b, 500)).unwrap().y - mid).abs() < 0.01, "切目标瞬间位置连续");
         assert!(g.rect(0, at(b, 600)).unwrap().y < mid, "之后朝新目标走");
         // 两层互不影响
@@ -567,10 +651,53 @@ mod tests {
     fn glider_height_change_alone_animates() {
         let b = Instant::now();
         let mut g = SidebarGlider::default();
-        g.set_target(1, 10.0, 30.0, b);
-        g.set_target(1, 10.0, 60.0, b);
+        g.set_target(1, GliderRect { x: 42.0, y: 10.0, w: 170.0, h: 30.0 }, b);
+        g.set_target(1, GliderRect { x: 42.0, y: 10.0, w: 170.0, h: 60.0 }, b);
         assert!(g.is_gliding(1, b));
         assert_eq!(g.rect(1, at(b, 1000)).unwrap().h, 60.0);
+    }
+
+    #[test]
+    fn glider_module_x_stays_locked_and_cross_level_snaps_cleanly() {
+        let b = Instant::now();
+        let g = SidebarGlider::default();
+        let card = |y| GliderRect { x: 0.0, y, w: 212.0, h: 60.0 };
+        let module = |y| GliderRect { x: 41.6, y, w: 169.6, h: 32.0 };
+        // 首次落位团队与子栏某会话：均不滑，且 prepaint 精确坐标不会误重起
+        g.begin_target(LEVEL_CARD, "g1", card(200.0), b);
+        g.commit_measured_target(LEVEL_CARD, card(199.2), b);
+        g.begin_target(LEVEL_MODULE, "g1:claude-win-2", module(570.0), b);
+        g.commit_measured_target(LEVEL_MODULE, module(566.4), b);
+        assert!(!g.is_gliding(LEVEL_CARD, b) && !g.is_gliding(LEVEL_MODULE, b));
+
+        // 团队内切换会话：est 与 exact 有 3px DPR 偏差时，begin + commit 仍保持 x=41.6 恒定，不向右也不向左偏
+        let t0 = at(b, 100);
+        g.begin_target(LEVEL_MODULE, "g1:claude-win-brain", module(366.0), t0);
+        assert!(g.is_gliding(LEVEL_MODULE, t0));
+        g.commit_measured_target(LEVEL_MODULE, module(364.8), t0);
+        for ms in (0..=400).step_by(16) {
+            let rect = g.rect(LEVEL_MODULE, at(t0, ms)).unwrap();
+            assert!((rect.x - 41.6).abs() < 1e-4, "x drifted at +{ms}ms: {}", rect.x);
+            assert!((rect.w - 169.6).abs() < 1e-4);
+            assert!((rect.h - 32.0).abs() < 1e-4);
+        }
+        assert_eq!(g.rect(LEVEL_MODULE, at(t0, 400)).unwrap().y, 364.8);
+
+        // 切到外层会话：LEVEL_MODULE 清除，LEVEL_CARD 纵向滑行
+        let t1 = at(b, 600);
+        g.begin_target(LEVEL_CARD, "direct-1", card(40.0), t1);
+        g.clear_target(LEVEL_MODULE);
+        assert!(g.is_gliding(LEVEL_CARD, t1));
+        assert!(g.rect(LEVEL_MODULE, t1).is_none());
+        assert!((g.rect(LEVEL_CARD, at(t1, 50)).unwrap().x - 0.0).abs() < 1e-4);
+
+        // 再从外层会话切回团队内会话：LEVEL_MODULE 从 None 落位，不飞入；LEVEL_CARD 滑回来
+        let t2 = at(b, 1200);
+        g.begin_target(LEVEL_CARD, "g1", card(200.0), t2);
+        g.begin_target(LEVEL_MODULE, "g1:team", module(265.0), t2);
+        g.commit_measured_target(LEVEL_MODULE, module(264.0), t2);
+        assert!(g.is_gliding(LEVEL_CARD, t2));
+        assert!(!g.is_gliding(LEVEL_MODULE, t2));
     }
 
     #[test]
@@ -681,9 +808,9 @@ mod tests {
     fn controller_glider_drives_frames() {
         let b = Instant::now();
         let mut c = MotionController::new(b);
-        c.glider.set_target(LEVEL_CARD, 0.0, 40.0, b);
+        c.glider.set_target(LEVEL_CARD, GliderRect { x: 0.0, y: 0.0, w: 212.0, h: 40.0 }, b);
         assert!(!c.needs_frame(b, false));
-        c.glider.set_target(LEVEL_CARD, 200.0, 40.0, b);
+        c.glider.set_target(LEVEL_CARD, GliderRect { x: 0.0, y: 200.0, w: 212.0, h: 40.0 }, b);
         assert!(c.needs_frame(at(b, 100), false));
         assert!(!c.needs_frame(at(b, 400), false));
     }

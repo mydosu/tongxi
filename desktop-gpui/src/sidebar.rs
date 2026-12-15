@@ -1,6 +1,6 @@
 //! 侧栏（main.ts 的 app 骨架 + renderList）。数值取自 Chromium 里跑真实 CSS 的计算样式（tools/gen_ref.py）。
 
-use std::cell::RefCell;
+use std::{cell::RefCell, rc::Rc, time::Instant};
 
 use gpui_kit::{
     component::input::{Input, InputEvent, InputState, SelectAll},
@@ -114,6 +114,87 @@ fn chevron_icon(size: f32, rotated: bool, color: impl Into<Hsla>) -> AnyElement 
     .into_any_element()
 }
 
+type BoundsCell = Rc<RefCell<Option<Bounds<Pixels>>>>;
+
+/// 包装侧栏会话列表：prepaint 先让所有卡片与子栏行完成布局并回写列表内容坐标下的真实 `Bounds`，
+/// paint 时在列表项之前（z-index: 0）绘制双层滑块，彻底消除子栏 padding 偏移与 DPI 取整误差。
+struct GliderHost {
+    list: AnyElement,
+    glider: motion::SidebarGlider,
+    card_bounds: BoundsCell,
+    module_bounds: BoundsCell,
+    now: Instant,
+    color: Hsla,
+    bar_color: Hsla,
+}
+
+impl Element for GliderHost {
+    type RequestLayoutState = ();
+    type PrepaintState = ();
+
+    fn id(&self) -> Option<ElementId> { None }
+    fn source_location(&self) -> Option<&'static std::panic::Location<'static>> { None }
+
+    fn request_layout(&mut self, _: Option<&GlobalElementId>, _: Option<&InspectorElementId>, window: &mut Window, cx: &mut App) -> (LayoutId, ()) {
+        (self.list.request_layout(window, cx), ())
+    }
+
+    fn prepaint(&mut self, _: Option<&GlobalElementId>, _: Option<&InspectorElementId>, list_bounds: Bounds<Pixels>, _: &mut (), window: &mut Window, cx: &mut App) {
+        self.list.prepaint(window, cx);
+        let rel = |b: Bounds<Pixels>| motion::GliderRect {
+            x: f32::from(b.origin.x - list_bounds.origin.x),
+            y: f32::from(b.origin.y - list_bounds.origin.y),
+            w: f32::from(b.size.width),
+            h: f32::from(b.size.height),
+        };
+        if let Some(b) = *self.card_bounds.borrow() {
+            self.glider.commit_measured_target(motion::LEVEL_CARD, rel(b), self.now);
+        }
+        if let Some(b) = *self.module_bounds.borrow() {
+            self.glider.commit_measured_target(motion::LEVEL_MODULE, rel(b), self.now);
+        }
+    }
+
+    fn paint(&mut self, _: Option<&GlobalElementId>, _: Option<&InspectorElementId>, list_bounds: Bounds<Pixels>, _: &mut (), _: &mut (), window: &mut Window, cx: &mut App) {
+        let mut paint_rect = |level: usize, radius: f32, with_bar: bool| {
+            if !self.glider.is_gliding(level, self.now) {
+                return;
+            }
+            let Some(r) = self.glider.rect(level, self.now) else {
+                return;
+            };
+            let bounds = Bounds {
+                origin: point(list_bounds.origin.x + px(r.x), list_bounds.origin.y + px(r.y)),
+                size: size(px(r.w), px(r.h)),
+            };
+            window.paint_quad(fill(bounds, self.color).corner_radii(px(radius)));
+            if with_bar {
+                let bar = Bounds {
+                    origin: point(bounds.origin.x, bounds.origin.y + px(13.)),
+                    size: size(px(3.), px((r.h - 26.0).max(0.0))),
+                };
+                window.paint_quad(fill(bar, self.bar_color).corner_radii(px(3.)));
+            }
+        };
+        paint_rect(motion::LEVEL_CARD, 12.0, true);
+        paint_rect(motion::LEVEL_MODULE, 8.0, false);
+        self.list.paint(window, cx);
+    }
+}
+
+fn capture_bounds<D: ParentElement>(d: D, cell: BoundsCell) -> D {
+    d.child(
+        canvas(
+            move |bounds, _, _| {
+                *cell.borrow_mut() = Some(bounds);
+            },
+            |_, _, _, _| (),
+        )
+        .absolute()
+        .inset_0(),
+    )
+}
+
 impl Hub {
     pub fn sidebar(&mut self, width: f32, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let query = self.search.read(cx).value().to_lowercase();
@@ -134,58 +215,67 @@ impl Hub {
             .map(|&i| self.conversations[i].id.clone())
             .collect();
 
-        // 计算滑块（LEVEL_CARD / LEVEL_MODULE）两层目标坐标（列表内容坐标，G-026）。
+        // 计算滑块（LEVEL_CARD / LEVEL_MODULE）两层目标标识与估算坐标（列表内容坐标，G-026）。
+        // 切换瞬间由 begin_target 进入滑行，随后 GliderHost::prepaint 用真实 Bounds 精确收口。
         let now = self.motion.now();
+        let card_w = (width - 24.0).max(160.0);
+        let module_w = (width - 24.0 - 42.0).max(120.0);
         let mut y_acc: f32 = 4.0;
-        let mut card_target: Option<f32> = None;
-        let mut module_target: Option<f32> = None;
+        let mut card_target: Option<(String, motion::GliderRect)> = None;
+        let mut module_target: Option<(String, motion::GliderRect)> = None;
         for &i in &visible {
             let id = &self.conversations[i].id;
             let rooms = self.rooms_by_group.get(id).map(Vec::as_slice).unwrap_or(&[]);
             let expanded = self.expanded.as_deref() == Some(id.as_str()) && !rooms.is_empty();
             let active = self.screen == Screen::Chat && self.selected.as_deref() == Some(id.as_str());
             if active {
-                card_target = Some(y_acc);
+                card_target = Some((
+                    id.clone(),
+                    motion::GliderRect { x: 0.0, y: y_acc, w: card_w, h: ROW_H },
+                ));
                 if expanded {
-                    let mod_idx = match self.module.as_deref() {
-                        Some("team") | None => Some(0usize),
-                        Some("inquiries") => Some(1),
-                        Some("brain-jobs") => Some(2),
-                        Some(agent) => rooms.iter().position(|r| r.agent_id == agent).map(|k| k + 3),
+                    let mod_key = match self.module.as_deref() {
+                        Some("team") | None => Some(("team", 0usize)),
+                        Some("inquiries") => Some(("inquiries", 1)),
+                        Some("brain-jobs") => Some(("brain-jobs", 2)),
+                        Some(agent) => rooms.iter().position(|r| r.agent_id == agent).map(|k| (agent, k + 3)),
                     };
-                    if let Some(ix) = mod_idx {
-                        module_target = Some(ix as f32 * 34.0);
+                    if let Some((mkey, ix)) = mod_key {
+                        module_target = Some((
+                            format!("{id}:{mkey}"),
+                            motion::GliderRect {
+                                x: 42.0,
+                                y: y_acc + ROW_H + 1.0 + 3.0 + (ix as f32 * 34.0),
+                                w: module_w,
+                                h: 32.0,
+                            },
+                        ));
                     }
                 }
             }
             let extra = if expanded {
                 let count = 3 + rooms.len();
-                3.0 + (count as f32 * 32.0) + ((count - 1) as f32 * 2.0) + 4.0 + 4.0
+                3.0 + (count as f32 * 32.0) + ((count - 1) as f32 * 2.0) + 4.0 + 5.0
             } else {
                 0.0
             };
             y_acc += ROW_H + 1.0 + extra;
         }
         match card_target {
-            Some(y) => self.motion.glider.set_target(motion::LEVEL_CARD, y, ROW_H, now),
+            Some((key, est)) => self.motion.glider.begin_target(motion::LEVEL_CARD, &key, est, now),
             None => self.motion.glider.clear_target(motion::LEVEL_CARD),
         }
         match module_target {
-            Some(y) => self.motion.glider.set_target(motion::LEVEL_MODULE, y, 32.0, now),
+            Some((key, est)) => self.motion.glider.begin_target(motion::LEVEL_MODULE, &key, est, now),
             None => self.motion.glider.clear_target(motion::LEVEL_MODULE),
         }
 
-        let glider_card = self.motion.render_glider(
-            motion::LEVEL_CARD,
-            0.0,
-            (width - 24.0).max(160.0),
-            12.0,
-            self.btn.opacity(0.14),
-        );
+        let card_bounds_cell: BoundsCell = Rc::new(RefCell::new(None));
+        let module_bounds_cell: BoundsCell = Rc::new(RefCell::new(None));
         let drag_snapshot = current_drag();
         let items: Vec<AnyElement> = visible
             .iter()
-            .map(|&i| self.conversation_row(i, width, &drag_snapshot, cx))
+            .map(|&i| self.conversation_row(i, &drag_snapshot, &card_bounds_cell, &module_bounds_cell, cx))
             .collect();
         if !self.first_scroll_done() {
             self.scroll_sidebar_once(window);
@@ -557,13 +647,12 @@ impl Hub {
                             cx.notify();
                         }
                     }))
-                    .child(
-                        div()
+                    .child(GliderHost {
+                        list: div()
                             .relative()
                             .w_full()
                             .pt(px(4.))
                             .pb(px(16.))
-                            .children(glider_card)
                             .when(booted && !has_visible, |d| {
                                 d.child(
                                     div()
@@ -574,8 +663,15 @@ impl Hub {
                                         .child("这里还没有会话"),
                                 )
                             })
-                            .children(items),
-                    ),
+                            .children(items)
+                            .into_any_element(),
+                        glider: self.motion.glider.clone(),
+                        card_bounds: card_bounds_cell,
+                        module_bounds: module_bounds_cell,
+                        now,
+                        color: self.btn.opacity(0.14),
+                        bar_color: self.btn,
+                    }),
             )
             // 底部：成员与服务（数字是已连接的成员数）、主题背景。
             .child(
@@ -824,8 +920,9 @@ impl Hub {
     fn conversation_row(
         &mut self,
         i: usize,
-        sidebar_width: f32,
         drag: &Option<DragReorderState>,
+        card_bounds_cell: &BoundsCell,
+        module_bounds_cell: &BoundsCell,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let c = self.conversations[i].clone();
@@ -926,8 +1023,8 @@ impl Hub {
             .cursor_pointer()
             .when(is_dragging_self, |d| d.opacity(0.45))
             .when(active, |d| {
-                d.when(!gliding_card, |d| d.bg(self.btn.opacity(0.14)))
-                    .child(
+                let d = d.when(!gliding_card, |d| {
+                    d.bg(self.btn.opacity(0.14)).child(
                         div()
                             .absolute()
                             .left_0()
@@ -937,6 +1034,8 @@ impl Hub {
                             .rounded(px(3.))
                             .bg(self.btn),
                     )
+                });
+                capture_bounds(d, card_bounds_cell.clone())
             })
             .when(!active, |d| {
                 d.hover(|d| d.bg(rgba(0xffffff66)).left(px(2.)))
@@ -1176,13 +1275,6 @@ impl Hub {
         let live_jobs = self.live_brain_jobs.get(&id).copied().unwrap_or(0);
         let (current, btn) = (self.module.clone(), self.btn);
         let gliding_mod = self.motion.is_gliding(motion::LEVEL_MODULE);
-        let module_w = (sidebar_width - 24.0 - 42.0).max(120.0);
-        let glider_mod = active
-            .then(|| {
-                self.motion
-                    .render_glider(motion::LEVEL_MODULE, 0.0, module_w, 8.0, btn.opacity(0.14))
-            })
-            .flatten();
         let module_on = |m: &str| active && current.as_deref() == Some(m);
         let module = |key: &'static str,
                       glyph: &'static str,
@@ -1203,9 +1295,12 @@ impl Hub {
                 .text_size(px(12.))
                 .cursor_pointer()
                 .when(on, |d| {
-                    d.when(!gliding_mod, |d| d.bg(btn.opacity(0.14)))
+                    let d = d
+                        .when(!gliding_mod, |d| d.bg(btn.opacity(0.14)))
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(rgba(INK))
+                        .relative();
+                    capture_bounds(d, module_bounds_cell.clone())
                 })
                 .when(!on, |d| d.text_color(rgb(0x5f6787)).hover(|d| d.bg(rgba(0xffffff73))))
                 .when_some(tip, |d, t| d.tooltip(ui::hover_tip(t)))
@@ -1299,9 +1394,12 @@ impl Hub {
                     .text_size(px(12.))
                     .cursor_pointer()
                     .when(on, |d| {
-                        d.when(!gliding_mod, |d| d.bg(self.btn.opacity(0.14)))
+                        let d = d
+                            .when(!gliding_mod, |d| d.bg(self.btn.opacity(0.14)))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(rgba(INK))
+                            .relative();
+                        capture_bounds(d, module_bounds_cell.clone())
                     })
                     .when(!on, |d| d.text_color(rgb(0x5f6787)).hover(|d| d.bg(rgba(0xffffff73))))
                     .on_click(cx.listener(move |this, _, window, cx| {
@@ -1353,7 +1451,6 @@ impl Hub {
             .flex()
             .flex_col()
             .gap(px(2.))
-            .children(glider_mod)
             .children(kids);
         div()
             .mb(px(5.))

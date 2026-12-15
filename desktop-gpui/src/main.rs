@@ -955,6 +955,15 @@ impl Hub {
         self.selected = Some(id.clone());
         prefs::set("hub.selected", &id);
         if changed_conv {
+            // 同步先定好当前群已知的模块（对齐 main.ts:898-901），避免切群首帧沿用上一群的 self.module 导致滑块跳两下。
+            if let Some(rooms) = self.rooms_by_group.get(&id).filter(|r| !r.is_empty()) {
+                let saved = prefs::get(&format!("hub.project-module.{id}")).unwrap_or_else(|| "team".into());
+                let valid = matches!(saved.as_str(), "team" | "inquiries" | "brain-jobs")
+                    || rooms.iter().any(|r| r.agent_id == saved);
+                self.module = Some(if valid { saved } else { "team".into() });
+            } else {
+                self.module = None;
+            }
             if let Some(ix) = self.conversations.iter().position(|c| c.id == id) {
                 let handle = self.sidebar_scroll.clone();
                 window.on_next_frame(move |_, _| handle.scroll_to_item(ix));
@@ -1574,6 +1583,7 @@ impl Render for Hub {
         });
         let hud_active = self.hud_active;
 
+        let sidebar_el = self.sidebar(side_w, window, cx);
         let waiting_spinner = self.boot_error.is_none()
             && (!self.booted
                 || (self.screen == Screen::Chat && self.detail.is_none())
@@ -1614,7 +1624,7 @@ impl Render for Hub {
                     .left_0()
                     .size_full()
                     .flex()
-                    .child(self.sidebar(side_w, window, cx))
+                    .child(sidebar_el)
                     .child(main_wrapped),
             )
             // 窗口按钮：和会话头同一行、贴主区右上角（HUD、最小化到托盘、最大化/还原、退出）。
