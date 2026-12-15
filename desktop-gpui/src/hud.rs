@@ -1261,6 +1261,11 @@ fn collect_rich_view_data(
     (String::new(), msgs, None)
 }
 
+/// HUD 模型浮层里的分组小标题（网页版弹窗的「模型」「思考强度」字段名）。
+fn section_label(text: &'static str) -> Div {
+    div().text_size(px(10.5)).text_color(rgb(0x7f86a3)).child(text)
+}
+
 fn effort_label(effort: &str) -> &str {
     EFFORT_LABELS
         .iter()
@@ -1610,15 +1615,16 @@ impl Render for HudView {
             let cur_eff_default = ctx.current_effort.clone();
             div()
                 .id("hud-model-pop")
-                .flex_none()
+                // 按内容撑开（以前锁 160 高，强度那行被截一半、压在下面的消息上）；HUD 拉得太矮时才在浮层里滚。
+                .min_h_0()
                 .w_full()
-                .max_h(px(160.))
                 .overflow_y_scroll()
-                .rounded(px(12.))
-                .bg(rgba(0x141720eb))
+                // 和胶囊同一套浅色（白 .94、1px #e3e5e8），选中用主题紫淡底；以前是深底白字、强度选中还是琥珀色。
+                .rounded(px(16.))
+                .bg(rgba(0xfffffff0))
                 .border_1()
-                .border_color(rgba(0xffffff24))
-                .p(px(8.))
+                .border_color(rgba(0xe3e5e8ff))
+                .p(px(10.))
                 .flex()
                 .flex_col()
                 .gap(px(6.))
@@ -1627,8 +1633,9 @@ impl Render for HudView {
                         .flex()
                         .items_center()
                         .justify_between()
+                        .gap(px(8.))
                         .text_size(px(11.))
-                        .text_color(rgb(0xcfd5e3))
+                        .text_color(rgb(0x666d8c))
                         .child(format!("{} · 模型与思考强度", ctx.agent_name))
                         .child(
                             div()
@@ -1636,10 +1643,9 @@ impl Render for HudView {
                                 .px(px(6.))
                                 .py(px(2.))
                                 .rounded(px(6.))
-                                .bg(rgba(0xffffff1a))
-                                .text_color(white())
+                                .text_color(rgb(0x4b5373))
                                 .cursor_pointer()
-                                .hover(|d| d.bg(rgba(0xffffff33)))
+                                .hover(|d| d.bg(rgb(0xeef0f2)).text_color(rgb(0x2c3036)))
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     this.apply_session_settings(
                                         conv_default.clone(),
@@ -1652,6 +1658,7 @@ impl Render for HudView {
                                 .child("恢复默认"),
                         ),
                 )
+                .child(section_label("模型"))
                 .child(
                     div()
                         .flex()
@@ -1662,23 +1669,24 @@ impl Render for HudView {
                             let conv = ctx.conv_id.clone();
                             let agent = ctx.agent_id.clone();
                             let eff = cur_eff_default.clone();
+                            // 网页版：沿用本机默认 · 默认模型的名字（目录里查不到才用 id）。
                             let def_label = ctx
                                 .default_model
                                 .as_deref()
-                                .map(|m| format!("默认 · {m}"))
+                                .map(|id| {
+                                    let name = ctx.models.iter().find(|m| m.id == id && !m.name.is_empty()).map_or(id, |m| m.name.as_str());
+                                    format!("默认 · {name}")
+                                })
                                 .unwrap_or_else(|| "沿用本机默认".into());
                             div()
                                 .id("hud-model-inherit")
                                 .px(px(8.))
                                 .py(px(3.))
                                 .rounded(px(7.))
-                                .bg(if on {
-                                    rgba(0x7f74b4cc)
-                                } else {
-                                    rgba(0xffffff1a)
-                                })
+                                .bg(if on { rgba(0xa598d83d) } else { rgba(0xf1f2f4ff) })
+                                .when(!on, |d| d.hover(|d| d.bg(rgb(0xe6e7ee))))
                                 .text_size(px(11.))
-                                .text_color(white())
+                                .text_color(rgb(if on { 0x39404f } else { 0x4b5373 }))
                                 .cursor_pointer()
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     this.apply_session_settings(
@@ -1707,15 +1715,11 @@ impl Render for HudView {
                                 .px(px(8.))
                                 .py(px(3.))
                                 .rounded(px(7.))
-                                .bg(if on {
-                                    rgba(0x7f74b4cc)
-                                } else {
-                                    rgba(0xffffff1a)
-                                })
+                                .bg(if on { rgba(0xa598d83d) } else { rgba(0xf1f2f4ff) })
+                                .when(!on, |d| d.hover(|d| d.bg(rgb(0xe6e7ee))))
                                 .text_size(px(11.))
-                                .text_color(white())
+                                .text_color(rgb(if on { 0x39404f } else { 0x4b5373 }))
                                 .cursor_pointer()
-                                .hover(|d| d.bg(rgba(0x7f74b499)))
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     this.apply_session_settings(
                                         conv.clone(),
@@ -1728,6 +1732,7 @@ impl Render for HudView {
                                 .child(label)
                         })),
                 )
+                .child(section_label("思考强度").mt(px(4.)))
                 .child(
                     div()
                         .flex()
@@ -1743,13 +1748,10 @@ impl Render for HudView {
                                 .px(px(7.))
                                 .py(px(3.))
                                 .rounded(px(6.))
-                                .bg(if on {
-                                    rgba(0xb5873acc)
-                                } else {
-                                    rgba(0xffffff14)
-                                })
-                                .text_size(px(10.5))
-                                .text_color(white())
+                                .bg(if on { rgba(0xa598d83d) } else { rgba(0xf1f2f4ff) })
+                                .when(!on, |d| d.hover(|d| d.bg(rgb(0xe6e7ee))))
+                                .text_size(px(11.))
+                                .text_color(rgb(if on { 0x39404f } else { 0x4b5373 }))
                                 .cursor_pointer()
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     this.apply_session_settings(
@@ -1773,13 +1775,10 @@ impl Render for HudView {
                                 .px(px(7.))
                                 .py(px(3.))
                                 .rounded(px(6.))
-                                .bg(if on {
-                                    rgba(0xb5873acc)
-                                } else {
-                                    rgba(0xffffff14)
-                                })
-                                .text_size(px(10.5))
-                                .text_color(white())
+                                .bg(if on { rgba(0xa598d83d) } else { rgba(0xf1f2f4ff) })
+                                .when(!on, |d| d.hover(|d| d.bg(rgb(0xe6e7ee))))
+                                .text_size(px(11.))
+                                .text_color(rgb(if on { 0x39404f } else { 0x4b5373 }))
                                 .cursor_pointer()
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     this.apply_session_settings(
