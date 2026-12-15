@@ -22,16 +22,16 @@
 
 ## What is Tongxi?
 
-Tongxi (同席 / Agent Hub) is a Windows desktop application (single exe, portable, ~54 MB). It brings the AI agent command-line interfaces (CLIs) already installed on your PC into a single window and lets them work together, each doing what it is good at:
+Tongxi (Agent Hub) is a Windows desktop application (single exe, portable, ~54 MB). It brings the AI agent command-line interfaces (CLIs) already installed on your PC into a single window and lets them work together, each doing what it is good at:
 
 - **Project collaboration**: Bind a local code repository to a group and pick a **Leader**. You say one sentence; the Leader turns it into a plan, hands steps to suitable members who write code in parallel in their own Git worktrees, then reviews and merges what comes back.
-- **Watches (待机)**: Reminders, routine checks, or a command run every few minutes; the Leader is woken only when something changes.
-- **Project requests (项目往来)**: One project can ask another for help; results and files come back on their own.
+- **Watches**: Reminders, routine checks, or a command run every few minutes; the Leader is woken only when something changes.
+- **Project requests**: One project can ask another for help; results and files come back on their own.
 - **1:1 and group chat**: Talk to any member with full visibility into native reasoning and tool calls, or bring up to 5 members together to discuss round-robin (1–3 rounds).
 - **On your phone**: Over Tailscale, check progress, answer questions and keep chatting with the same features as on the desktop.
 - **Companion**: A separate seat for any OpenAI-compatible endpoint (self-hosted, local Ollama, or cloud models).
 
-> **Leader** is the default name of the member in charge; rename it in the project's member panel and it applies everywhere. Earlier versions and some documents call it 主脑 ("lead agent").
+> **Leader** is the default name of the member in charge; rename it in the project's member panel and it applies everywhere. Earlier versions and some documents call it the "lead agent".
 
 > **Scope & boundaries**: Tongxi is only a desktop interface for these agents. Models, API keys, MCP servers, and plugins are managed entirely by each CLI's own configuration; Tongxi does not modify or take them over. All conversations and data are stored strictly on your local machine.
 
@@ -39,20 +39,20 @@ Tongxi (同席 / Agent Hub) is a Windows desktop application (single exe, portab
 
 ## Interface overview
 
-| Team chat（团队对话） | Leader tasks（Leader 任务） |
+| Team chat | Leader tasks |
 | :---: | :---: |
 | <img src="docs/images/ui-team.webp" alt="Team chat: the Leader delegates, members report back, progress summaries" /> | <img src="docs/images/ui-tasks.webp" alt="Leader tasks: plan flow chart and task list" /> |
 | Delegations, hand-backs, and progress reports in one stream | Plans drawn as flow charts: see who does what and status at a glance |
-| **Watches & project requests（待机与项目往来）** | **Inquiries（协作问答）** |
+| **Watches & project requests** | **Inquiries** |
 | <img src="docs/images/ui-watches.webp" alt="Watches, project requests and usage" /> | <img src="docs/images/ui-inquiries.webp" alt="Inquiries: questions waiting for your decision" /> |
 | Scheduled checks that wake on change; projects asking each other for work | Everything that needs your call waits here instead of flooding the chat |
-| **Member room（成员房间）** | **Group chat（群聊讨论）** |
+| **Member room** | **Group chat** |
 | <img src="docs/images/ui-room-dsh.webp" alt="Member room: member working in its native session" /> | <img src="docs/images/ui-group.webp" alt="Group chat: members taking turns" /> |
 | Members work in their native sessions; jump in any time to inspect or chime in | Several members take turns on one question, each with its own view |
-| **Project settings（项目设置）** | **Members & services（成员与服务）** |
+| **Project settings** | **Members & services** |
 | <img src="docs/images/ui-settings.webp" alt="Project settings: permission tier, standing grants, daily spend cap" /> | <img src="docs/images/ui-services.webp" alt="Members & services: members found on machine, connection, and update status" /> |
 | Permission tier, standing grants and daily spend cap, set per project | Scans local CLIs automatically; connect, update, and diagnose here |
-| **Themes（主题背景）** | **New session（新建会话）** |
+| **Themes** | **New session** |
 | <img src="docs/images/ui-themes.webp" alt="Themes: built-in backgrounds and imported artwork" /> | <img src="docs/images/ui-create.webp" alt="New session: 1:1 or group chat, select members" /> |
 | 6 built-in backgrounds, or import your own image as a figure portrait or full cover | Chat 1:1 with an agent, or pick multiple members for a group chat |
 
@@ -74,8 +74,8 @@ For a step-by-step walkthrough with screenshots, see **[📖 Quickstart tutorial
 |:---:|---|
 | **1. Prerequisites** | Windows 10 / 11; no extra runtime to install. No Node.js yet? Installing a member from inside Tongxi sets it up first. |
 | **2. Download & Run** | Download the portable `Agent-Hub-vX.Y.Z.exe` from [Releases](https://github.com/mydosu/tongxi/releases/latest), place it in a **folder where you have write permissions** (e.g. `D:\Tools\` or your user directory; not `C:\Program Files`, so auto-updates work). Double-click to run; later versions install with one click inside the app. |
-| **3. Connect Members** | On launch, Tongxi automatically scans for installed agents. For uninstalled members, click "Install" (下载安装) under "Members & services（成员与服务）", or install manually using the table below. |
-| **4. Start Chatting** | Click "＋ New session（新建会话）" at the top of the sidebar to start a 1:1 or group chat; in a group, click "Select project folder（选择项目目录）" to start project collaboration. |
+| **3. Connect Members** | On launch, Tongxi automatically scans for installed agents. For uninstalled members, click "Install" under "Members & services", or install manually using the table below. |
+| **4. Start Chatting** | Click "+ New session" at the top of the sidebar to start a 1:1 or group chat; in a group, click "Select project folder" to start project collaboration. |
 
 <br />
 
@@ -91,45 +91,45 @@ Tongxi seats **6 mainstream CLIs + 1 companion**. Use whichever you have; even a
 | **DSH** | Bridge over the DeepSeek harness | `npm install -g @deepseek-ai/dsh` | Node.js 22.19+ | Run `dsh web` to enter a key |
 | **OpenCode** | Built-in ACP (optional) | `npm install -g opencode-ai` | Node.js | `opencode auth login` |
 | **Antigravity** | Bridge over agy stream-json (optional) | `irm https://antigravity.google/cli/install.ps1 \| iex` | Node.js 18+ | Run `agy` once to sign in |
-| **Companion** | Any OpenAI-compatible API | Nothing to install; click "Configure companion" (配置陪伴) | A `/v1` chat endpoint | Endpoint, key and persona |
+| **Companion** | Any OpenAI-compatible API | Nothing to install; click "Configure companion" | A `/v1` chat endpoint | Endpoint, key and persona |
 
 > [!NOTE]
-> - **Node.js**: Missing or outdated Node is installed or upgraded when you install a member (official package if `winget` is missing); nvm, fnm and Volta are recognized. No restart needed, just click "Connect" (连接).
+> - **Node.js**: Missing or outdated Node is installed or upgraded when you install a member (official package if `winget` is missing); nvm, fnm and Volta are recognized. No restart needed, just click "Connect".
 > - **Auto-connect**: Codex, Claude, Hermes and DSH connect automatically. OpenCode and Antigravity are optional: connect them once by hand and they reconnect from then on. A member you disconnect stays disconnected. Set `AGENT_HUB_AUTOCONNECT=0` to turn it all off.
-> - **Interjecting**: Send a message at any time while a member replies. Codex and Claude take it mid-turn (button shows 插话引导); Hermes, DSH, OpenCode and Antigravity stop the current turn first (button shows 停止并发送). `Esc` or the red stop button cancels the current output.
-> - **New models**: "Refresh models" (刷新模型) under "More" (更多) on a member card picks them up without restarting the member or interrupting a conversation.
+> - **Interjecting**: Send a message at any time while a member replies. Codex and Claude take it mid-turn (button shows "Steer"); Hermes, DSH, OpenCode and Antigravity stop the current turn first (button shows "Stop & send"). `Esc` or the red stop button cancels the current output.
+> - **New models**: "Refresh models" under "More" on a member card picks them up without restarting the member or interrupting a conversation.
 
 <br />
 
 ## Project collaboration
 
-In a group chat, click **Select project folder（选择项目目录）** to bind a local code repository; the group becomes a project group:
+In a group chat, click **Select project folder** to bind a local code repository; the group becomes a project group:
 
 <img src="docs/images/flow-en.svg" width="100%" alt="Project collaboration flow: you say one sentence, the Leader plans, two members work in parallel, one step waits for your call, then the Leader reviews and merges, and the next task picks up from brief and plan" />
 
 - **You talk to the Leader**: Requirements posted in the group go straight to the Leader; the group only shows progress summaries.
-- **Briefs and plan charts**: Longer work is written as briefs in `.tongxi/任务书/` and drawn as a flow chart on the "Leader tasks（Leader 任务）" page, with dependencies, blockers and usage.
+- **Briefs and plan charts**: Longer work is written as briefs under `.tongxi/` and drawn as a flow chart on the "Leader tasks" page, with dependencies, blockers and usage.
 - **Assigned by quota and track record**: The Leader sees each account's remaining quota and how each member × model did on each kind of work over the last 30 days, and picks member, model and reasoning effort accordingly.
 - **Parallel Git worktrees**: Code changes run in isolated `git worktree` branches in `<folder>-worktrees` next to the project; the Leader reviews, then merges or discards them.
 - **Several sessions per member**: Up to 4 sessions each, with different models if you like; the Leader treats them as separate members.
-- **Inquiries**: Key decisions and unauthorized outward actions wait for you in "Inquiries（协作问答）"; for reversible matters the Leader goes ahead with a default meanwhile.
+- **Inquiries**: Key decisions and unauthorized outward actions wait for you in "Inquiries"; for reversible matters the Leader goes ahead with a default meanwhile.
 - **Progress survives new sessions**: The Leader writes a handoff every turn and moves to a fresh session when the context grows too long or the cache goes cold, saving tokens without losing the thread.
 
-### Watches（待机）: wake only on change
+### Watches: wake only on change
 
 Tell the Leader "look at the production log every morning" or "watch this CI run and tell me the result", and it sets a watch:
 
 | Kind | When the Leader wakes |
 |---|---|
 | **Reminder** | Once at a given time, or repeating (every 30 minutes at the shortest). |
-| **Check command** | A command runs in the project folder every few minutes (5 at the shortest); the Leader wakes only when its output or exit code changes, so nothing is spent while nothing happens. Needs the 全权 (full) tier; it runs once when set so the Leader can verify the output. |
+| **Check command** | A command runs in the project folder every few minutes (5 at the shortest); the Leader wakes only when its output or exit code changes, so nothing is spent while nothing happens. Needs the Full tier; it runs once when set so the Leader can verify the output. |
 | **Handed to a member** | Routine looks go to a cheaper member, which leaves the Leader alone unless there is news. |
 
 Anything missed while Tongxi is closed runs once at startup; watches are postponed when quota runs low. They are listed on the Leader tasks page, where you can pause, resume, run now or delete them without waking the Leader.
 
-### Project requests（项目往来）
+### Project requests
 
-One project's Leader can ask another project for work, such as a code project asking a promo project for artwork. The other side queues it in its own plan, then hands back a conclusion and files, which are copied into the requester's `.tongxi/收件`. Each project chooses to **accept** (直接接), **ask me first** (先问我) or **decline** (不接).
+One project's Leader can ask another project for work, such as a code project asking a promo project for artwork. The other side queues it in its own plan, then hands back a conclusion and files, which are copied into the requester's `.tongxi/` inbox. Each project chooses to **accept**, **ask me first** or **decline**.
 
 ### Permissions, grants and spending
 
@@ -137,11 +137,11 @@ Set per project, effective from the next message:
 
 | Setting | Effect |
 |---|---|
-| **Full（全权）** | Nothing blocked; members follow your standing grants. |
-| **Worktrees only（只改工作树）** | May edit the project folder and their worktrees, but not push, release or merge PRs; you get a diff in Inquiries before a worktree is merged. |
-| **Read-only（只读）** | Read code and run commands that change nothing; good for research and review. |
-| **Standing grants（长期授权）** | Write "pushing main is allowed" once and it counts as your word in every round. |
-| **Daily spend cap（每日花费上限）** | Per member, at API prices. When reached, no new work is handed out until you decide in Inquiries. Subscription accounts are not charged per token and are not capped. |
+| **Full** | Nothing blocked; members follow your standing grants. |
+| **Worktrees only** | May edit the project folder and their worktrees, but not push, release or merge PRs; you get a diff in Inquiries before a worktree is merged. |
+| **Read-only** | Read code and run commands that change nothing; good for research and review. |
+| **Standing grants** | Write "pushing main is allowed" once and it counts as your word in every round. |
+| **Daily spend cap** | Per member, at API prices. When reached, no new work is handed out until you decide in Inquiries. Subscription accounts are not charged per token and are not capped. |
 
 Claude, Codex and DSH enforce the tier with their own permission systems; Hermes has no sandbox and relies on prompts.
 
@@ -153,7 +153,7 @@ Plan, tasks, watches, project requests, usage and ledger live on one page. Every
 
 ## On your phone
 
-Tick "Allow phone access" (允许手机访问) at the bottom of "Members & services（成员与服务）". With PC and phone on the same Tailscale network, open the URL with its token in the phone browser. Everything on the desktop is there except actions tied to the PC itself (folder pickers, Explorer), and it reconnects automatically.
+Tick "Allow phone access" at the bottom of "Members & services". With PC and phone on the same Tailscale network, open the URL with its token in the phone browser. Everything on the desktop is there except actions tied to the PC itself (folder pickers, Explorer), and it reconnects automatically.
 
 On Android you can also install an app: download [`Agent-Hub-v3.8.25-android-arm64.apk`](https://github.com/mydosu/tongxi/releases/tag/v3.8.25) and paste the URL once. The app shows the interface served by your PC, so it updates along with the desktop version and the package is not reissued with every release. There is no iPhone app; use the same URL in the browser. See [section 10 of the tutorial (Chinese)](docs/上手教程.md#10-进阶用手机远程访问电脑上的同席).
 
@@ -166,6 +166,7 @@ On Android you can also install an app: download [`Agent-Hub-v3.8.25-android-arm
 - **Themes**: Import your own image as a figure or full cover, tune its strength with a slider, and button colors follow it.
 - **HUD mode**: `Ctrl+Shift+H` shrinks Tongxi to a floating input bar that unfolds the reply below.
 - **Project memory**: Notes members share are visible to the whole project; stored in OpenViking if installed, otherwise as Markdown.
+- **Light on resources**: Drawn natively with GPUI, no WebView: about 110 MB with the window open, and memory goes back to Windows once it sits in the tray. Old DSH versions left by updates are cleaned up automatically.
 
 <br />
 
@@ -188,10 +189,10 @@ The Leader coordinates the team during project collaboration using dedicated MCP
 | `hub_stop_member` | **Stop**: Stop a member's subtask and close it on the spot; it can be delegated again right away. |
 | `hub_schedule` | **Watches**: Set, change or remove reminders and check commands; removed ones can be restored within 7 days. |
 | `hub_ask_project` / `hub_reply_project` | **Project requests**: Ask another project for work, and hand back results and files. |
-| `hub_ask_user` / `hub_withdraw_question` | **Inquiries**: Ask for key decisions or permissions in "Inquiries（协作问答）", and withdraw a question that no longer matters. |
+| `hub_ask_user` / `hub_withdraw_question` | **Inquiries**: Ask for key decisions or permissions in "Inquiries", and withdraw a question that no longer matters. |
 | `hub_broadcast` | **Group broadcast**: Send a concise milestone progress summary to the project group chat. |
 | `hub_add_seat` / `hub_rename_seat` / `hub_remove_seat` | **Seat management**: Dynamically add, rename, or remove member seats in a project (up to 4 seats per member type). |
-| `hub_memory_read` / `write` / `search` / `list` / `share` | **Project memory**: Read/write shared project notes and private memory. Stored in OpenViking if installed, or as Markdown files under `.tongxi/记忆/`. |
+| `hub_memory_read` / `write` / `search` / `list` / `share` | **Project memory**: Read/write shared project notes and private memory. Stored in OpenViking if installed, or as Markdown files under `.tongxi/`. |
 
 </details>
 
@@ -273,16 +274,16 @@ To run a test build next to your daily one (separate data directory), see [deskt
 > Tongxi is an open-source portable application without a commercial code-signing certificate. Click "More info" in the dialog, then click "Run anyway" to start.
 
 **Q: Just installed a member CLI in terminal, but Tongxi shows "Not installed"?**
-> The Tongxi process captures a PATH snapshot at launch time. Go to "Members & services（成员与服务）" and click "Rescan" (重新扫描) at the top. Node managed by nvm, fnm or Volta is recognized too. If it still isn't found, restart Tongxi or set the path with the environment variables above.
+> The Tongxi process captures a PATH snapshot at launch time. Go to "Members & services" and click "Rescan" at the top. Node managed by nvm, fnm or Volta is recognized too. If it still isn't found, restart Tongxi or set the path with the environment variables above.
 
 **Q: Claude Code is installed, but clicking connect gives "Node runtime not found"?**
 > Tongxi connects to Claude Code via a Node-driven bridge script. Installing it from "Members & services" sets up Node first; if you installed Claude yourself, install [Node.js](https://nodejs.org/) (18+) once and click "Connect" again. No restart needed.
 
 **Q: DSH shows connected, but errors on sending a message?**
-> DSH uses its own configuration. In "Members & services（成员与服务）", find the DSH card, click "More ⌄" → "Login / Initial Setup", enter your DeepSeek API Key (or add compatible providers) in the opened `dsh web` page, save, and return to Tongxi.
+> DSH uses its own configuration. In "Members & services", find the DSH card, click "More ⌄" → "Login / Initial Setup", enter your DeepSeek API Key (or add compatible providers) in the opened `dsh web` page, save, and return to Tongxi.
 
 **Q: Why does "Stop & send" interrupt the prior reply for some members?**
-> Only Codex and Claude natively support injecting prompts mid-reply (native steering, button shows "Steer" / 插话引导). Hermes, DSH, OpenCode, and Antigravity stop the previous response before sending your new input (button shows "Stop & send" / 停止并发送). To cancel immediately, press `Esc` or click the red "Stop" button.
+> Only Codex and Claude natively support injecting prompts mid-reply (native steering, button shows "Steer"). Hermes, DSH, OpenCode, and Antigravity stop the previous response before sending your new input (button shows "Stop & send"). To cancel immediately, press `Esc` or click the red "Stop" button.
 
 **Q: Auto-update says "Cannot write new version into app directory"?**
 > Tongxi's auto-updater renames the currently running executable and writes the new one in place. If placed in protected system directories like `C:\Program Files`, write permissions may be denied. Move the executable to a user directory (such as `D:\Tools\`) and try again.
