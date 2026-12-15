@@ -1,5 +1,6 @@
 //! 界面用的数据整理，不碰后端：agent_timeline.ts（成员会话的条目）、attachments.ts 的附件块、时间格式。
 
+use std::collections::HashMap;
 use std::path::PathBuf;
 
 use gpui_kit::SharedString;
@@ -23,7 +24,13 @@ pub struct Entry {
     pub error: Option<String>,
     pub message_id: Option<String>,
     pub attachments: Vec<Attachment>,
+    /// 回复中途插的话，按消息 id（agent_timeline.ts 的 steers）：画在被它打断的那个位置。
+    pub steers: HashMap<String, Steer>,
 }
+
+/// 一次插话：这条消息不再按自己的时间单独排，跟着被它打断的回复显示。
+#[derive(Clone, Debug)]
+pub struct Steer { pub body: String, pub at: i64, pub author: String, pub status: String }
 
 pub fn entry_busy(status: &str) -> bool { matches!(status, "starting" | "running" | "cancelling" | "streaming") }
 
@@ -43,7 +50,6 @@ pub fn busy_in(runtime: Option<&RuntimeSnapshot>, conversation: &str) -> bool {
 }
 
 /// agent_timeline.ts：会话里存下的消息，加上这个会话正在进行（或刚结束、还没落库）的那次运行。
-// shortcut: 插话（steers）跟着被它打断的回复显示那段没搬，插话现在按自己的时间单独排；回复中途插话的会话才看得出来。
 pub fn timeline(agent: &str, chat: &ConversationDetail, runtime: Option<&RuntimeSnapshot>) -> Vec<Entry> {
     let room = &chat.conversation.id;
     let mut rows: Vec<Entry> = chat.messages.iter().map(|m| {
@@ -51,7 +57,7 @@ pub fn timeline(agent: &str, chat: &ConversationDetail, runtime: Option<&Runtime
         let body = if m.sender_id == agent { visible_question_reply(&body, m.status == "streaming") } else { body };
         Entry {
             id: format!("message:{}", m.id), at: m.created_at, agent: m.sender_id == agent, author: m.sender_id.clone(), body, thought: m.thought.clone(),
-            tools: tool_activity(&m.tool_events), status: m.status.clone(), error: None, message_id: Some(m.id.clone()), attachments,
+            tools: tool_activity(&m.tool_events), status: m.status.clone(), error: None, message_id: Some(m.id.clone()), attachments, steers: HashMap::new(),
         }
     }).collect();
     let own = runs_in(runtime, room);
@@ -66,11 +72,12 @@ pub fn timeline(agent: &str, chat: &ConversationDetail, runtime: Option<&Runtime
             let body = visible_question_reply(&body, active.record.status == "streaming");
             let entry = Entry {
                 id: key, at, agent: true, author: agent.to_string(), body, thought: active.thought.clone(), tools: tool_activity(&active.tool_events),
-                status: active.record.status.clone(), error: active.record.error.clone(), message_id: Some(active.record.assistant_message_id.clone()), attachments,
+                status: active.record.status.clone(), error: active.record.error.clone(), message_id: Some(active.record.assistant_message_id.clone()), attachments, steers: HashMap::new(),
             };
             match saved { Some(i) => rows[i] = entry, None => rows.push(entry) }
         }
     }
+    attach_steers(&mut rows);
     // 先按时间；同一时刻发给成员的排在回复前面。
     rows.sort_by(|a, b| a.at.cmp(&b.at).then((!b.agent).cmp(&(!a.agent))).then(a.id.cmp(&b.id)));
     rows
@@ -204,8 +211,28 @@ pub fn thought_flow(thought: &str, body: &str) -> Option<Vec<FlowPart>> {
 pub fn flow_of(e: &Entry) -> Option<Vec<FlowPart>> {
     if !e.agent || e.body.contains(QUESTION_OPEN) { return None; }
     thought_flow(&e.thought, &e.body).map(|parts| parts.into_iter()
-        .filter(|p| match p.kind { FlowKind::Thought | FlowKind::Text => true, FlowKind::Steer => false, FlowKind::Tool => e.tools.iter().any(|t| t.event_id == p.text) })
+        .filter(|p| match p.kind { FlowKind::Thought | FlowKind::Text => true, FlowKind::Steer => e.steers.contains_key(&p.text), FlowKind::Tool => e.tools.iter().any(|t| t.event_id == p.text) })
         .collect())
+}
+
+/// 回复里插过话的那些消息 id（thought_flow.ts 的 steerIds）。
+fn steer_ids(thought: &str) -> Vec<String> {
+    marks(thought).into_iter().filter(|m| m.kind == '\x1c').map(|m| m.id).collect()
+}
+
+/// 插话跟着被它打断的回复显示，不再按自己的时间排到整条回复后面（agent_timeline.ts）：
+/// 从列表里拿掉那条发给成员的消息，挂到回复的 steers 上，画的时候放在插话标记的位置。
+pub fn attach_steers(rows: &mut Vec<Entry>) {
+    let wanted: Vec<(String, String)> = rows.iter().filter(|r| r.agent && !r.body.contains(QUESTION_OPEN))
+        .flat_map(|r| steer_ids(&r.thought).into_iter().map(|id| (r.id.clone(), id)))
+        .collect();
+    for (owner, id) in wanted {
+        let Some(j) = rows.iter().position(|r| !r.agent && r.message_id.as_deref() == Some(id.as_str())) else { continue };
+        let said = rows.remove(j);
+        if let Some(o) = rows.iter_mut().find(|r| r.id == owner) {
+            o.steers.insert(id, Steer { body: said.body, at: said.at, author: said.author, status: said.status });
+        }
+    }
 }
 
 /// 工具状态文字：进行中 / 失败 / 完成。
@@ -309,6 +336,26 @@ mod tests {
     }
 
     #[test]
+    fn steer_shows_inside_the_reply_it_interrupted() {
+        // 回复写到「先看」时插话 u2，之后接着写「再派」：插话不再单独排到整条回复后面。
+        let chat = ConversationDetail {
+            conversation: Conversation { id: "c".into(), updated_at: 5, ..Default::default() },
+            messages: vec![
+                Message { id: "u1".into(), sender_id: "user".into(), content: "问".into(), status: "completed".into(), created_at: 10, ..Default::default() },
+                Message { id: "a1".into(), sender_id: "claude-win".into(), content: "先看再派".into(), thought: "\x1c2:u2\x1f".into(), status: "completed".into(), created_at: 11, ..Default::default() },
+                Message { id: "u2".into(), sender_id: "user".into(), content: "派 hydrogen".into(), status: "completed".into(), created_at: 12, ..Default::default() },
+            ],
+            ..Default::default()
+        };
+        let rows = timeline("claude-win", &chat, None);
+        assert_eq!(rows.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(), vec!["message:u1", "message:a1"]);
+        assert_eq!(rows[1].steers["u2"].body, "派 hydrogen");
+        let flow = flow_of(&rows[1]).unwrap();
+        assert_eq!(flow.iter().map(|p| (p.kind, p.text.as_str())).collect::<Vec<_>>(),
+            vec![(FlowKind::Text, "先看"), (FlowKind::Steer, "u2"), (FlowKind::Text, "再派")]);
+    }
+
+    #[test]
     fn question_blocks_are_hidden_but_bad_ones_kept() {
         let good = "回答完了\n```tongxi-question\n{\"question\":\"选哪个？\",\"options\":[\"a\"]}\n```\n尾巴";
         assert_eq!(visible_question_reply(good, false), "回答完了\n\n尾巴");
@@ -351,7 +398,7 @@ mod tests {
     #[test]
     fn flow_drops_unknown_tools_and_skips_question_replies() {
         let tool = |id: &str| RunToolEvent { event_id: id.into(), ..Default::default() };
-        let mut e = Entry { id: "m".into(), at: 0, agent: true, author: "a".into(), body: "好".into(), thought: "\x1b1:t1\x1f\x1b1:gone\x1f".into(), tools: vec![tool("t1")], status: "completed".into(), error: None, message_id: None, attachments: vec![] };
+        let mut e = Entry { id: "m".into(), at: 0, agent: true, author: "a".into(), body: "好".into(), thought: "\x1b1:t1\x1f\x1b1:gone\x1f".into(), tools: vec![tool("t1")], status: "completed".into(), error: None, message_id: None, attachments: vec![], steers: HashMap::new() };
         let flow = flow_of(&e).unwrap();
         assert_eq!(flow.iter().filter(|p| p.kind == FlowKind::Tool).map(|p| p.text.as_str()).collect::<Vec<_>>(), vec!["t1"]);
         e.body = "```tongxi-question\n{}".into();

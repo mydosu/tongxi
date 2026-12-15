@@ -572,7 +572,7 @@ pub fn entries(detail: &ConversationDetail, runtimes: &HashMap<String, RuntimeSn
         Entry {
             id: format!("message:{}", m.id), at: m.created_at, agent: m.sender_id != "user", author: m.sender_id.clone(), body,
             thought: m.thought.clone(), tools: tools_of(&m.tool_events), status: m.status.clone(), error: None,
-            message_id: Some(m.id.clone()), attachments,
+            message_id: Some(m.id.clone()), attachments, steers: HashMap::new(),
         }
     }).collect();
     for (agent, snapshot) in runtimes.iter() {
@@ -589,11 +589,13 @@ pub fn entries(detail: &ConversationDetail, runtimes: &HashMap<String, RuntimeSn
                 id: key, at, agent: true, author: agent.clone(), body, thought: run.thought.clone(), tools: tools_of(&run.tool_events),
                 // 刚发出还没出字的 starting / running / cancelling 一律按「正在等待或接收回复」显示（main.ts 的 streaming 映射）。
                 status: if matches!(run.record.status.as_str(), "starting" | "running" | "cancelling") { "streaming".into() } else { run.record.status.clone() },
-                error: run.record.error.clone(), message_id: Some(run.record.assistant_message_id.clone()), attachments,
+                error: run.record.error.clone(), message_id: Some(run.record.assistant_message_id.clone()), attachments, steers: HashMap::new(),
             };
             match saved { Some(i) => rows[i] = entry, None => rows.push(entry) }
         }
     }
+    // 私聊里回复中途的插话跟着那条回复显示（main.ts 的 steered）；群聊不画思考和工具，插话照旧按时间排。
+    if detail.conversation.kind == "direct" { data::attach_steers(&mut rows); }
     rows.sort_by(|a, b| a.at.cmp(&b.at).then((!b.agent).cmp(&(!a.agent))).then(a.id.cmp(&b.id)));
     rows
 }
@@ -1731,7 +1733,7 @@ fn row(e: &Entry, ix: usize, c: &RowCx, cx: &mut App) -> AnyElement {
     let author = c.names.get(&e.author).cloned().unwrap_or_else(|| if e.author == "user" { "你".into() } else { e.author.clone() });
     let meta = div().flex().items_center().gap(px(10.)).mb(px(8.)).text_size(px(12.)).line_height(px(17.))
         .when(own, |d| d.justify_end())
-        .child(div().font_weight(FontWeight::BOLD).text_color(rgb(0x394057)).child(author))
+        .child(div().font_weight(FontWeight::BOLD).text_color(rgb(0x394057)).child(author.clone()))
         .child(div().text_color(rgb(FAINT)).child(data::hm(e.at)));
 
     let qs = c.questions.get(e.message_id.as_deref().unwrap_or(""));
@@ -1761,7 +1763,25 @@ fn row(e: &Entry, ix: usize, c: &RowCx, cx: &mut App) -> AnyElement {
                     data::FlowKind::Thought => parts.push(thought_view(format!("{}:{k}", e.id), &part.text, busy && k == last, ix, false, hub)),
                     data::FlowKind::Tool => if let Some(ev) = e.tools.iter().find(|t| t.event_id == part.text) { parts.push(tool_line(&e.id, ev, ix, false, hub)); },
                     data::FlowKind::Text => parts.push(bubble_for(&part.text, k, cx)),
-                    data::FlowKind::Steer => {}
+                    // main.ts：插话之前的回复留在原处，插话按你自己的消息画在后面，之后的回复在插话下面另起一条。
+                    data::FlowKind::Steer => if let Some(s) = e.steers.get(&part.text) {
+                        let own_meta = div().flex().items_center().justify_end().gap(px(10.)).mb(px(8.)).text_size(px(12.)).line_height(px(17.))
+                            .child(div().font_weight(FontWeight::BOLD).text_color(rgb(0x394057)).child(c.names.get(&s.author).cloned().unwrap_or_else(|| "你".into())))
+                            .child(div().text_color(rgb(FAINT)).child(data::hm(s.at)));
+                        let said = bubble_style(true, direct, false, c.btn_soft)
+                            .child(Paragraph::new(vec![Span { text: s.body.clone(), kind: TextKind::Plain }], 14., 24.5, rgb(0x3f4762).into()));
+                        let sent = status_label(&s.status);
+                        let sent = (!sent.is_empty()).then(|| div().flex().justify_end().items_center().gap(px(4.)).mt(px(7.)).text_size(px(12.))
+                            .text_color(rgb(FAINT)).child(icon("check", 12., rgb(FAINT))).child(sent));
+                        parts.push(div().w_full().mt(px(8.)).mb(px(16.)).pr(px(12.)).flex().justify_end()
+                            .child(div().max_w(relative(0.78)).child(div().max_w(px(720.)).child(own_meta).child(said).children(sent)))
+                            .into_any_element());
+                        parts.push(div().flex().items_center().gap(px(10.)).mb(px(8.)).text_size(px(12.)).line_height(px(17.))
+                            .child(div().font_weight(FontWeight::BOLD).text_color(rgb(0x394057)).child(author.clone()))
+                            .child(div().text_color(rgb(FAINT)).child(data::hm(s.at)))
+                            .into_any_element());
+                        if k == last && busy && !hide_bubble { parts.push(bubble_for("正在等待回复…", k, cx)); }
+                    },
                 }
             }
             if flow.is_empty() && busy && !hide_bubble { parts.push(bubble_for("正在等待回复…", 0, cx)); }
@@ -1909,7 +1929,7 @@ mod tests {
     fn loose_tools_skip_the_ones_placed_in_the_flow() {
         use crate::{data::{self, Entry}, types::RunToolEvent};
         let tool = |id: &str| RunToolEvent { event_id: id.into(), ..Default::default() };
-        let e = Entry { id: "m".into(), at: 0, agent: true, author: "a".into(), body: "好".into(), thought: "\x1b1:t1\x1f".into(), tools: vec![tool("t1"), tool("t2")], status: "completed".into(), error: None, message_id: None, attachments: vec![] };
+        let e = Entry { id: "m".into(), at: 0, agent: true, author: "a".into(), body: "好".into(), thought: "\x1b1:t1\x1f".into(), tools: vec![tool("t1"), tool("t2")], status: "completed".into(), error: None, message_id: None, attachments: vec![], steers: HashMap::new() };
         let flow = data::flow_of(&e).unwrap();
         assert_eq!(loose_tools(&e, Some(&flow)).iter().map(|t| t.event_id.as_str()).collect::<Vec<_>>(), vec!["t2"]);
         assert_eq!(loose_tools(&e, None).len(), 2);

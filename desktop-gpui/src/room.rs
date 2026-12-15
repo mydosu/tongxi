@@ -369,7 +369,16 @@ fn entry(e: &Entry, ix: usize, c: &EntryCx, cx: &mut App) -> AnyElement {
                     data::FlowKind::Thought => parts.push(crate::chat::thought_view(format!("{}:{k}", e.id), &part.text, busy && k == last, ix, true, hub)),
                     data::FlowKind::Tool => if let Some(ev) = e.tools.iter().find(|t| t.event_id == part.text) { parts.push(crate::chat::tool_line(&e.id, ev, ix, true, hub)); },
                     data::FlowKind::Text => parts.push(div().mb(px(10.)).child(md_of(&part.text, seq.wrapping_add(k as u64 + 1), cx)).into_any_element()),
-                    data::FlowKind::Steer => {}
+                    // agent_transcript.ts 的 agent-turn-steer：插话画在回复里被打断的位置，白 .3 淡底、上下各 12。
+                    data::FlowKind::Steer => if let Some(s) = e.steers.get(&part.text) {
+                        let who = if s.author == "user" { "插话".to_string() } else { c.names.get(&s.author).cloned().unwrap_or_else(|| s.author.clone()) };
+                        parts.push(div().my(px(12.)).px(px(16.)).py(px(11.)).rounded(px(12.)).bg(rgba(0xffffff4d))
+                            .child(div().flex().items_center().gap(px(12.)).mb(px(10.)).text_size(px(12.)).line_height(px(17.))
+                                .child(div().font_weight(FontWeight::SEMIBOLD).text_color(rgb(0x4b5373)).child(who))
+                                .child(div().text_color(rgb(0x7f86a3)).child(data::hm(s.at))))
+                            .child(Paragraph::new(vec![Span { text: s.body.clone(), kind: Kind::Plain }], 14., 25.9, rgb(0x515d6d).into()))
+                            .into_any_element());
+                    },
                 }
             }
         }
