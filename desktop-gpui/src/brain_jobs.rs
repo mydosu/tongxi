@@ -446,6 +446,7 @@ impl Hub {
             self.brain_jobs.plan.pick = None;
             self.brain_jobs.plan.show_history = None;
             self.brain_jobs.plan.history_open = false;
+            self.hide_plan_tip();
             if notify_now {
                 cx.notify();
             }
@@ -790,6 +791,11 @@ impl Hub {
                 div()
                     .id("brain-jobs-content")
                     .track_scroll(&self.brain_jobs.scroll)
+                    .on_scroll(cx.listener(|this, _, _, cx| {
+                        if this.hide_plan_tip() {
+                            cx.notify();
+                        }
+                    }))
                     .flex_1()
                     .min_h_0()
                     .overflow_y_scroll()

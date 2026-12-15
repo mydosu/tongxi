@@ -8,7 +8,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use gpui::{DispatchPhase, linear_color_stop, linear_gradient};
+use gpui::{Anchor, DispatchPhase, linear_color_stop, linear_gradient};
 use gpui_kit::{prelude::FluentBuilder as _, *};
 
 use crate::{
@@ -863,6 +863,7 @@ pub struct PlanGraphState {
     pub glide: Option<ZoomGlide>,
     pub cached_layout: Option<(String, PlanLayout)>,
     pub stage_bounds: Rc<Cell<Bounds<Pixels>>>,
+    pub tip_measured: Rc<Cell<Option<(i64, f32, f32)>>>,
     pub history_trig_bounds: Rc<Cell<Bounds<Pixels>>>,
     pub history_menu_bounds: Rc<Cell<Bounds<Pixels>>>,
     pub drag: Option<DragState>,
@@ -893,6 +894,7 @@ impl Default for PlanGraphState {
             glide: None,
             cached_layout: None,
             stage_bounds: Rc::new(Cell::new(Bounds::default())),
+            tip_measured: Rc::new(Cell::new(None)),
             history_trig_bounds: Rc::new(Cell::new(Bounds::default())),
             history_menu_bounds: Rc::new(Cell::new(Bounds::default())),
             drag: None,
@@ -1021,6 +1023,43 @@ pub fn should_show_plan_tip(
     let foot_units: f32 = foot_text.chars().map(|c| if c.is_ascii() { 0.58 } else { 1.0 }).sum();
     let held_reserve = if held > 0 { 6.5 } else { 0.0 };
     foot_units + held_reserve > foot_avail_units.max(4.0)
+}
+
+/// 照 Tauri `project_brain_jobs.ts:347-349` 计算计划流程图悬停提示气泡的窗口坐标：
+/// - 水平居中于节点并夹在窗口左右各 8px 内；
+/// - 上方放得下（`node_top - tip_h - 8 >= 4`）放节点上方 8px，否则放节点下方 8px。
+/// 返回 `(left, top, placed_above)`。
+pub fn plan_tip_placement(
+    node_left: f32,
+    node_top: f32,
+    node_w: f32,
+    node_h: f32,
+    tip_w: f32,
+    tip_h: f32,
+    win_w: f32,
+) -> (f32, f32, bool) {
+    let left = (node_left + node_w * 0.5 - tip_w * 0.5).clamp(8.0, (win_w - tip_w - 8.0).max(8.0));
+    let above = node_top - tip_h - 8.0;
+    if above >= 4.0 {
+        (left, above, true)
+    } else {
+        (left, node_top + node_h + 8.0, false)
+    }
+}
+
+/// 气泡首帧（`canvas` 实测宽高落盘前）的尺寸估算，避免首帧闪烁或错位。
+fn estimate_plan_tip_size(head: &str, foot: &str, max_w: f32) -> (f32, f32) {
+    let text_units = |s: &str| -> f32 {
+        s.chars().map(|c| if c.is_ascii() { 0.58 } else { 1.0 }).sum()
+    };
+    let head_w = text_units(head) * 12.5;
+    let foot_w = if foot.is_empty() { 0.0 } else { text_units(foot) * 11.5 };
+    let inner_cap = (max_w - 24.0).max(80.0);
+    let inner_w = head_w.max(foot_w).min(inner_cap).max(40.0);
+    let head_lines = (head_w / inner_w).ceil().max(1.0);
+    let foot_lines = if foot.is_empty() { 0.0 } else { (foot_w / inner_w).ceil().max(1.0) };
+    let h = 18.0 + head_lines * 19.0 + if foot.is_empty() { 0.0 } else { 3.0 + foot_lines * 18.5 };
+    ((inner_w + 24.0).min(max_w), h)
 }
 
 fn step_note_non_empty(step: &PlanStep) -> Option<&str> {
@@ -1328,6 +1367,7 @@ impl Hub {
     }
 
     fn zoom_at(&mut self, next_scale: f32, cursor_x: f32, cursor_y: f32, animate: bool, cx: &mut Context<Self>) {
+        self.hide_plan_tip();
         let next = next_scale.clamp(ZOOM_MIN, ZOOM_MAX);
         let old = self.brain_jobs.plan.scale.max(0.01);
         let b = self.brain_jobs.plan.stage_bounds.get();
@@ -1350,6 +1390,7 @@ impl Hub {
     }
 
     fn zoom_center(&mut self, next_scale: f32, mode: ViewMode, graph_w: f32, graph_h: f32, cx: &mut Context<Self>) {
+        self.hide_plan_tip();
         let next = next_scale.clamp(ZOOM_MIN, ZOOM_MAX);
         self.brain_jobs.plan.mode = mode;
         self.brain_jobs.plan.pan_initialized = true;
@@ -1410,12 +1451,21 @@ impl Hub {
         .detach();
     }
 
-    fn schedule_plan_tip(&mut self, target: Option<i64>, cx: &mut Context<Self>) {
+    /// 立即隐藏计划流程图悬停提示并取消待触发的 350ms 定时器（拖动、缩放、滚动页面时调用）。
+    pub fn hide_plan_tip(&mut self) -> bool {
         self.brain_jobs.plan.tip_seq = self.brain_jobs.plan.tip_seq.wrapping_add(1);
-        let seq = self.brain_jobs.plan.tip_seq;
-        if self.brain_jobs.plan.tip_node.is_some() {
-            self.brain_jobs.plan.tip_node = None;
+        self.brain_jobs.plan.tip_measured.set(None);
+        if self.brain_jobs.plan.tip_node.take().is_some() {
+            self.motion.close_fold("plan-tip");
+            true
+        } else {
+            false
         }
+    }
+
+    fn schedule_plan_tip(&mut self, target: Option<i64>, cx: &mut Context<Self>) {
+        self.hide_plan_tip();
+        let seq = self.brain_jobs.plan.tip_seq;
         let Some(id) = target else {
             return;
         };
@@ -1451,7 +1501,7 @@ impl Hub {
             self.brain_jobs.plan.glide = None;
             self.brain_jobs.plan.hovered = None;
             self.brain_jobs.plan.raw_hovered = None;
-            self.brain_jobs.plan.tip_node = None;
+            self.hide_plan_tip();
             self.brain_jobs.plan.hover_lift = None;
         }
 
@@ -1657,6 +1707,7 @@ impl Hub {
         });
 
         let body = if !is_open {
+            self.hide_plan_tip();
             div().into_any_element()
         } else if all_steps.is_empty() {
             div()
@@ -2005,14 +2056,25 @@ impl Hub {
             window.request_animation_frame();
         }
 
+        let tip_active = self.brain_jobs.plan.tip_node.is_some();
         let bg_and_edges = canvas(
             move |bounds, window, _| {
                 let prev = stage_bounds_cell.get();
                 stage_bounds_cell.set(bounds);
-                if auto_or_fit && (f32::from(prev.size.width) - f32::from(bounds.size.width)).abs() > 1.0 {
+                let width_changed =
+                    auto_or_fit && (f32::from(prev.size.width) - f32::from(bounds.size.width)).abs() > 1.0;
+                let origin_moved = tip_active
+                    && ((f32::from(prev.origin.x) - f32::from(bounds.origin.x)).abs() > 0.5
+                        || (f32::from(prev.origin.y) - f32::from(bounds.origin.y)).abs() > 0.5);
+                if width_changed || origin_moved {
                     let hub = hub_weak.clone();
                     window.on_next_frame(move |_, cx| {
-                        let _ = hub.update(cx, |_, cx| cx.notify());
+                        let _ = hub.update(cx, |this, cx| {
+                            if origin_moved {
+                                this.hide_plan_tip();
+                            }
+                            cx.notify();
+                        });
                     });
                 }
             },
@@ -2036,6 +2098,7 @@ impl Hub {
                                     return;
                                 }
                                 drag.moved = true;
+                                this.hide_plan_tip();
                                 this.brain_jobs.plan.drag = Some(drag);
                                 this.brain_jobs.plan.glide = None;
                                 this.brain_jobs.plan.pan_initialized = true;
@@ -2296,6 +2359,7 @@ impl Hub {
                             if this.brain_jobs.plan.suppress_click {
                                 return;
                             }
+                            this.hide_plan_tip();
                             let next = if this.brain_jobs.plan.pick == Some(step_id) { None } else { Some(step_id) };
                             this.brain_jobs.plan.pick = next;
                             if next.is_some() {
@@ -2372,26 +2436,43 @@ impl Hub {
             })
             .collect();
 
-        // 悬停气泡（延时 350ms、仅在缩远 <0.85 或文字截断时显示，定位在目标节点上方或下方）
-        let hover_tip = self.brain_jobs.plan.tip_node.and_then(|hid| {
+        // 悬停气泡（窗口级浮层，脱离 plan-stage 的 overflow_hidden 裁切；定位规则照 Tauri project_brain_jobs.ts:347-349）
+        let vp = window.viewport_size();
+        let win_w = f32::from(vp.width).max(320.0);
+        let tip_measured_cell = self.brain_jobs.plan.tip_measured.clone();
+        let hub_tip = cx.weak_entity();
+        let hover_tip: Option<AnyElement> = self.brain_jobs.plan.tip_node.and_then(|hid| {
+            if stage_w <= 1.0 {
+                return None;
+            }
             let pos = layout.at.get(&hid.to_string())?;
             let (title, line, held, show) = tip_metrics.get(&hid)?;
             if !*show {
                 return None;
             }
-            let sx = pan_x + pos.x * scale;
-            let sy = pan_y + pos.y * scale;
-            let sw = NODE_W * scale;
-            let sh = NODE_H * scale;
-            let tip_w = 280.0f32.min((stage_w - 24.0).max(180.0));
-            let tip_left = (sx + sw * 0.5 - tip_w * 0.5).clamp(12.0, (stage_w - tip_w - 12.0).max(12.0));
+            let lift_y = if raw_hovered_id == Some(hid) { -2.0 } else { 0.0 };
+            let node_left = f32::from(b.origin.x) + pan_x + pos.x * scale;
+            let node_top = f32::from(b.origin.y) + pan_y + pos.y * scale + lift_y;
+            let node_w = NODE_W * scale;
+            let node_h = NODE_H * scale;
+            let head = format!("#{hid} {title}");
             let foot = if *held > 0 {
                 format!("{line} · 阻塞 {held} 项")
             } else {
                 line.clone()
             };
+            let max_tip_w = 280.0f32.min((win_w - 16.0).max(120.0));
+            let (tip_w, tip_h) = match tip_measured_cell.get() {
+                Some((mid, mw, mh)) if mid == hid && mw > 1.0 && mh > 1.0 => (mw, mh),
+                _ => estimate_plan_tip_size(&head, &foot, max_tip_w),
+            };
+            let (tip_left, tip_top, placed_above) =
+                plan_tip_placement(node_left, node_top, node_w, node_h, tip_w, tip_h, win_w);
+            let measure_cell = tip_measured_cell.clone();
+            let hub_c = hub_tip.clone();
             let bubble = div()
-                .max_w(px(280.))
+                .relative()
+                .max_w(px(max_tip_w))
                 .px(px(11.))
                 .py(px(8.))
                 .rounded(px(11.))
@@ -2400,24 +2481,67 @@ impl Hub {
                 .bg(rgba(0xffffffeb))
                 .shadow(vec![BoxShadow {
                     color: rgba(0x5a609629).into(),
-                    offset: point(px(0.), px(8.)),
-                    blur_radius: px(22.),
+                    offset: point(px(0.), px(10.)),
+                    blur_radius: px(28.),
                     spread_radius: px(0.),
                     inset: false,
                 }])
                 .flex()
                 .flex_col()
-                .gap(px(2.))
-                .child(div().text_size(px(12.5)).font_weight(FontWeight::SEMIBOLD).text_color(rgba(INK)).child(format!("#{hid} {title}")))
-                .when(!foot.is_empty(), |d| d.child(div().text_size(px(11.5)).text_color(rgb(0x666d8c)).child(foot)));
+                .gap(px(3.))
+                .child(
+                    canvas(
+                        move |bounds, window, _| {
+                            let mw = f32::from(bounds.size.width);
+                            let mh = f32::from(bounds.size.height);
+                            if mw <= 1.0 || mh <= 1.0 {
+                                return;
+                            }
+                            let prev = measure_cell.get();
+                            let changed = prev.map_or(true, |(pid, pw, ph)| {
+                                pid != hid || (pw - mw).abs() > 0.5 || (ph - mh).abs() > 0.5
+                            });
+                            if changed {
+                                measure_cell.set(Some((hid, mw, mh)));
+                                let hub = hub_c.clone();
+                                window.on_next_frame(move |_, cx| {
+                                    let _ = hub.update(cx, |_, cx| cx.notify());
+                                });
+                            }
+                        },
+                        |_, _, _, _| {},
+                    )
+                    .absolute()
+                    .inset_0(),
+                )
+                .child(
+                    div()
+                        .text_size(px(12.5))
+                        .line_height(px(18.75))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgba(INK))
+                        .child(head),
+                )
+                .when(!foot.is_empty(), |d| {
+                    d.child(
+                        div()
+                            .text_size(px(12.))
+                            .line_height(px(19.2))
+                            .text_color(rgb(0x666d8c))
+                            .child(foot),
+                    )
+                });
             let tip_el = self.motion.apply_fold_in("plan-tip", bubble);
-            let mut holder = div().absolute().left(px(tip_left)).w(px(tip_w)).child(tip_el);
-            if sy >= 86.0 {
-                holder = holder.bottom(px((stage_h - sy + 8.0).max(8.0)));
+            let (anchor, pos_pt) = if placed_above {
+                (Anchor::BottomLeft, point(px(tip_left), px(node_top - 8.0)))
             } else {
-                holder = holder.top(px((sy + sh + 8.0).min((stage_h - 48.0).max(8.0))));
-            }
-            Some(holder)
+                (Anchor::TopLeft, point(px(tip_left), px(tip_top)))
+            };
+            Some(
+                deferred(anchored().anchor(anchor).position(pos_pt).snap_to_window().child(tip_el))
+                    .with_priority(6)
+                    .into_any_element(),
+            )
         });
 
         let fade_l = pan_x < -2.0;
@@ -2452,6 +2576,9 @@ impl Hub {
             }))
             .on_mouse_down(MouseButton::Left, cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
                 this.brain_jobs.plan.suppress_click = false;
+                if this.hide_plan_tip() {
+                    cx.notify();
+                }
                 if ev.click_count == 2 && this.brain_jobs.plan.raw_hovered.is_none() {
                     this.zoom_center(fit_scale, ViewMode::Fit, graph_w, graph_h, cx);
                     return;
@@ -2472,6 +2599,7 @@ impl Hub {
                     return;
                 }
                 drag.moved = true;
+                this.hide_plan_tip();
                 this.brain_jobs.plan.drag = Some(drag);
                 this.brain_jobs.plan.glide = None;
                 this.brain_jobs.plan.pan_initialized = true;
@@ -2514,8 +2642,7 @@ impl Hub {
             })
             .when(fade_b, |d| {
                 d.child(div().absolute().bottom_0().left_0().right_0().h(px(24.)).bg(linear_gradient(0., linear_color_stop(rgba(0xf7f6fde0), 0.), linear_color_stop(rgba(0xf7f6fd00), 1.))))
-            })
-            .children(hover_tip);
+            });
 
         let picked_detail = pick
             .and_then(|pid| all.iter().find(|s| s.id == pid))
@@ -2532,6 +2659,7 @@ impl Hub {
             .child(filters_bar)
             .child(stage)
             .children(picked_detail)
+            .children(hover_tip)
             .into_any_element()
     }
 
@@ -2597,6 +2725,7 @@ impl Hub {
                             .cursor_pointer()
                             .hover(|d| d.bg(rgba(0xa598d842)))
                             .on_click(cx.listener(move |this, _, _, cx| {
+                                this.hide_plan_tip();
                                 this.brain_jobs.plan.pick = Some(did);
                                 this.motion.open_fold("plan-detail");
                                 this.reveal_plan_node(did, &dep_layout);
@@ -2711,9 +2840,9 @@ impl Hub {
 #[cfg(test)]
 mod tests {
     use super::{
-        clamp_title_lines, flowing_edge_dashes, layout_plan, reveal_pan_for_node,
-        should_show_plan_tip, step_note_non_empty, steps_signature, trace_delay_ms, visible_steps,
-        LayoutNode, GAP_X, GAP_Y, NODE_H, NODE_W, PORT_GAP,
+        clamp_title_lines, flowing_edge_dashes, layout_plan, plan_tip_placement,
+        reveal_pan_for_node, should_show_plan_tip, step_note_non_empty, steps_signature,
+        trace_delay_ms, visible_steps, LayoutNode, GAP_X, GAP_Y, NODE_H, NODE_W, PORT_GAP,
     };
     use crate::types::PlanStep;
 
@@ -2935,5 +3064,32 @@ mod tests {
         assert!(flowing_edge_dashes(&[(0.0, 0.0), (100.0, 0.0)], f32::NAN, 7.0, 0.0).is_empty());
         assert!(flowing_edge_dashes(&[(0.0, 0.0), (100.0, 0.0)], 5.0, 7.0, f32::INFINITY).is_empty());
         assert!(flowing_edge_dashes(&[(0.0, 0.0)], 5.0, 7.0, 0.0).is_empty());
+    }
+
+    #[test]
+    fn plan_tip_placement_matches_tauri_window_rules() {
+        // 常规位置：水平居中于节点，上方够放（node_top - tip_h - 8 >= 4）时放节点上方 8px
+        let (left, top, above) = plan_tip_placement(400.0, 220.0, 120.0, 60.0, 260.0, 70.0, 1150.0);
+        assert!(above);
+        assert!((left - 330.0).abs() < 0.01);
+        assert!((top - 142.0).abs() < 0.01);
+
+        // 靠近窗口顶边：above = 60 - 70 - 8 = -18 < 4 -> 放节点下方 8px
+        let (left_b, top_b, above_b) = plan_tip_placement(400.0, 60.0, 120.0, 60.0, 260.0, 70.0, 1150.0);
+        assert!(!above_b);
+        assert!((left_b - 330.0).abs() < 0.01);
+        assert!((top_b - 128.0).abs() < 0.01);
+
+        // 临界值：above == 4.0 时仍放上方，above == 3.5 时翻到下方
+        assert!(plan_tip_placement(400.0, 82.0, 120.0, 60.0, 260.0, 70.0, 1150.0).2);
+        assert!(!plan_tip_placement(400.0, 81.5, 120.0, 60.0, 260.0, 70.0, 1150.0).2);
+
+        // 靠近窗口左边：夹到 left >= 8
+        let (left_l, _, _) = plan_tip_placement(20.0, 220.0, 100.0, 60.0, 280.0, 70.0, 1150.0);
+        assert!((left_l - 8.0).abs() < 0.01);
+
+        // 靠近窗口右边：夹到 right <= win_w - 8（left == 1150 - 280 - 8 = 862）
+        let (left_r, _, _) = plan_tip_placement(1060.0, 220.0, 100.0, 60.0, 280.0, 70.0, 1150.0);
+        assert!((left_r - 862.0).abs() < 0.01);
     }
 }
