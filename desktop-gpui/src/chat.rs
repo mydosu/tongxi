@@ -1809,7 +1809,8 @@ fn row(e: &Entry, ix: usize, c: &RowCx, cx: &mut App) -> AnyElement {
     let system = !e.agent && !own && e.author != "user";
     let (pct, cap) = if !direct { if own { (0.72, 680.) } else { (0.86, 820.) } } else if own { (0.78, 720.) } else { (1.0, f32::MAX) };
     let col = div().flex_1().min_w_0().when(cap.is_finite() && cap < 10000., |d| d.max_w(px(cap)))
-        .child(meta)
+        // 回复还没出字就被插话：前面那段是空的，不画空抬头，插话之后的那条自带抬头。
+        .when(!flow.as_ref().is_some_and(|f| f.first().is_some_and(|p| p.kind == data::FlowKind::Steer)), |d| d.child(meta))
         .children(parts)
         .when_some(attachments, |d, a| d.child(a))
         .when_some(delivery, |d, l| d.child(l))
