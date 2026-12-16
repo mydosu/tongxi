@@ -139,6 +139,42 @@ pub fn selected_provider(models: &[ModelOption], model_id: Option<&str>) -> Stri
         .unwrap_or_else(|| "__default__".into())
 }
 
+/// 计算项目成员勾选框相对当前成员的变化：
+/// - 若无增减返回 `Ok(None)`；
+/// - 若全部取消勾选返回 `Err("项目至少需要一位成员")`；
+/// - 否则按 `PROJECT_AGENTS` 顺序拼接保留的非项目成员并返回 `Ok(Some(next_members))`。
+pub fn compute_project_roster_change(
+    current_members: &[String],
+    roster_checked: &HashSet<String>,
+) -> Result<Option<Vec<String>>, String> {
+    let chosen: Vec<String> = PROJECT_AGENTS
+        .iter()
+        .filter(|id| roster_checked.contains(**id))
+        .map(|id| (*id).to_string())
+        .collect();
+    if chosen.is_empty() {
+        return Err("项目至少需要一位成员".into());
+    }
+    let current_project: HashSet<&str> = current_members
+        .iter()
+        .map(String::as_str)
+        .filter(|id| PROJECT_AGENTS.contains(id))
+        .collect();
+    if chosen.len() == current_project.len()
+        && chosen.iter().all(|id| current_project.contains(id.as_str()))
+    {
+        return Ok(None);
+    }
+    let mut next_members = chosen;
+    next_members.extend(
+        current_members
+            .iter()
+            .filter(|id| !PROJECT_AGENTS.contains(&id.as_str()))
+            .cloned(),
+    );
+    Ok(Some(next_members))
+}
+
 pub fn parse_spend_caps(entries: &[(String, String)]) -> Result<BTreeMap<String, f64>, String> {
     let mut out = BTreeMap::new();
     for (agent_id, raw) in entries {
@@ -436,6 +472,8 @@ impl Hub {
     ) {
         let conv_id = detail.conversation.id.clone();
         if detail.project.is_some() {
+            self.rooms_by_group
+                .insert(conv_id.clone(), detail.project_agent_chats.clone());
             // 拉取各席位对应底层成员的原生会话列表与详细信息
             let non_brain_chats: Vec<_> = detail
                 .project_agent_chats
@@ -954,9 +992,18 @@ impl Hub {
 
     fn save_project_settings_cmd(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(p) = self.member_panel.project_draft.as_ref() else { return };
+        let Some(detail) = self.member_panel.detail.as_ref() else { return };
         if self.member_panel.saving {
             return;
         }
+        let roster_update = match compute_project_roster_change(&detail.conversation.members, &p.roster_checked) {
+            Ok(update) => update,
+            Err(e) => {
+                self.member_panel.error = e;
+                cx.notify();
+                return;
+            }
+        };
         let cap_entries: Vec<(String, String)> = p
             .spend_cap_inputs
             .iter()
@@ -973,6 +1020,9 @@ impl Hub {
 
         let gid = self.member_panel.conversation_id.clone();
         let coord = p.coordinator.clone();
+        let dropped_coord = roster_update
+            .as_ref()
+            .is_some_and(|next| !next.contains(&coord.agent));
         let tier = p.permission_tier.clone();
         let accept = p.project_accept.clone();
         let grants = p.grants_input.read(cx).value().to_string();
@@ -980,7 +1030,10 @@ impl Hub {
             .seats
             .iter()
             .filter(|s| {
-                !s.model.is_empty()
+                roster_update
+                    .as_ref()
+                    .is_none_or(|next| next.contains(&s.base_agent))
+                    && !s.model.is_empty()
                     && self
                         .runtimes
                         .get(&s.base_agent)
@@ -999,80 +1052,122 @@ impl Hub {
                 )
             })
             .collect();
-        let bindings = diff_session_bindings(
+        let bindings: Vec<BindingChoice> = diff_session_bindings(
             &p.bindings,
             &p.binding_draft,
             &self.native_sessions.lists,
-        );
+        )
+        .into_iter()
+        .filter(|b| {
+            roster_update
+                .as_ref()
+                .is_none_or(|next| next.iter().any(|m| m == base_agent(&b.agent_id)))
+        })
+        .collect();
 
         self.member_panel.saving = true;
         self.member_panel.error.clear();
         cx.notify();
 
-        let seat_tasks: Vec<_> = seat_choices
-            .into_iter()
-            .map(|(chat_id, agent_id, model, effort)| {
-                invoke::<ConversationDetail>(
-                    cx,
-                    "set_session_settings",
-                    json!({
-                        "id": chat_id,
-                        "agentId": agent_id,
-                        "model": model,
-                        "reasoningEffort": effort,
-                    }),
-                )
-            })
-            .collect();
-        let coord_task = invoke::<ConversationDetail>(
-            cx,
-            "set_project_coordinator",
-            json!({ "conversationId": gid, "coordinator": coord }),
-        );
-        let perm_task = invoke::<ConversationDetail>(
-            cx,
-            "set_project_permission",
-            json!({ "conversationId": gid, "tier": tier }),
-        );
-        let accept_task = invoke::<ConversationDetail>(
-            cx,
-            "set_project_accept",
-            json!({ "conversationId": gid, "mode": accept }),
-        );
-        let grants_task = invoke::<ConversationDetail>(
-            cx,
-            "set_project_grants",
-            json!({ "conversationId": gid, "grants": grants }),
-        );
-        let caps_task = invoke::<ConversationDetail>(
-            cx,
-            "set_project_spend_cap",
-            json!({ "conversationId": gid, "caps": caps }),
-        );
-        let bind_task = (!bindings.is_empty()).then(|| {
-            invoke::<Vec<SessionBinding>>(
+        let roster_changed = roster_update.is_some();
+        let roster_task = roster_update.map(|next_members| {
+            invoke::<crate::types::Conversation>(
                 cx,
-                "bind_project_sessions",
-                json!({ "conversationId": gid, "bindings": bindings }),
+                "update_group_members",
+                json!({ "id": gid, "members": next_members }),
             )
         });
+        let coord_agent = coord.agent.clone();
 
         cx.spawn_in(window, async move |this, cx| {
-            let res: Result<(), String> = async {
-                for t in seat_tasks {
-                    t.await?;
+            // 若成员列表有增减，必须先执行 update_group_members 成功后再写其余配置，
+            // 避免并发竞态或把被移出的旧主脑写回覆盖后端重置。
+            if let Some(rt) = roster_task {
+                if let Err(e) = rt.await {
+                    let _ = this.update(cx, |this, cx| {
+                        this.member_panel.saving = false;
+                        this.member_panel.error = ui::relabel(&e, &this.leader);
+                        cx.notify();
+                    });
+                    return;
                 }
-                coord_task.await?;
-                perm_task.await?;
-                accept_task.await?;
-                grants_task.await?;
-                caps_task.await?;
-                if let Some(bt) = bind_task {
-                    bt.await?;
-                }
-                Ok(())
             }
-            .await;
+
+            let followup = this.update(cx, |_, cx| {
+                let seat_tasks: Vec<_> = seat_choices
+                    .into_iter()
+                    .map(|(chat_id, agent_id, model, effort)| {
+                        invoke::<ConversationDetail>(
+                            cx,
+                            "set_session_settings",
+                            json!({
+                                "id": chat_id,
+                                "agentId": agent_id,
+                                "model": model,
+                                "reasoningEffort": effort,
+                            }),
+                        )
+                    })
+                    .collect();
+                let coord_task = (!dropped_coord).then(|| {
+                    invoke::<ConversationDetail>(
+                        cx,
+                        "set_project_coordinator",
+                        json!({ "conversationId": gid, "coordinator": coord }),
+                    )
+                });
+                let perm_task = invoke::<ConversationDetail>(
+                    cx,
+                    "set_project_permission",
+                    json!({ "conversationId": gid, "tier": tier }),
+                );
+                let accept_task = invoke::<ConversationDetail>(
+                    cx,
+                    "set_project_accept",
+                    json!({ "conversationId": gid, "mode": accept }),
+                );
+                let grants_task = invoke::<ConversationDetail>(
+                    cx,
+                    "set_project_grants",
+                    json!({ "conversationId": gid, "grants": grants }),
+                );
+                let caps_task = invoke::<ConversationDetail>(
+                    cx,
+                    "set_project_spend_cap",
+                    json!({ "conversationId": gid, "caps": caps }),
+                );
+                let bind_task = (!bindings.is_empty()).then(|| {
+                    invoke::<Vec<SessionBinding>>(
+                        cx,
+                        "bind_project_sessions",
+                        json!({ "conversationId": gid, "bindings": bindings }),
+                    )
+                });
+                (seat_tasks, coord_task, perm_task, accept_task, grants_task, caps_task, bind_task)
+            });
+
+            let res: Result<(), String> = match followup {
+                Ok((seat_tasks, coord_task, perm_task, accept_task, grants_task, caps_task, bind_task)) => {
+                    async {
+                        for t in seat_tasks {
+                            t.await?;
+                        }
+                        if let Some(ct) = coord_task {
+                            ct.await?;
+                        }
+                        perm_task.await?;
+                        accept_task.await?;
+                        grants_task.await?;
+                        caps_task.await?;
+                        if let Some(bt) = bind_task {
+                            bt.await?;
+                        }
+                        Ok(())
+                    }
+                    .await
+                }
+                Err(_) => return,
+            };
 
             let _ = this.update_in(cx, |this, window, cx| {
                 this.member_panel.saving = false;
@@ -1083,7 +1178,20 @@ impl Hub {
                         if this.selected.as_deref() == Some(&gid) && this.screen == Screen::Chat {
                             this.select_conversation(gid, window, cx);
                         }
-                        this.toast("已保存，下一轮生效", false, cx);
+                        let msg = if dropped_coord {
+                            let name = this.global_name(&coord_agent);
+                            format!(
+                                "{} {} 已移出并换回默认{}，其余配置已保存",
+                                ld(&this.leader, false, false),
+                                name,
+                                ld(&this.leader, true, false)
+                            )
+                        } else if roster_changed {
+                            "项目成员与配置已保存".into()
+                        } else {
+                            "已保存，下一轮生效".into()
+                        };
+                        this.toast(msg, false, cx);
                     }
                     Err(e) => {
                         this.member_panel.error = ui::relabel(&e, &this.leader);
@@ -2830,11 +2938,11 @@ impl Hub {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::HashMap;
+    use std::collections::{HashMap, HashSet};
 
     use super::{
-        clamp_chars, diff_session_bindings, effort_label, model_providers, parse_spend_caps,
-        selected_provider, should_disable_project_roster,
+        clamp_chars, compute_project_roster_change, diff_session_bindings, effort_label,
+        model_providers, parse_spend_caps, selected_provider, should_disable_project_roster,
     };
     use crate::types::{ConversationDetail, Discussion, ModelOption, NativeSession, SessionBinding};
 
@@ -2938,6 +3046,29 @@ mod tests {
         assert_eq!(diff[0].agent_id, "codex-win");
         assert_eq!(diff[0].native_session_id.as_deref(), Some("new-2"));
         assert_eq!(diff[0].native_cwd.as_deref(), Some(r"D:\AI\tongxi"));
+    }
+
+    #[test]
+    fn compute_project_roster_change_detects_removals_and_preserves_non_project_members() {
+        let current = vec![
+            "codex-win".to_string(),
+            "hermes-win".to_string(),
+            "albion-wsl".to_string(),
+        ];
+        // 未变更：返回 Ok(None)
+        let same: HashSet<String> = ["codex-win", "hermes-win"].into_iter().map(String::from).collect();
+        assert_eq!(compute_project_roster_change(&current, &same), Ok(None));
+
+        // 移出 codex-win：返回 Ok(Some(["hermes-win", "albion-wsl"]))
+        let removed: HashSet<String> = ["hermes-win"].into_iter().map(String::from).collect();
+        assert_eq!(
+            compute_project_roster_change(&current, &removed),
+            Ok(Some(vec!["hermes-win".into(), "albion-wsl".into()]))
+        );
+
+        // 全部取消勾选：返回 Err
+        let empty: HashSet<String> = HashSet::new();
+        assert!(compute_project_roster_change(&current, &empty).is_err());
     }
 
     #[test]

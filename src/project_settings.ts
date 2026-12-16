@@ -113,10 +113,22 @@ export async function projectSettings(root:HTMLElement, detail:ConversationDetai
   form.addEventListener('submit',async event=>{
     event.preventDefault();const button=form.querySelector<HTMLButtonElement>('button.primary')!;button.disabled=true;
     try {
+      const chosen=[...form.querySelectorAll<HTMLInputElement>('[data-roster]:checked')].map(input=>input.value);
+      const currentProject=detail.conversation.members.filter(id=>PROJECT_AGENTS.includes(id));
+      const rosterChanged=chosen.length!==currentProject.length||chosen.some(id=>!currentProject.includes(id));
+      let droppedCoord=false;
+      let keptMembers:string[]|null=null;
+      if(rosterChanged){
+        if(chosen.length<1){form.querySelector('.form-error')!.textContent='项目至少需要一位成员';button.disabled=false;return;}
+        const others=detail.conversation.members.filter(id=>!PROJECT_AGENTS.includes(id));
+        keptMembers=[...chosen,...others];
+        droppedCoord=!keptMembers.includes(coordinator.agent);
+        await invoke('update_group_members',{id:detail.conversation.id,members:keptMembers});
+      }
       const choices=[...form.querySelectorAll<HTMLElement>('[data-settings-agent]')].map(row=>({id:row.dataset.settingsChat!,agentId:row.dataset.settingsAgent!,seat:row.dataset.settingsSeat!,model:row.querySelector<HTMLSelectElement>('[data-member-model]')!.value,reasoningEffort:row.querySelector<HTMLSelectElement>('[data-member-effort]')!.value||null}));
-      // 没连接的成员读不到模型目录，跳过它的模型设置，其余照存。
-      for(const {seat:_seat,...choice} of choices)if(choice.model&&host.snapshot(choice.agentId).connection==='connected')await invoke('set_session_settings',choice);
-      await invoke('set_project_coordinator',{conversationId:detail.conversation.id,coordinator});
+      // 没连接的成员或刚移出的成员跳过模型设置，其余照存。
+      for(const {seat:_seat,...choice} of choices)if((!keptMembers||keptMembers.includes(choice.agentId))&&choice.model&&host.snapshot(choice.agentId).connection==='connected')await invoke('set_session_settings',choice);
+      if(!droppedCoord)await invoke('set_project_coordinator',{conversationId:detail.conversation.id,coordinator});
       await invoke('set_project_permission',{conversationId:detail.conversation.id,tier:form.querySelector<HTMLInputElement>('[name=permission-tier]:checked')!.value});
       await invoke('set_project_accept',{conversationId:detail.conversation.id,mode:form.querySelector<HTMLInputElement>('[name=project-accept]:checked')!.value});
       await invoke('set_project_grants',{conversationId:detail.conversation.id,grants:form.querySelector<HTMLTextAreaElement>('[data-project-grants]')!.value});
