@@ -7,7 +7,7 @@ use std::{cell::RefCell, collections::HashMap, ops::Range, path::{Path, PathBuf}
 use gpui_kit::{prelude::FluentBuilder as _, *};
 use serde_json::json;
 
-use crate::{math, text::{Kind, Paragraph, Span as TextSpan}, transport::invoke, ui::{self, MONO}, Hub};
+use crate::{math, text::{Kind, Paragraph, Span as TextSpan}, transport::invoke, ui, Hub};
 
 #[derive(Clone, Copy, PartialEq)]
 enum Span { Plain, Bold, Code }
@@ -707,16 +707,14 @@ pub fn render_styled(blocks: &[Block], id: u64, size: f32, line: f32, color: Hsl
                 .child(inline_lines(std::slice::from_ref(t), size, line, rgb(style.quote_color).into(), FontWeight::NORMAL, &style, bid, links.as_deref_mut()))).into_any_element(),
             Block::Code(code) => m(div().child(div().id(("pre", bid)).overflow_x_scroll().px(px(style.pre_px)).py(px(style.pre_py)).rounded(px(7.)).bg(rgba(style.pre_bg))
                 // pre 的字号 × .9 是里面 code 的字号，行高仍是 pre 自己的（成员 13px×1.7，气泡 12.5px×1.7）。
-                .font_family(MONO).text_size(px(style.pre_font)).line_height(px(style.pre_line)).text_color(rgb(0x57677b)).whitespace_nowrap()
-                .child(code.clone()))).into_any_element(),
+                .child(Paragraph::code_block(code.clone(), style.pre_font, style.pre_line, rgb(0x57677b).into())))).into_any_element(),
             Block::MathBlock(tex) => {
                 if let Some(formula) = math::render_math(tex, true, size, color) {
                     let eid = SharedString::from(format!("md-math-blk-{bid}"));
                     m(div().w_full().child(render_math_block_el(formula, eid))).into_any_element()
                 } else {
                     m(div().child(div().id(("pre-math", bid)).overflow_x_scroll().px(px(style.pre_px)).py(px(style.pre_py)).rounded(px(7.)).bg(rgba(style.pre_bg))
-                        .font_family(MONO).text_size(px(style.pre_font)).line_height(px(style.pre_line)).text_color(rgb(0x57677b)).whitespace_nowrap()
-                        .child(tex.clone()))).into_any_element()
+                        .child(Paragraph::code_block(tex.clone(), style.pre_font, style.pre_line, rgb(0x57677b).into())))).into_any_element()
                 }
             }
             Block::List(ordered, items) => {

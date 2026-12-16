@@ -1688,12 +1688,18 @@ impl Hub {
         window: &Window,
         cx: &mut Context<Hub>,
     ) -> Option<AnyElement> {
-        let (at, target) = hub.chat_overlay.msg_menu()?;
+        let m = hub.chat_overlay.msg_menu()?;
+        let at = m.at;
+        let selected = m.selected.clone();
+        let target = m.target.clone();
         let vp = window.viewport_size();
+        let est_h = match (&selected, &target) {
+            (Some(_), Some(_)) => 154.,
+            (None, Some(_)) => 116.,
+            _ => 52.,
+        };
         let x = f32::from(at.x).min((f32::from(vp.width) - 216.).max(8.));
-        let y = f32::from(at.y).min((f32::from(vp.height) - 116.).max(8.));
-        let copy_text = target.text.clone();
-        let del = target.clone();
+        let y = f32::from(at.y).min((f32::from(vp.height) - est_h).max(8.));
         let item = |id: &'static str, label: &'static str, color: u32, hover: u32| {
             div()
                 .id(id)
@@ -1707,7 +1713,7 @@ impl Hub {
                 .hover(move |d| d.bg(rgb(hover)))
                 .child(label)
         };
-        let menu = div()
+        let mut menu = div()
             .id("msg-menu")
             .absolute()
             .left(px(x))
@@ -1736,30 +1742,47 @@ impl Hub {
                 },
             ])
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
-            .child(item("msg-copy", "复制", 0x536277, 0xeef1f6).on_click(cx.listener(
-                move |this, _, _, cx| {
-                    cx.write_to_clipboard(ClipboardItem::new_string(copy_text.clone()));
+            .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation());
+
+        if let Some(sel) = selected {
+            let label = if target.is_some() { "复制选中内容" } else { "复制" };
+            menu = menu.child(item("msg-copy-sel", label, 0x536277, 0xeef1f6).on_click(
+                cx.listener(move |this, _, _, cx| {
+                    cx.write_to_clipboard(ClipboardItem::new_string(sel.clone()));
                     this.close_message_menu(cx);
-                },
-            )))
-            .child(
-                item("msg-delete", "删除消息", 0xab6659, 0xfaf1ef).on_click(cx.listener(
-                    move |this, _, window, cx| {
+                }),
+            ));
+        }
+
+        if let Some(target) = target {
+            let copy_text = target.text.clone();
+            let copy_label = if m.selected.is_some() { "复制整条消息" } else { "复制" };
+            let del = target;
+            menu = menu
+                .child(item("msg-copy", copy_label, 0x536277, 0xeef1f6).on_click(cx.listener(
+                    move |this, _, _, cx| {
+                        cx.write_to_clipboard(ClipboardItem::new_string(copy_text.clone()));
                         this.close_message_menu(cx);
-                        this.delete_message(del.clone(), window, cx);
                     },
-                )),
-            )
-            .child(
-                div()
-                    .px(px(10.))
-                    .pt(px(2.))
-                    .pb(px(6.))
-                    .text_size(px(10.))
-                    .text_color(rgb(0x96a0ae))
-                    .child("删除本机的这条消息"),
-            );
+                )))
+                .child(
+                    item("msg-delete", "删除消息", 0xab6659, 0xfaf1ef).on_click(cx.listener(
+                        move |this, _, window, cx| {
+                            this.close_message_menu(cx);
+                            this.delete_message(del.clone(), window, cx);
+                        },
+                    )),
+                )
+                .child(
+                    div()
+                        .px(px(10.))
+                        .pt(px(2.))
+                        .pb(px(6.))
+                        .text_size(px(10.))
+                        .text_color(rgb(0x96a0ae))
+                        .child("删除本机的这条消息"),
+                );
+        }
 
         Some(
             div()

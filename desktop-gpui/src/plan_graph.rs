@@ -2810,7 +2810,15 @@ impl Hub {
                             .child(icon_glyph)
                             .child(word),
                     )
-                    .child(div().flex_1().min_w_0().text_size(px(13.5)).font_weight(FontWeight::SEMIBOLD).text_color(rgba(INK)).child(format!("#{} {}", step.id, step.title)))
+                    .child(div().flex_1().min_w_0().child(
+                        crate::text::Paragraph::new(
+                            vec![crate::text::Span { text: format!("#{} {}", step.id, step.title), kind: crate::text::Kind::Plain }],
+                            13.5,
+                            21.,
+                            rgba(INK).into(),
+                        )
+                        .weight(FontWeight::SEMIBOLD),
+                    ))
                     .child(
                         div()
                             .id(SharedString::from(format!("plan-detail-close-{step_id}")))
@@ -2831,7 +2839,12 @@ impl Hub {
                     ),
             )
             .when_some(step.note.clone().filter(|n| !n.is_empty()), |d, note| {
-                d.child(div().text_size(px(12.5)).line_height(px(22.5)).text_color(rgb(0x4b5373)).child(note))
+                d.child(crate::text::Paragraph::new(
+                    vec![crate::text::Span { text: note, kind: crate::text::Kind::Plain }],
+                    12.5,
+                    22.5,
+                    rgb(0x4b5373).into(),
+                ))
             })
             .when(!rows.is_empty(), |d| d.child(div().flex().flex_col().gap(px(6.)).children(rows)))
             .children(actions)

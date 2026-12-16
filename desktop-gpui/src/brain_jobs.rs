@@ -589,18 +589,17 @@ impl Hub {
     }
 
     fn job_plain_text_box(&mut self, scroll_key: &str, content: &str, mono: bool, mt_6: bool) -> Stateful<Div> {
-        let (size, lh, kind) = if mono {
-            (12.0, 20.4, TextKind::Code)
+        let body = if mono {
+            Paragraph::mono(content.trim(), 12.0, 20.4, rgb(0x4a526e).into()).into_any_element()
         } else {
-            (12.5, 21.25, TextKind::Plain)
+            Paragraph::new(
+                vec![Span { text: content.trim().to_string(), kind: TextKind::Plain }],
+                12.5,
+                21.25,
+                rgb(0x4a526e).into(),
+            )
+            .into_any_element()
         };
-        let body = Paragraph::new(
-            vec![Span { text: content.trim().to_string(), kind }],
-            size,
-            lh,
-            rgb(0x4a526e).into(),
-        )
-        .into_any_element();
         self.job_text_box(scroll_key, body, mt_6)
     }
 

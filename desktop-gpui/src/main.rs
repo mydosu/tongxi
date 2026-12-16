@@ -1588,6 +1588,7 @@ impl Render for Hub {
         self.tick_btn_transition(now);
         let view_ready = self.active_view_ready();
         let view_key = self.current_view_key();
+        text::sync_view_key(window, &view_key, cx);
         if view_ready {
             self.motion.view.trigger(&view_key, now);
         }
@@ -1717,7 +1718,16 @@ impl Render for Hub {
                 }
                 this.blur_search_if_focused(window, cx);
             }))
+            .on_mouse_down(MouseButton::Right, cx.listener(|this, ev: &MouseDownEvent, window, cx| {
+                if this.chat_overlay.msg_menu().is_none() && this.dialogs.context_menu.is_none() {
+                    let sel = text::selected_text(window, cx);
+                    if !sel.is_empty() {
+                        this.open_selection_menu(sel, ev.position, cx);
+                    }
+                }
+            }))
             .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| this.handle_global_key_down(ev, window, cx)))
+            .child(text::SelectionLayer::new(self.focus_handle.clone()))
             .child(img(bg).absolute().top_0().left_0().w(vp.width).h(vp.height).object_fit(ObjectFit::Fill))
             .child(
                 div()
@@ -1852,9 +1862,15 @@ impl Hub {
         pages::chat(self, narrow, window, cx).into_any_element()
     }
 
-    /// 全局键盘分发：`Ctrl+K` 聚焦搜索框，`Escape` 按优先级逐层取消/关闭/停回复（G-005）。
+    /// 全局键盘分发：`Ctrl+C` 复制页面文字选区，`Ctrl+K` 聚焦搜索框，`Escape` 按优先级逐层取消/关闭/停回复（G-005）。
     fn handle_global_key_down(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let mods = &ev.keystroke.modifiers;
+        if (mods.control || mods.platform) && !mods.alt && !mods.shift && ev.keystroke.key.eq_ignore_ascii_case("c") {
+            if text::copy_selection(window, cx) {
+                cx.stop_propagation();
+                return;
+            }
+        }
         if mods.control && !mods.alt && !mods.shift && !mods.platform && ev.keystroke.key.eq_ignore_ascii_case("k") {
             self.search.update(cx, |s, cx| s.focus(window, cx));
             cx.stop_propagation();
@@ -1936,6 +1952,11 @@ impl Hub {
                 cx.stop_propagation();
             }
             EscAction::None => {
+                if text::has_selection(window, cx) {
+                    text::clear_selection(window, cx);
+                    cx.stop_propagation();
+                    return;
+                }
                 if self.search.focus_handle(cx).is_focused(window) {
                     window.focus(&self.focus_handle, cx);
                     cx.stop_propagation();

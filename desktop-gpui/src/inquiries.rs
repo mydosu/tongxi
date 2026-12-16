@@ -675,7 +675,7 @@ impl Hub {
             .children(options)
             .child(answer_row)
             .when_some(card_error, |d, err| {
-                d.child(div().text_size(px(12.)).text_color(rgb(0xb0634f)).child(err))
+                d.child(Paragraph::new(vec![Span { text: err, kind: TextKind::Plain }], 12., 19., rgb(0xb0634f).into()))
             })
             .into_any_element()
     }

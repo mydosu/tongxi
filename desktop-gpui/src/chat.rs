@@ -116,7 +116,7 @@ impl Chat {
 /// 要删的、要复制的那条消息（message_menu.ts 的 MessageTarget 加上正文）。
 #[derive(Clone)]
 pub struct MsgTarget { pub conversation: String, pub kind: &'static str, pub id: String, pub text: String }
-struct MsgMenu { at: Point<Pixels>, target: MsgTarget }
+pub(crate) struct MsgMenu { pub(crate) at: Point<Pixels>, pub(crate) target: Option<MsgTarget>, pub(crate) selected: Option<String> }
 pub(crate) struct AnswerState {
     pub(crate) q: ChatQuestion,
     pub(crate) input: Entity<TextareaState>,
@@ -146,8 +146,8 @@ impl OverlayState {
     pub fn close_modal(&mut self) -> bool {
         self.answer.take().is_some() || self.reclaim.take().is_some()
     }
-    pub(crate) fn msg_menu(&self) -> Option<(Point<Pixels>, &MsgTarget)> {
-        self.menu.as_ref().map(|m| (m.at, &m.target))
+    pub(crate) fn msg_menu(&self) -> Option<&MsgMenu> {
+        self.menu.as_ref()
     }
     pub fn any(&self) -> bool { self.transient_open() || self.has_modal() }
     pub fn clear(&mut self) { *self = Self::default(); }
@@ -215,8 +215,15 @@ impl Hub {
         cx.notify();
     }
 
-    pub fn open_message_menu(&mut self, target: MsgTarget, at: Point<Pixels>, _window: &mut Window, cx: &mut Context<Self>) {
-        self.chat_overlay.menu = Some(MsgMenu { at, target });
+    pub fn open_message_menu(&mut self, target: MsgTarget, at: Point<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
+        let sel = crate::text::selected_text(window, cx);
+        let selected = (!sel.is_empty()).then_some(sel);
+        self.chat_overlay.menu = Some(MsgMenu { at, target: Some(target), selected });
+        cx.notify();
+    }
+
+    pub fn open_selection_menu(&mut self, selected: String, at: Point<Pixels>, cx: &mut Context<Self>) {
+        self.chat_overlay.menu = Some(MsgMenu { at, target: None, selected: Some(selected) });
         cx.notify();
     }
 
@@ -405,7 +412,12 @@ pub fn scroll_area(list: AnyElement, cx: &mut Context<Hub>) -> Stateful<Div> {
     let focus = LIST_FOCUS.with(|f| f.borrow_mut().get_or_insert_with(|| cx.focus_handle()).clone());
     let click_focus = focus.clone();
     div().id("msg-area").flex_1().min_h_0().flex().flex_col().track_focus(&focus)
-        .on_mouse_down(MouseButton::Left, move |_, window, cx| window.focus(&click_focus, cx))
+        .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+            if !crate::text::inner_focus_claimed() {
+                crate::text::mark_list_focus_claimed();
+                window.focus(&click_focus, cx);
+            }
+        })
         .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| {
             let key = ev.keystroke.key.as_str();
             if matches!(key, "up" | "pageup" | "home") && !ev.keystroke.modifiers.control && !ev.keystroke.modifiers.alt { this.scroll_list_key(key, cx); cx.stop_propagation(); }
@@ -505,10 +517,11 @@ fn scrollable_box(
         .flex_col()
         .overflow_hidden()
         .track_focus(&focus)
-        // 点击或拖动框内/滑条时把焦点转给当前框，不让外层 msg-area 抢焦点。
+        // 点击或拖动框内时把焦点转给当前框（不 stop_propagation，让 SelectionLayer 可在框内拖选文字；
+        // 外层 msg-area 通过 inner_focus_claimed() 避让，不抢回焦点）。
         .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+            crate::text::mark_inner_focus_claimed();
             window.focus(&click_focus, cx);
-            cx.stop_propagation();
         })
         .on_key_down(move |ev: &KeyDownEvent, window, cx| {
             if ev.keystroke.modifiers.control || ev.keystroke.modifiers.alt {
@@ -572,7 +585,7 @@ pub fn thought_view(key: String, text: &str, live: bool, ix: usize, member: bool
                 &handle,
                 250.,
                 div().border_l_2().border_color(rgb(0xe7ebf1)),
-                div().pl(px(14.)).pr(px(14.)).py(px(4.)).font_family(ui::MONO).text_size(px(12.)).line_height(px(22.2)).text_color(rgb(0x8490a2)).child(text.to_string()),
+                div().pl(px(14.)).pr(px(14.)).py(px(4.)).child(Paragraph::mono(text, 12., 22.2, rgb(0x8490a2).into())),
                 cx,
             )
         } else {
@@ -623,11 +636,7 @@ fn tool_pre(text: &str, kind: ToolPre, key: &str, cx: &mut App) -> Div {
             .pl(px(px_))
             .pr(px(px_ + 6.))
             .py(px(py_))
-            .font_family(ui::MONO)
-            .text_size(px(size))
-            .line_height(px(line))
-            .text_color(rgb(color))
-            .child(text.to_string()),
+            .child(Paragraph::mono(text, size, line, rgb(color).into())),
         cx,
     );
     div().w_full().min_w_0().pt(px(pt)).pb(px(pb)).pl(px(pl)).child(inner)
@@ -1860,15 +1869,17 @@ pub fn question_card(q: &ChatQuestion, key: &str, btn: Hsla, hub: &WeakEntity<Hu
         .child(div().flex().items_center().gap(px(8.))
             .child(div().size(px(7.)).rounded_full().bg(if pending { btn } else { rgb(FAINT).into() }))
             .child(div().text_size(px(12.)).font_weight(FontWeight::SEMIBOLD).text_color(rgb(MUTED)).child(label)))
-        .child(div().text_size(px(14.)).line_height(px(23.8)).text_color(rgb(0x4b5373)).child(q.prompt.clone()))
-        .when_some(q.error.clone(), |d, e| d.child(div().text_size(px(11.)).text_color(rgb(0xb0634f)).child(e)))
+        .child(Paragraph::new(vec![Span { text: q.prompt.clone(), kind: TextKind::Plain }], 14., 23.8, rgb(0x4b5373).into()))
+        .when_some(q.error.clone(), |d, e| d.child(Paragraph::new(vec![Span { text: e, kind: TextKind::Plain }], 11., 18., rgb(0xb0634f).into())))
         .when(pending, |d| d.child(div().flex().items_center().gap(px(14.))
             .child(secondary_button(SharedString::from(format!("answer-{key}")), "回答", true).h(px(30.)).bg(rgba(0xffffff8c)).border_color(rgba(0x00000000))
                 .on_click(move |_, window, cx| { let q = qa.clone(); let _ = hub_a.update(cx, |this, cx| this.open_answer(q, window, cx)); }))
             .when(q.mode == "deferred", |d| d.child(small_button(SharedString::from(format!("cancel-{key}")), "取消等待")
                 .on_click(move |_, _, cx| { let q = qc.clone(); let _ = hub_c.update(cx, |this, cx| this.cancel_question(q, cx)); })))))
-        .when_some(answer.filter(|_| !pending), |d, a| d.child(div().text_size(px(12.)).text_color(rgb(FAINT))
-            .child(if a == IGNORED_ANSWER { "已忽略".to_string() } else { format!("你的回答：{a}") })))
+        .when_some(answer.filter(|_| !pending), |d, a| d.child(Paragraph::new(
+            vec![Span { text: if a == IGNORED_ANSWER { "已忽略".to_string() } else { format!("你的回答：{a}") }, kind: TextKind::Plain }],
+            12., 19., rgb(FAINT).into(),
+        )))
 }
 
 fn date_label(ms: i64) -> String {

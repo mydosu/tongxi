@@ -333,10 +333,11 @@ fn handoff_head(h: &data::Handoff, key: u64) -> Div {
     let (fg, bg) = match h.tone { data::HandoffTone::Ok => (0x4a9f7b, 0x4a9f7b1f), data::HandoffTone::Warn => (0xb5873a, 0xb5873a1f), data::HandoffTone::Err => (0xb0634f, 0xb0634f1f) };
     div().flex().flex_wrap().items_center().gap_x(px(10.)).gap_y(px(6.)).mb(px(10.)).text_size(px(12.)).text_color(rgb(0x7f86a3))
         .child(div().px(px(9.)).rounded_full().font_weight(FontWeight::SEMIBOLD).text_color(rgb(fg)).bg(rgba(bg)).child(h.state.clone()))
-        .child(div().font_family(ui::MONO).text_size(px(11.5)).child(format!("任务 {}", h.task)))
+        .child(Paragraph::inline(vec![Span { text: format!("任务 {}", h.task), kind: Kind::Mono }], 11.5, 17., rgb(0x7f86a3).into()))
         .when_some(h.branch.clone(), |d, b| {
             let label = match &h.branch_note { Some(n) => format!("{b} · {n}"), None => b };
-            d.child(div().id(("handoff-branch", key)).min_w_0().truncate().font_family(ui::MONO).text_size(px(11.5)).tooltip(ui::hover_tip(h.worktree.clone().unwrap_or_default())).child(label))
+            d.child(div().id(("handoff-branch", key)).min_w_0().overflow_hidden().tooltip(ui::hover_tip(h.worktree.clone().unwrap_or_default()))
+                .child(Paragraph::inline(vec![Span { text: label, kind: Kind::Mono }], 11.5, 17., rgb(0x7f86a3).into())))
         })
 }
 
@@ -408,7 +409,7 @@ fn entry(e: &Entry, ix: usize, c: &EntryCx, cx: &mut App) -> AnyElement {
     let card = div().flex().flex_col().min_w_0().child(meta)
         .children(parts)
         .children(attachments)
-        .when_some(error, |d, err| d.child(div().mt(px(8.)).text_size(px(12.)).text_color(rgb(0xb0634f)).child(err)))
+        .when_some(error, |d, err| d.child(div().mt(px(8.)).child(Paragraph::new(vec![Span { text: err, kind: Kind::Plain }], 12., 19., rgb(0xb0634f).into()))))
         .children(qs.into_iter().flatten().enumerate().map(|(i, q)| crate::chat::question_card(q, &format!("r{ix}-{i}"), c.btn, hub)))
         .when_some(share, |d, id| {
             let done = c.shared.contains(&id);

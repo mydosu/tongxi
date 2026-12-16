@@ -851,6 +851,7 @@ pub struct HudView {
     data_dir: PathBuf,
     remembered: Arc<Mutex<Option<HudBounds>>>,
     hwnd: isize,
+    focus_handle: FocusHandle,
     input: Entity<TextareaState>,
     scroll: ScrollHandle,
     model_open: bool,
@@ -922,6 +923,7 @@ impl HudView {
             data_dir,
             remembered,
             hwnd,
+            focus_handle: cx.focus_handle(),
             input,
             scroll: ScrollHandle::new(),
             model_open: false,
@@ -1322,6 +1324,9 @@ impl Render for HudView {
         let thumbs_opt = self.hub.upgrade().map(|h| h.read(cx).thumbs.clone());
 
         if conv_key != self.last_conv_key || rich_messages.len() != self.last_msg_count {
+            if conv_key != self.last_conv_key {
+                crate::text::sync_view_key(window, &conv_key, cx);
+            }
             self.last_conv_key = conv_key;
             self.last_msg_count = rich_messages.len();
             self.scroll.scroll_to_bottom();
@@ -1933,6 +1938,7 @@ impl Render for HudView {
 
         div()
             .id("hud-root")
+            .track_focus(&self.focus_handle)
             .relative()
             .size_full()
             .p(px(6.))
@@ -1940,12 +1946,22 @@ impl Render for HudView {
             .flex_col()
             .gap(px(6.))
             .font_family(SANS)
-            .on_key_down(cx.listener(move |this, ev: &KeyDownEvent, _, cx| {
+            .on_key_down(cx.listener(move |this, ev: &KeyDownEvent, window, cx| {
+                let mods = &ev.keystroke.modifiers;
+                if (mods.control || mods.platform) && !mods.alt && !mods.shift && ev.keystroke.key.eq_ignore_ascii_case("c") {
+                    if crate::text::copy_selection(window, cx) {
+                        cx.stop_propagation();
+                        return;
+                    }
+                }
                 if ev.keystroke.key.as_str().eq_ignore_ascii_case("escape") {
                     if this.model_open {
                         this.model_open = false;
                         cx.stop_propagation();
                         cx.notify();
+                    } else if crate::text::has_selection(window, cx) {
+                        crate::text::clear_selection(window, cx);
+                        cx.stop_propagation();
                     } else if snapshot.busy {
                         if let Some(hub) = hub_for_esc.upgrade() {
                             let _ = hub.update(cx, |hub, cx| hub.stop_from_hud(cx));
@@ -1981,6 +1997,7 @@ impl Render for HudView {
                 }
                 cx.notify();
             }))
+            .child(crate::text::SelectionLayer::new(self.focus_handle.clone()))
             .child(bar)
             .when_some(model_pop, |d, p| d.child(p))
             .when_some(body, |d, b| d.child(b))
