@@ -107,6 +107,8 @@ const DEFAULT_EFFORTS: [&str; 9] = [
     "none", "off", "minimal", "low", "medium", "high", "xhigh", "max", "ultra",
 ];
 
+const KEEP_SESSION_LABEL: &str = "沿用现有会话（没有就新建）";
+
 /// 绑定项目弹窗内「各成员的会话」单行草稿（G-019）。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BindingPickerRow {
@@ -115,6 +117,8 @@ pub struct BindingPickerRow {
     pub is_seat: bool,
     pub native_session_id: Option<String>,
     pub native_cwd: Option<String>,
+    /// 用户在下拉里选过；没选的行提交时不动，沿用群现有会话（换项目时主脑会话是带过来的）。
+    pub picked: bool,
 }
 
 /// 初始化或重排绑定项目弹窗的原生会话挑选行（保留同一成员已添的额外平行会话行）。
@@ -140,6 +144,7 @@ pub fn rebuild_binding_picker_rows(
             is_seat: false,
             native_session_id: prev.and_then(|r| r.native_session_id.clone()),
             native_cwd: prev.and_then(|r| r.native_cwd.clone()),
+            picked: prev.is_some_and(|r| r.picked),
         });
     }
     for m in members {
@@ -154,6 +159,7 @@ pub fn rebuild_binding_picker_rows(
             is_seat: false,
             native_session_id: prev.and_then(|r| r.native_session_id.clone()),
             native_cwd: prev.and_then(|r| r.native_cwd.clone()),
+            picked: prev.is_some_and(|r| r.picked),
         });
     }
 
@@ -208,6 +214,7 @@ pub fn insert_extra_seat_row(rows: &mut Vec<BindingPickerRow>, after_key: &str, 
             is_seat: true,
             native_session_id: None,
             native_cwd: None,
+            picked: false,
         },
     );
     true
@@ -1185,12 +1192,15 @@ impl Hub {
                                 } else {
                                     row.agent_id.clone()
                                 };
-                                bindings.push(BindingChoice {
-                                    agent_id,
-                                    target: "member".into(),
-                                    native_session_id: row.native_session_id.clone(),
-                                    native_cwd: row.native_cwd.clone(),
-                                });
+                                // 没选过的行不提交：提交空会话会把换项目带过来的主脑会话清掉。
+                                if row.picked {
+                                    bindings.push(BindingChoice {
+                                        agent_id,
+                                        target: "member".into(),
+                                        native_session_id: row.native_session_id.clone(),
+                                        native_cwd: row.native_cwd.clone(),
+                                    });
+                                }
                             }
 
                             this.update(cx, |_, cx| {
@@ -2440,7 +2450,10 @@ impl Hub {
                 let load_err = self.native_sessions.errors.get(&base).cloned();
 
                 let selected_id = row.native_session_id.clone().unwrap_or_default();
-                let selected_label = if selected_id.is_empty() {
+                let row_picked = row.picked;
+                let selected_label = if !row_picked {
+                    KEEP_SESSION_LABEL.to_string()
+                } else if selected_id.is_empty() {
                     "新建会话".to_string()
                 } else if let Some(s) = sessions.iter().find(|s| s.id == selected_id) {
                     format!(
@@ -2453,8 +2466,11 @@ impl Hub {
                     format!("当前绑定 · {}（列表里未找到）", short_session_id(&selected_id))
                 };
 
-                let mut menu_opts: Vec<(Option<String>, Option<String>, String)> =
-                    vec![(None, None, "新建会话".to_string())];
+                // (选过吗, 会话 id, 目录, 文字)：第一项「沿用」＝不动这一行。
+                let mut menu_opts: Vec<(bool, Option<String>, Option<String>, String)> = vec![
+                    (false, None, None, KEEP_SESSION_LABEL.to_string()),
+                    (true, None, None, "新建会话".to_string()),
+                ];
                 for s in &sessions {
                     let lbl = format!(
                         "{} · {} · {}",
@@ -2462,10 +2478,11 @@ impl Hub {
                         format_session_when(s.updated_at.as_deref()),
                         short_session_id(&s.id)
                     );
-                    menu_opts.push((Some(s.id.clone()), s.cwd.clone(), lbl));
+                    menu_opts.push((true, Some(s.id.clone()), s.cwd.clone(), lbl));
                 }
                 if !selected_id.is_empty() && !sessions.iter().any(|s| s.id == selected_id) {
                     menu_opts.push((
+                        true,
                         Some(selected_id.clone()),
                         row.native_cwd.clone(),
                         format!("当前绑定 · {}（列表里未找到）", short_session_id(&selected_id)),
@@ -2576,8 +2593,8 @@ impl Hub {
                     .flex()
                     .flex_col()
                     .gap(px(1.))
-                    .children(menu_opts.into_iter().enumerate().map(|(idx, (sid, scwd, lbl))| {
-                        let is_sel = sid.as_deref().unwrap_or("") == selected_id;
+                    .children(menu_opts.into_iter().enumerate().map(|(idx, (picked, sid, scwd, lbl))| {
+                        let is_sel = picked == row_picked && (!picked || sid.as_deref().unwrap_or("") == selected_id);
                         let rkey_p = rkey_pick.clone();
                         ui::dropdown_option(
                             SharedString::from(format!("bind-sess-opt-{rkey_p}-{idx}")),
@@ -2591,6 +2608,7 @@ impl Hub {
                                 if let Some(item) = m.picker_rows.iter_mut().find(|r| r.row_key == rkey_p) {
                                     item.native_session_id = sid.clone();
                                     item.native_cwd = scwd.clone();
+                                    item.picked = picked;
                                 }
                                 m.open_picker_dd = None;
                             }
@@ -2868,8 +2886,9 @@ impl Hub {
                                 .line_height(px(17.))
                                 .text_color(rgb(0x8a90a8))
                                 .child(format!(
-                                    "可以让成员（含{}）续接它们自己已有的原生会话；保持「新建会话」则由成员新开。点「＋」给同一成员再开一个平行的会话（模型可同可不同），{}会把它们当作不同成员派活。项目开始后也能在成员面板里切换。",
+                                    "可以让成员（含{}）续接它们自己已有的原生会话；保持「沿用现有会话」时，换项目会把{}会话一起带过来，成员在新项目里新开。点「＋」给同一成员再开一个平行的会话（模型可同可不同），{}会把它们当作不同成员派活。项目开始后也能在成员面板里切换。",
                                     ld(&leader, true, false),
+                                    ld(&leader, false, true),
                                     ld(&leader, false, true)
                                 )),
                         ),
@@ -3953,8 +3972,11 @@ mod tests {
         assert!(!insert_extra_seat_row(&mut rows, &codex_key, &mut seq));
         assert_eq!(rows.iter().filter(|r| r.is_seat && r.agent_id == "codex-win").count(), 3);
 
+        rows[1].picked = true;
         let rebuilt = rebuild_binding_picker_rows(&rows, &members, "codex-win", &mut seq);
         assert_eq!(rebuilt[0].agent_id, "codex-win-brain");
+        assert!(!rebuilt[0].picked, "新行默认沿用现有会话，提交时不动");
+        assert!(rebuilt.iter().find(|r| r.agent_id == "claude-win").unwrap().picked, "换主脑不丢已选");
         assert_eq!(rebuilt.iter().filter(|r| r.is_seat && r.agent_id == "codex-win").count(), 3);
     }
 

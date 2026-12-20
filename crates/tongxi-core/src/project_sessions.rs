@@ -568,4 +568,32 @@ mod tests {
         assert_eq!(names, ["Leader", "Claude 1号", "审稿"], "主脑排第一；两个会话就是两位成员");
         let _ = std::fs::remove_dir_all(base);
     }
+
+    #[test]
+    fn moving_a_group_to_another_project_keeps_its_brain_session() {
+        let (mut store, room, base) = room();
+        let seat = store.add_project_seat(&room, "codex-win", None).unwrap();
+        let brain = crate::project_brain::brain_seat(&store, &room).unwrap();
+        store.bind_member_session(&room, &brain, Some("brain-thread"), Some("D:/old")).unwrap();
+        store.bind_member_session(&room, "codex-win", Some("primary-thread"), Some("D:/old")).unwrap();
+        let before = store.ensure_project_agent_chats(&room).unwrap();
+        let next_root = base.join("next");
+        std::fs::create_dir_all(&next_root).unwrap();
+        let next = store.register_project("新项目", next_root.to_str().unwrap()).unwrap().id;
+        // 先解绑再绑（用户实际走的路）也要带上主脑会话。
+        store.bind_project(&room, None).unwrap();
+        store.bind_project(&room, Some(&next)).unwrap();
+        let after = store.ensure_project_agent_chats(&room).unwrap();
+        let id = |chats: &[crate::project_store::ProjectAgentChat], agent: &str| chats.iter().find(|c| c.agent_id == agent).unwrap().conversation_id.clone();
+        assert_eq!(id(&after, &brain), id(&before, &brain), "主脑沿用原会话");
+        assert_ne!(id(&after, "codex-win"), id(&before, "codex-win"), "成员在新项目新开");
+        assert!(after.iter().any(|c| c.agent_id == seat), "多开席位名单保留");
+        let of = |store: &mut Store, id: &str| store.project_session_bindings(&room).unwrap().into_iter().find(|b| b.agent_id == id).unwrap();
+        let carried = of(&mut store, &brain);
+        assert_eq!((carried.native_session_id.as_deref(), carried.native_cwd.as_deref()), (Some("brain-thread"), Some("D:/old")), "原生会话与目录不动");
+        assert_eq!(of(&mut store, "codex-win").native_session_id, None);
+        let title = store.conversation(&id(&after, &brain)).unwrap().title;
+        assert!(title.starts_with("新项目 · "), "标题跟着新项目：{title}");
+        let _ = std::fs::remove_dir_all(base);
+    }
 }

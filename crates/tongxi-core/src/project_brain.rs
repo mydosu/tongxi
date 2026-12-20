@@ -2750,19 +2750,22 @@ mod tests {
         };
         let (brain, member) = (chat(&store, "claude-win-brain"), chat(&store, "claude-win"));
         {
-            // 群换绑到另一个项目：派活名单和主脑会话都只认新项目那套，换回来又认回原来的。
+            // 群换绑到另一个项目：派活名单只认新项目那套，主脑会话跟着群走（用户定）；换回来认回原来的成员。
             let other_root = base.join("other");
             std::fs::create_dir_all(&other_root).unwrap();
             let other = store.register_project("换绑项目", other_root.to_str().unwrap()).unwrap().id;
             store.bind_project(&room, Some(&other)).unwrap();
             store.ensure_project_agent_chats(&room).unwrap();
             let rebound = chat(&store, "claude-win-brain");
-            assert_ne!(rebound, brain);
+            assert_eq!(rebound, brain);
+            assert_ne!(chat(&store, "claude-win"), member);
             let ctx = super::context(&store.connection, &rebound).unwrap();
             let seats = super::team(&store.connection, &ctx).unwrap();
             assert!(!seats.is_empty() && seats.iter().all(|(_, id)| *id != member), "不派到旧项目的会话");
             store.bind_project(&room, Some(&project)).unwrap();
+            store.ensure_project_agent_chats(&room).unwrap();
             assert_eq!(chat(&store, "claude-win-brain"), brain);
+            assert_eq!(chat(&store, "claude-win"), member);
         }
         let say =|store: &mut Store, chat: &str, content: &str, sender: &str| -> String {
             let id = Uuid::new_v4().to_string();

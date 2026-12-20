@@ -732,6 +732,20 @@ impl Store {
                 continue;
             }
             let title = format!("{} · {}", project.name, label);
+            // 群换了项目：主脑会话跟着群走（用户定）；原生会话与目录不动（续接要回原目录）。
+            // 成员不带：续接会回旧目录干活，在新项目里新开。
+            let carried: Option<String> = if !is_brain(&seat) { None } else { self.connection.query_row(
+                "SELECT conversation_id FROM project_agent_chats WHERE group_conversation_id=?1 AND agent_id=?2 ORDER BY created_at DESC LIMIT 1",
+                params![group_id, seat], |row| row.get(0),
+            ).optional().map_err(|_| "Agent 会话状态不可用")? };
+            if let Some(chat_id) = carried {
+                self.connection.execute(
+                    "UPDATE project_agent_chats SET project_id=?1 WHERE conversation_id=?2",
+                    params![project.id, chat_id],
+                ).map_err(|_| "Agent 项目会话迁移失败")?;
+                self.rename(&chat_id, &title)?;
+                continue;
+            }
             let chat = self.create(&title, "direct", &[agent.clone()])?;
             let tx = self
                 .connection

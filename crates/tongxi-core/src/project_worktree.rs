@@ -258,11 +258,17 @@ pub fn initialize_safe_repository(root: &Path) -> Result<()> {
     }
     drop(exclude_file);
 
-    for batch in files.chunks(128) {
-        let mut args = vec!["add".to_string(), "--".to_string()];
-        args.extend(batch.iter().cloned());
-        let refs = args.iter().map(String::as_str).collect::<Vec<_>>();
-        run(&exe, &root, &refs, GIT_TIMEOUT, || false)?;
+    // 32 条一批：路径上限 400 字节，ls-files 输出不会超过 OUTPUT_CAP。
+    for batch in files.chunks(32) {
+        // 点名 add 用户 .gitignore / info/exclude 已忽略的文件，git 会直接报错退出，先筛掉。
+        let mut query = vec!["ls-files", "-z", "--others", "--exclude-standard", "--"];
+        query.extend(batch.iter().map(String::as_str));
+        let listed = run(&exe, &root, &query, GIT_TIMEOUT, || false)?;
+        let mut args = vec!["add", "--"];
+        args.extend(listed.split('\0').filter(|path| !path.is_empty()));
+        if args.len() > 2 {
+            run(&exe, &root, &args, GIT_TIMEOUT, || false)?;
+        }
     }
     run(
         &exe,
@@ -824,6 +830,27 @@ mod tests {
         let worktree = add(&base, &base.join("worktrees"), "task", "hub/task").unwrap();
         assert!(worktree.join("src/main.rs").is_file());
         remove(&base, &worktree).unwrap();
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn baseline_skips_files_the_user_already_ignores() {
+        if git_exe().is_none() {
+            return;
+        }
+        let base = temp_base();
+        std::fs::create_dir_all(base.join("notes")).unwrap();
+        std::fs::write(base.join("notes/交接.md"), "private\n").unwrap();
+        std::fs::write(base.join("take.wav"), b"audio").unwrap();
+        std::fs::write(base.join(".gitignore"), "*.wav\n").unwrap();
+        std::fs::write(base.join("train.py"), "print(1)\n").unwrap();
+        git(&base, &["init", "-q"]).unwrap();
+        std::fs::write(base.join(".git/info/exclude"), "notes/\n").unwrap();
+
+        initialize_safe_repository(&base).unwrap();
+        let committed = git(&base, &["ls-tree", "-r", "--name-only", "HEAD"]).unwrap();
+        assert!(committed.lines().any(|path| path == "train.py"));
+        assert!(!committed.lines().any(|path| path == "take.wav" || path.starts_with("notes/")));
         let _ = std::fs::remove_dir_all(&base);
     }
 

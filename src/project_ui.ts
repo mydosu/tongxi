@@ -104,7 +104,8 @@ export async function bindingDialog(room: Conversation, current: Project | null,
           // 重试时复用上一次已经开出来的席位，不会重复开。
           const bindings = [], used = new Map<string, number>();
           for (const choice of picker.choices(true)) {
-            if (choice.target !== 'seat') { bindings.push(choice); continue; }
+            // 没选会话的成员行不提交：提交空会话会把换项目带过来的主脑会话清掉。
+            if (choice.target !== 'seat') { if (choice.nativeSessionId) bindings.push(choice); continue; }
             const pool = openedSeats.get(choice.agentId) || [], index = used.get(choice.agentId) || 0;
             used.set(choice.agentId, index + 1);
             const seat = pool[index] ?? await invoke<string>('add_project_seat', { conversationId: room.id, agentId: choice.agentId, label: null });

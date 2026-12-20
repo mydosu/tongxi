@@ -32,17 +32,19 @@ export function mountSessionPicker(container: HTMLElement, initial: Row[], host:
     if (!lists.has(base)) lists.set(base, invoke<NativeSession[]>('native_sessions', { agentId: base, conversationId: null }).then(list => { list.forEach(item => { if (item.cwd) cwd.set(`${base}|${item.id}`, item.cwd); }); return list; }).catch(error => { lists.delete(base); throw error; }));
     return lists.get(base)!;
   };
+  // 绑定项目弹窗里空选项＝这一行不动：换项目时主脑会话是带过来的，没有才新建。
+  const empty = `<option value="">${allowSeats ? '沿用现有会话（没有就新建）' : '＋ 新建会话（不绑定）'}</option>`;
   const tail = (row: Row) => allowSeats && row.target === 'member' && !isBrain(row.agent)
     ? '<button type="button" class="seat-plus" data-seat-plus title="同一成员再开一个平行的会话" aria-label="再开一个会话">＋</button>'
     : row.target === 'seat' ? '<button type="button" class="seat-plus" data-seat-drop title="去掉这个会话" aria-label="去掉这个会话">×</button>' : '';
-  const rowHtml = (row: Row) => `<div class="session-bind-row${row.busy ? ' busy' : ''}" data-bind-key="${escape(row.key!)}" data-bind-agent="${escape(row.agent)}" data-bind-target="${row.target}">${compact ? '' : `${host.avatar(row.agent)}<div class="session-bind-who"><strong>${escape(host.name(row.agent))}</strong><small>${roleText(row)}${row.busy ? ' · 正在执行，结束后可切换' : ''}</small></div>`}<div class="session-bind-choice"><select data-bind-session aria-label="${escape(host.name(row.agent))}${roleText(row)}的会话" ${row.busy ? 'disabled' : ''}><option value="">＋ 新建会话（不绑定）</option>${row.current ? `<option value="${escape(row.current)}" selected>当前绑定 · ${escape(short(row.current))}</option>` : ''}</select><small class="session-bind-note">正在读取已有会话…</small></div>${tail(row)}</div>`;
+  const rowHtml = (row: Row) => `<div class="session-bind-row${row.busy ? ' busy' : ''}" data-bind-key="${escape(row.key!)}" data-bind-agent="${escape(row.agent)}" data-bind-target="${row.target}">${compact ? '' : `${host.avatar(row.agent)}<div class="session-bind-who"><strong>${escape(host.name(row.agent))}</strong><small>${roleText(row)}${row.busy ? ' · 正在执行，结束后可切换' : ''}</small></div>`}<div class="session-bind-choice"><select data-bind-session aria-label="${escape(host.name(row.agent))}${roleText(row)}的会话" ${row.busy ? 'disabled' : ''}>${empty}${row.current ? `<option value="${escape(row.current)}" selected>当前绑定 · ${escape(short(row.current))}</option>` : ''}</select><small class="session-bind-note">正在读取已有会话…</small></div>${tail(row)}</div>`;
   const fill = async (element: HTMLElement) => {
     const row = rows.find(item => item.key === element.dataset.bindKey)!;
     const select = element.querySelector<HTMLSelectElement>('[data-bind-session]')!, note = element.querySelector<HTMLElement>('.session-bind-note')!;
     try {
       const sessions = await load(row.agent);
       if (!element.isConnected) return;
-      select.innerHTML = `<option value="">＋ 新建会话（不绑定）</option>${sessions.map(session => {
+      select.innerHTML = `${empty}${sessions.map(session => {
         const mine = session.id === row.current;
         const taken = !mine && !!session.occupied_by;
         const title = session.title?.trim().replace(/\s+/g, ' ') || '未命名会话';

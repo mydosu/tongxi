@@ -733,7 +733,8 @@ pub fn modal_shell(
                                 .child(icon("close", 16., rgb(0x666d8c))),
                         ),
                 )
-                .child(body),
+                // 内容比卡片（限高 90%）还高时在卡片里滚动，不再溢出到卡片外、底部按钮够不着。
+                .child(div().id("modal-body-scroll").min_h_0().overflow_y_scroll().child(body)),
         )
 }
 
