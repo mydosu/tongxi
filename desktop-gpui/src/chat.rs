@@ -481,7 +481,7 @@ pub fn composer_drag_root(root: Div, cx: &mut Context<Hub>) -> Div {
 ///   内层包 `ScrollBounce` 才能在 Capture 阶段覆盖 `ScrollOwner` 接管滚轮并阻止穿透到主会话（不溢出时不抢占）；
 /// - 内层 `content` 设 `flex_none()` 且不挂 `max_h`，确保长文本/多行输出完整排版并可滚到底；
 /// - 点击/拖滑条时把焦点转给本框，支持键盘上下翻页。
-fn scrollable_box(
+pub(crate) fn scrollable_box(
     id: impl Into<SharedString>,
     handle: &ScrollHandle,
     max_h: f32,

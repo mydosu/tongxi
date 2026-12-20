@@ -588,7 +588,7 @@ impl Hub {
         .into_any_element()
     }
 
-    fn job_plain_text_box(&mut self, scroll_key: &str, content: &str, mono: bool, mt_6: bool) -> Stateful<Div> {
+    fn job_plain_text_box(&mut self, scroll_key: &str, content: &str, mono: bool, mt_6: bool, cx: &mut App) -> Stateful<Div> {
         let body = if mono {
             Paragraph::mono(content.trim(), 12.0, 20.4, rgb(0x4a526e).into()).into_any_element()
         } else {
@@ -600,15 +600,15 @@ impl Hub {
             )
             .into_any_element()
         };
-        self.job_text_box(scroll_key, body, mt_6)
+        self.job_text_box(scroll_key, body, mt_6, cx)
     }
 
-    fn job_md_text_box(&mut self, scroll_key: &str, content: &str, seq: u64, mt_6: bool) -> Stateful<Div> {
+    fn job_md_text_box(&mut self, scroll_key: &str, content: &str, seq: u64, mt_6: bool, cx: &mut App) -> Stateful<Div> {
         let body = md::render(&md::parse(content.trim()), seq, 12.5, 21.25, rgb(0x4a526e).into()).into_any_element();
-        self.job_text_box(scroll_key, body, mt_6)
+        self.job_text_box(scroll_key, body, mt_6, cx)
     }
 
-    fn job_text_box(&mut self, scroll_key: &str, body: AnyElement, mt_6: bool) -> Stateful<Div> {
+    fn job_text_box(&mut self, scroll_key: &str, body: AnyElement, mt_6: bool, cx: &mut App) -> Stateful<Div> {
         let handle = self
             .brain_jobs
             .text_scrolls
@@ -616,26 +616,15 @@ impl Hub {
             .or_insert_with(ScrollHandle::new)
             .clone();
         // .brain-job-text（styles.css:578）：padding 11px 14px、圆角 10px、max-height 420px、超出在框内滚动。
-        // 外层管圆角 / 底色 / 裁边，滚动交给内层：v4 审图 9 里正文直接排到了框外面，只挂 max_h + overflow_y_scroll 不够稳。
-        div()
-            .id(SharedString::from(format!("brain-job-text-{scroll_key}")))
+        // 用聊天思考/工具块同一个 scrollable_box：同节点 max_h + overflow_y_scroll 会把正文压进框高、量不出溢出，
+        // 滚轮就落到外层页面（展开的任务全文滚不动）。
+        let outer = div()
             .when(mt_6, |d| d.mt(px(6.)))
             .flex_none()
             .rounded(px(10.))
-            .bg(rgba(0xf6f5fccc))
-            .max_h(px(TEXT_BOX_MAX_H))
-            .overflow_hidden()
-            .child(
-                div()
-                    .id(SharedString::from(format!("brain-job-text-scroll-{scroll_key}")))
-                    .flex_none()
-                    .max_h(px(TEXT_BOX_MAX_H))
-                    .overflow_y_scroll()
-                    .track_scroll(&handle)
-                    .px(px(14.))
-                    .py(px(11.))
-                    .child(body),
-            )
+            .bg(rgba(0xf6f5fccc));
+        let content = div().px(px(14.)).py(px(11.)).child(body);
+        crate::chat::scrollable_box(format!("brain-job-text-{scroll_key}"), &handle, TEXT_BOX_MAX_H, outer, content, cx)
     }
 
     pub fn armed_remove_button(
@@ -1180,10 +1169,10 @@ impl Hub {
         let detail_grp = SharedString::from(format!("w-grp-{}", w.id));
         let detail_boxes = detail_open.then(|| {
             let note_key = format!("watch:{}:note", w.id);
-            let note_box = self.job_plain_text_box(&note_key, &w.note, false, false);
+            let note_box = self.job_plain_text_box(&note_key, &w.note, false, false, cx);
             let cmd_box = w.check_cmd.as_ref().map(|cmd| {
                 let cmd_key = format!("watch:{}:cmd", w.id);
-                self.job_plain_text_box(&cmd_key, cmd, true, false)
+                self.job_plain_text_box(&cmd_key, cmd, true, false, cx)
             });
             self.motion.apply_fold_in(
                 &fold_key,
@@ -1281,9 +1270,9 @@ impl Hub {
             .into_any_element();
 
         let body = if open {
-            let note_box = self.job_plain_text_box(&format!("watch-done:{}:note", w.id), &w.note, false, false);
+            let note_box = self.job_plain_text_box(&format!("watch-done:{}:note", w.id), &w.note, false, false, cx);
             let cmd_box = w.check_cmd.as_ref().map(|cmd| {
-                self.job_plain_text_box(&format!("watch-done:{}:cmd", w.id), cmd, true, false)
+                self.job_plain_text_box(&format!("watch-done:{}:cmd", w.id), cmd, true, false, cx)
             });
             div()
                 .flex()
@@ -1375,9 +1364,9 @@ impl Hub {
         let key_click = key.clone();
         let req_grp = SharedString::from(format!("req-grp-{}", item.id));
         let detail_boxes = detail_open.then(|| {
-            let content_box = self.job_md_text_box(&format!("req:{}:content", item.id), &item.content, seq, false);
+            let content_box = self.job_md_text_box(&format!("req:{}:content", item.id), &item.content, seq, false, cx);
             let last_box = item.last.as_ref().map(|last| {
-                self.job_md_text_box(&format!("req:{}:last", item.id), last, seq.wrapping_add(1), false)
+                self.job_md_text_box(&format!("req:{}:last", item.id), last, seq.wrapping_add(1), false, cx)
             });
             self.motion.apply_fold_in(
                 &key,
@@ -1540,9 +1529,9 @@ impl Hub {
             .into_any_element();
 
         let body = if open {
-            let content_box = self.job_md_text_box(&format!("req-ended:{}:content", item.id), &item.content, seq, false);
+            let content_box = self.job_md_text_box(&format!("req-ended:{}:content", item.id), &item.content, seq, false, cx);
             let last_box = item.last.as_ref().map(|last| {
-                self.job_md_text_box(&format!("req-ended:{}:last", item.id), last, seq.wrapping_add(1), false)
+                self.job_md_text_box(&format!("req-ended:{}:last", item.id), last, seq.wrapping_add(1), false, cx)
             });
             div()
                 .flex()
@@ -1792,7 +1781,7 @@ impl Hub {
             .into_any_element();
 
         let body = if open {
-            self.job_md_text_box(&format!("doc:{}", doc.file), &text, seq, false).into_any_element()
+            self.job_md_text_box(&format!("doc:{}", doc.file), &text, seq, false, cx).into_any_element()
         } else {
             div().into_any_element()
         };
@@ -1932,7 +1921,7 @@ impl Hub {
         let key_click = task_key.clone();
         let task_grp = SharedString::from(format!("task-grp-{}", job.id));
         let full_task_box = (has_full && task_open).then(|| {
-            let box_el = self.job_plain_text_box(&format!("job-live:{}", job.id), &job.content, false, true);
+            let box_el = self.job_plain_text_box(&format!("job-live:{}", job.id), &job.content, false, true, cx);
             self.motion.apply_fold_in(&task_key, box_el)
         });
         let anchor = self.job_jump_anchor(&job.id);
@@ -2077,12 +2066,12 @@ impl Hub {
             let seat = job.seat.clone();
             let group_open = group.to_string();
             let timing = format!("{} 派发 · 用时 {}", when(job.created_at), span(job.created_at, end_at));
-            let content_box = self.job_plain_text_box(&format!("job-ended:{}:content", job.id), &job.content, false, false);
+            let content_box = self.job_plain_text_box(&format!("job-ended:{}:content", job.id), &job.content, false, false, cx);
             let result_box = job
                 .result
                 .as_ref()
                 .filter(|r| !r.is_empty())
-                .map(|res| self.job_md_text_box(&format!("job-ended:{}:result", job.id), res, seq, false));
+                .map(|res| self.job_md_text_box(&format!("job-ended:{}:result", job.id), res, seq, false, cx));
             div()
                 .flex()
                 .flex_col()

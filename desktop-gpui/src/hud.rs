@@ -10,7 +10,10 @@ use std::time::Duration;
 
 use futures::StreamExt;
 use gpui_kit::{
-    component::input::{InputEvent, Textarea, TextareaState},
+    component::{
+        input::{InputEvent, Textarea, TextareaState},
+        message_scroller::{MessageScroller, MessageScrollerState},
+    },
     prelude::FluentBuilder as _,
     *,
 };
@@ -853,13 +856,16 @@ pub struct HudView {
     hwnd: isize,
     focus_handle: FocusHandle,
     input: Entity<TextareaState>,
-    scroll: ScrollHandle,
+    /// 消息区用主窗口同款虚拟列表：只排版看得见的几条，长会话（上千条）每帧不再全量解析排版。
+    scroller: Entity<MessageScrollerState>,
     model_open: bool,
     /// 输入框聚焦（Tauri 的 `data-hud-typing`）：只有这时正文画布才铺深灰 scrim。
     focused: bool,
     expanded_thoughts: HashSet<usize>,
     last_conv_key: String,
     last_msg_count: usize,
+    /// 最后一条的（正文长、思考长、工具数）：流式增长时只重量这一行。
+    last_tail: (usize, usize, usize),
     last_placeholder: String,
     resize_drag: Option<ResizeDragState>,
     bar_drag: Option<BarDragState>,
@@ -925,13 +931,14 @@ impl HudView {
             hwnd,
             focus_handle: cx.focus_handle(),
             input,
-            scroll: ScrollHandle::new(),
+            scroller: cx.new(|cx| MessageScrollerState::new(0, cx)),
             model_open: false,
             focused: false,
             expanded_thoughts: HashSet::new(),
             last_conv_key: String::new(),
             last_placeholder: String::new(),
             last_msg_count: 0,
+            last_tail: (0, 0, 0),
             resize_drag: None,
             bar_drag: None,
             _subscriptions: subscriptions,
@@ -1009,7 +1016,7 @@ impl HudView {
                     next.height as i32,
                 );
                 *self.remembered.lock().unwrap_or_else(|e| e.into_inner()) = Some(next);
-                self.scroll.scroll_to_bottom();
+                self.scroller.update(cx, |s, cx| s.scroll_to_end(cx));
                 cx.notify();
             }
             return;
@@ -1054,7 +1061,7 @@ impl HudView {
         match result {
             Ok(()) => {
                 self.input.update(cx, |s, cx| s.set_value("", window, cx));
-                self.scroll.scroll_to_bottom();
+                self.scroller.update(cx, |s, cx| s.scroll_to_end(cx));
             }
             Err(err) => {
                 let _ = hub.update(cx, |hub, cx| hub.toast(err, true, cx));
@@ -1107,10 +1114,7 @@ impl HudView {
     }
 }
 
-fn collect_rich_view_data(
-    hub: &Hub,
-    fallback: &HudSnapshot,
-) -> (String, Vec<HudRichMessage>, Option<HudModelContext>) {
+fn collect_rich_view_data(hub: &Hub) -> (String, Vec<HudRichMessage>, Option<HudModelContext>) {
     if let Some(room) = &hub.room {
         let key = format!("room:{}", room.chat);
         let msgs = room
@@ -1248,19 +1252,84 @@ fn collect_rich_view_data(
         return (key, msgs, model_ctx);
     }
 
-    let msgs = fallback
-        .messages
-        .iter()
-        .map(|m| HudRichMessage {
-            own: m.own,
-            body: m.text.clone(),
-            thought: String::new(),
-            tool_count: 0,
-            last_tool: None,
-            attachments: Vec::new(),
+    (String::new(), Vec::new(), None)
+}
+
+/// HUD 消息区的一行（虚拟列表按需调用，只画看得见的几条）。
+fn hud_message_row(msg: &HudRichMessage, ix: usize, thought_open: bool, view: &WeakEntity<HudView>) -> AnyElement {
+    let view = view.clone();
+    let text_color: Hsla = if msg.own {
+        rgb(0xf0c04a).into()
+    } else {
+        white().into()
+    };
+    let blocks = md::parse(&msg.body);
+    div()
+        .when(ix > 0, |d| d.pt(px(12.)))
+        // Tauri 浮窗里的消息不加底、不加边框（`.bubble { background: transparent;
+        // border: none; padding: 0 9px }`），直接浮在桌面上。
+        .px(px(9.))
+        .flex()
+        .flex_col()
+        .gap(px(4.))
+        .when(!msg.thought.is_empty(), |d| {
+            d.child(
+                div()
+                    .id(("hud-thought", ix))
+                    .self_start()
+                    .px(px(7.))
+                    .py(px(2.))
+                    .rounded(px(6.))
+                    .bg(rgba(0xffffff1a))
+                    .text_size(px(11.))
+                    .text_color(rgb(0xc7cee0))
+                    .cursor_pointer()
+                    .on_click(move |_, _, cx| {
+                        let _ = view.update(cx, |this, cx| {
+                            if !this.expanded_thoughts.insert(ix) {
+                                this.expanded_thoughts.remove(&ix);
+                            }
+                            this.scroller.update(cx, |s, cx| {
+                                s.remeasure_items(ix..ix + 1, cx);
+                            });
+                            cx.notify();
+                        });
+                    })
+                    .child(if thought_open {
+                        format!("▾ 思考过程：{}", msg.thought)
+                    } else {
+                        "▸ 查看思考过程".into()
+                    }),
+            )
         })
-        .collect();
-    (String::new(), msgs, None)
+        .when(msg.tool_count > 0, |d| {
+            let label = match &msg.last_tool {
+                Some(last) => format!("工具调用 · {} 项（最近：{last}）", msg.tool_count),
+                None => format!("工具调用 · {} 项", msg.tool_count),
+            };
+            d.child(
+                div()
+                    .text_size(px(11.5))
+                    .text_color(rgb(0x9fb0cc))
+                    .child(label),
+            )
+        })
+        .child(md::render(&blocks, ix as u64 + 1, 14.5, 22.5, text_color))
+        .when(!msg.attachments.is_empty(), |d| {
+            d.child(div().flex().flex_wrap().gap(px(4.)).children(
+                msg.attachments.iter().map(|att| {
+                    div()
+                        .px(px(6.))
+                        .py(px(2.))
+                        .rounded(px(6.))
+                        .bg(rgba(0xffffff1f))
+                        .text_size(px(11.))
+                        .text_color(rgb(0xdbe0ee))
+                        .child(format!("📎 {} ({}KB)", att.name, att.kb))
+                }),
+            ))
+        })
+        .into_any_element()
 }
 
 /// HUD 模型浮层里的分组小标题（网页版弹窗的「模型」「思考强度」字段名）。
@@ -1319,18 +1388,36 @@ impl Render for HudView {
         let (conv_key, rich_messages, model_ctx) = self
             .hub
             .upgrade()
-            .map(|h| collect_rich_view_data(h.read(cx), &snapshot))
+            .map(|h| collect_rich_view_data(h.read(cx)))
             .unwrap_or_else(|| (String::new(), Vec::new(), None));
         let thumbs_opt = self.hub.upgrade().map(|h| h.read(cx).thumbs.clone());
 
-        if conv_key != self.last_conv_key || rich_messages.len() != self.last_msg_count {
-            if conv_key != self.last_conv_key {
-                crate::text::sync_view_key(window, &conv_key, cx);
-            }
+        let n = rich_messages.len();
+        let tail = rich_messages.last().map_or((0, 0, 0), |m| (m.body.len(), m.thought.len(), m.tool_count));
+        if conv_key != self.last_conv_key {
+            crate::text::sync_view_key(window, &conv_key, cx);
             self.last_conv_key = conv_key;
-            self.last_msg_count = rich_messages.len();
-            self.scroll.scroll_to_bottom();
+            self.scroller.update(cx, |s, cx| {
+                s.reset(n, cx);
+                s.scroll_to_end(cx);
+            });
+        } else if n != self.last_msg_count {
+            self.scroller.update(cx, |s, cx| {
+                let have = s.item_count();
+                if n > have {
+                    s.append(n - have, cx);
+                } else {
+                    s.reset(n, cx);
+                }
+                s.scroll_to_end(cx);
+            });
+        } else if tail != self.last_tail && n > 0 {
+            self.scroller.update(cx, |s, cx| {
+                s.remeasure_items(n - 1..n, cx);
+            });
         }
+        self.last_msg_count = n;
+        self.last_tail = tail;
         // 占位文案跟主窗口 composer 一致（归档 / 项目群 / 常态 / 成员会话），换会话或换项目时补上。
         if snapshot.placeholder != self.last_placeholder {
             self.last_placeholder = snapshot.placeholder.clone();
@@ -1809,14 +1896,15 @@ impl Render for HudView {
         };
         let show_body_box = show_scrim || !rich_messages.is_empty();
 
+        let rows = Rc::new(rich_messages);
+        let expanded = self.expanded_thoughts.clone();
+        let view = cx.weak_entity();
         let body = show_body_box.then(|| {
             div()
                 .id("hud-messages")
-                .track_scroll(&self.scroll)
                 .flex_1()
                 .min_h_0()
                 .w_full()
-                .overflow_y_scroll()
                 .rounded(px(12.))
                 .bg(scrim)
                 // `.messages` 自身 padding: 0；内边距落在每条消息（`.bubble` padding 0 9px、
@@ -1824,8 +1912,7 @@ impl Render for HudView {
                 .px(px(9.))
                 .flex()
                 .flex_col()
-                .gap(px(12.))
-                .when(rich_messages.is_empty() && show_scrim, |d| {
+                .when(rows.is_empty() && show_scrim, |d| {
                     d.child(
                         div()
                             .flex()
@@ -1846,74 +1933,21 @@ impl Render for HudView {
                             ),
                     )
                 })
-                .children(rich_messages.into_iter().enumerate().map(|(ix, msg)| {
-                    let text_color: Hsla = if msg.own {
-                        rgb(0xf0c04a).into()
-                    } else {
-                        white().into()
-                    };
-                    let thought_open = self.expanded_thoughts.contains(&ix);
-                    let blocks = md::parse(&msg.body);
-                    div()
-                        // Tauri 浮窗里的消息不加底、不加边框（`.bubble { background: transparent;
-                        // border: none; padding: 0 9px }`），直接浮在桌面上。
-                        .px(px(9.))
-                        .flex()
-                        .flex_col()
-                        .gap(px(4.))
-                        .when(!msg.thought.is_empty(), |d| {
-                            d.child(
-                                div()
-                                    .id(("hud-thought", ix))
-                                    .self_start()
-                                    .px(px(7.))
-                                    .py(px(2.))
-                                    .rounded(px(6.))
-                                    .bg(rgba(0xffffff1a))
-                                    .text_size(px(11.))
-                                    .text_color(rgb(0xc7cee0))
-                                    .cursor_pointer()
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        if !this.expanded_thoughts.insert(ix) {
-                                            this.expanded_thoughts.remove(&ix);
-                                        }
-                                        cx.notify();
-                                    }))
-                                    .child(if thought_open {
-                                        format!("▾ 思考过程：{}", msg.thought)
-                                    } else {
-                                        "▸ 查看思考过程".into()
-                                    }),
-                            )
+                .when(!rows.is_empty(), |d| {
+                    // Tauri HUD 的 `.messages` 没有滚动条和「回到最新」按钮。
+                    d.child(
+                        MessageScroller::new("hud-list", self.scroller.clone(), move |ix, _, _| {
+                            hud_message_row(&rows[ix], ix, expanded.contains(&ix), &view)
                         })
-                        .when(msg.tool_count > 0, |d| {
-                            let label = match &msg.last_tool {
-                                Some(last) => format!("工具调用 · {} 项（最近：{last}）", msg.tool_count),
-                                None => format!("工具调用 · {} 项", msg.tool_count),
-                            };
-                            d.child(
-                                div()
-                                    .text_size(px(11.5))
-                                    .text_color(rgb(0x9fb0cc))
-                                    .child(label),
-                            )
-                        })
-                        .child(md::render(&blocks, ix as u64 + 1, 14.5, 22.5, text_color))
-                        .when(!msg.attachments.is_empty(), |d| {
-                            d.child(div().flex().flex_wrap().gap(px(4.)).children(
-                                msg.attachments.iter().map(|att| {
-                                    div()
-                                        .px(px(6.))
-                                        .py(px(2.))
-                                        .rounded(px(6.))
-                                        .bg(rgba(0xffffff1f))
-                                        .text_size(px(11.))
-                                        .text_color(rgb(0xdbe0ee))
-                                        .child(format!("📎 {} ({}KB)", att.name, att.kb))
-                                }),
-                            ))
-                        })
-                }))
+                        .scrollbar(false)
+                        .jump_button(false)
+                        // 列表默认每行左右 12px、行间 32px、首尾 8px；HUD 原样只有消息自己的 9px 与行间 12px。
+                        .with_list_style(StyleRefinement::default().p_0())
+                        .with_row_style(StyleRefinement::default().pb_0())
+                        .flex_1()
+                        .min_h_0(),
+                    )
+                })
         });
 
         let resize_strip = |id: &'static str, dir: ResizeDir, cx: &mut Context<Self>| {
@@ -2012,14 +2046,6 @@ impl Render for HudView {
     }
 }
 
-#[derive(Clone, Debug, Default)]
-pub struct HudMessage {
-    pub author: String,
-    pub time: String,
-    pub text: String,
-    pub own: bool,
-}
-
 /// HUD 一帧要画的全部内容。浮窗里没有标题栏、没有会话切换（Tauri HUD 的 `.chat-header`
 /// 整条 `display: none`，切换会话在主窗口做并广播 `hud:select`），所以这里不带标题与切换目标。
 #[derive(Clone, Debug)]
@@ -2029,7 +2055,6 @@ pub struct HudSnapshot {
     pub busy: bool,
     pub attachment_room: Option<String>,
     pub pending_attachments: Vec<crate::attachments::StagedAttachment>,
-    pub messages: Vec<HudMessage>,
     /// 输入框占位文案：HUD 用的是主窗口同一颗 composer（src/main.ts:2070），跟着会话状态走。
     pub placeholder: String,
 }
@@ -2042,7 +2067,6 @@ impl Default for HudSnapshot {
             busy: false,
             attachment_room: None,
             pending_attachments: Vec::new(),
-            messages: Vec::new(),
             placeholder: "写下你的需求、问题，或今天的想法…".into(),
         }
     }

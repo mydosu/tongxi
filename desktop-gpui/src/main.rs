@@ -2107,20 +2107,6 @@ impl Hub {
             let connected = runtime.is_some_and(|r| r.connection == "connected");
             let busy = data::busy_in(runtime, &room.chat);
             let name = self.member_name(&room.agent);
-            // 放开 HUD 全量消息列表（不再硬截 12 条，G-012）。
-            let messages = room.entries
-                .iter()
-                .map(|e| hud::HudMessage {
-                    author: self.member_name(&e.author),
-                    time: data::hm(e.at).to_string(),
-                    text: if e.body.is_empty() && data::entry_busy(&e.status) {
-                        "正在等待原生输出…".into()
-                    } else {
-                        e.body.clone()
-                    },
-                    own: !e.agent && e.author == "user",
-                })
-                .collect();
             return hud::HudSnapshot {
                 status_line: if busy {
                     format!("{name} 正在回复…")
@@ -2133,13 +2119,12 @@ impl Hub {
                 busy,
                 attachment_room: Some(room.chat.clone()),
                 pending_attachments: self.staged_for(&room.chat).to_vec(),
-                messages,
                 // HUD 就是主窗口那颗 composer（src/project_agent_view.ts:9 的 placeholder）。
                 placeholder: format!("发消息给 {name}…"),
             };
         }
 
-        if let (Some(detail), Some(team)) = (&self.detail, &self.team) {
+        if let (Some(detail), Some(_)) = (&self.detail, &self.team) {
             let brain = detail.project_agent_chats.iter().find(|c| c.agent_id.ends_with("-brain"));
             let (connected, busy, brain_chat) = match brain {
                 Some(b) => {
@@ -2152,26 +2137,6 @@ impl Hub {
                 }
                 None => (false, false, None),
             };
-            // 放开 HUD 团队消息全量列表（G-012）。
-            let messages = team.items
-                .iter()
-                .map(|item| match item {
-                    team::Item::Relay { at, relay, .. } => {
-                        let (author, text) = match relay {
-                            team::Relay::Handoff { to, text } => (format!("{} → {to}", self.leader), text.clone()),
-                            team::Relay::Return { who, task, state, .. } => (who.clone(), format!("任务 {task} · {state}")),
-                            team::Relay::Note { text } => ("同席".into(), text.clone()),
-                        };
-                        hud::HudMessage { author, time: data::hm(*at).to_string(), text, own: false }
-                    }
-                    team::Item::Message { at, own, author, body, .. } => hud::HudMessage {
-                        author: author.clone(),
-                        time: data::hm(*at).to_string(),
-                        text: body.clone(),
-                        own: *own,
-                    },
-                })
-                .collect();
             return hud::HudSnapshot {
                 status_line: if busy {
                     format!("{} 正在处理…", self.leader)
@@ -2182,7 +2147,6 @@ impl Hub {
                 busy,
                 attachment_room: brain_chat.clone(),
                 pending_attachments: brain_chat.as_deref().map(|r| self.staged_for(r).to_vec()).unwrap_or_default(),
-                messages,
                 // 项目群 → main.ts:2070 的 detail.project 分支。
                 placeholder: "描述目标、讨论方案，或让项目组推进实现…".into(),
             };
@@ -2209,20 +2173,6 @@ impl Hub {
             } else {
                 chat.discussion.as_ref().is_some_and(|d| matches!(d.status.as_str(), "running" | "cancelling"))
             };
-            // 放开 HUD 私聊/群聊消息全量列表（G-012）。
-            let messages = chat.entries
-                .iter()
-                .map(|e| hud::HudMessage {
-                    author: self.member_name(&e.author),
-                    time: data::hm(e.at).to_string(),
-                    text: if e.body.is_empty() && data::entry_busy(&e.status) {
-                        "正在等待回复…".into()
-                    } else {
-                        e.body.clone()
-                    },
-                    own: !e.agent && e.author == "user",
-                })
-                .collect();
             return hud::HudSnapshot {
                 status_line: if busy {
                     "正在等待回复…".into()
@@ -2235,7 +2185,6 @@ impl Hub {
                 busy,
                 attachment_room: Some(chat.conversation.clone()),
                 pending_attachments: self.staged_for(&chat.conversation).to_vec(),
-                messages,
                 // main.ts:2070：归档 → 恢复提示，其余 → 常态提示。
                 placeholder: if detail.conversation.archived {
                     "恢复会话后，可以继续记录。".into()
@@ -2254,7 +2203,6 @@ impl Hub {
             busy: false,
             attachment_room: None,
             pending_attachments: Vec::new(),
-            messages: Vec::new(),
             placeholder: "写下你的需求、问题，或今天的想法…".into(),
         }
     }
