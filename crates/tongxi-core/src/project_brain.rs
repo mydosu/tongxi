@@ -795,6 +795,20 @@ fn update_plan(connection: &Connection, ctx: &Context, args: &Value) -> Result<V
     Ok(load_steps(connection, &ctx.room))
 }
 
+/// 回给主脑的计划：改动只回改到的几步；不带参数读时做完的步骤只列标题，结论用 ids 点名看。
+/// 计划会攒到上百步，每次都整份回传，一次就占主脑两三万 token。
+fn plan_reply(steps: &[PlanStep], args: &Value) -> Value {
+    let list = |key: &str| args[key].as_array().into_iter().flatten();
+    let named: Vec<i64> = list("ids").filter_map(Value::as_i64).chain(list("steps").filter_map(|item| item["id"].as_i64())).collect();
+    let reading = named.is_empty() && list("remove").next().is_none() && args["clear"].as_bool() != Some(true);
+    let shown: Vec<Value> = steps
+        .iter()
+        .filter(|step| reading || named.contains(&step.id))
+        .map(|step| if reading && step.status == "done" { json!({"id":step.id,"title":step.title,"status":step.status}) } else { json!(step) })
+        .collect();
+    json!({"steps":shown,"total":steps.len(),"open":steps.iter().filter(|step| step.status != "done").count()})
+}
+
 /// 派活挂在某一步上时，任务开头带上这一步和上游步骤的结论，成员不用再去翻。
 fn step_brief(steps: &[PlanStep], step: &PlanStep) -> String {
     let mut brief = format!("【所在步骤】#{} {}\n", step.id, step.title);
@@ -1379,7 +1393,7 @@ pub fn tool_specs() -> Vec<Value> {
     let definitions = [
         ("hub_team", "List the members you can delegate to (seat id, name, base agent, busy or idle, current model), the models each base agent can use with their effort levels, current subscription quota (shared by all projects), and other_projects: which base agents (members, not your seats) other projects' brains have working right now, sharing the same quota, and track_record: over the last 30 days, per base agent × model × effort × category, how many delegated jobs were done, failed, failed on quota, stopped, and the average minutes of done ones. Each member also has context (tokens in its current session after its last turn; 0 = fresh, null = unknown) and idle_minutes (since its last job came back). projects: the other project groups you can ask with hub_ask_project (accepts: accept / ask = its user approves first / deny); requests: open cross-project requests in (asked of this project) and out (this project asked). Check this before delegating.", json!({}), vec![]),
         ("hub_delegate", "Hand a task to a member. Returns immediately with a job id; the member works in its own session and its result arrives later as a new message to you. Write the task concretely: goal, where to change, what counts as done, what to hand back. model/effort are optional (default: the member session's current setting). worktree=true gives the member its own git worktree and branch from the current HEAD; use it for code changes, not for read-only, test or deploy work. category: a short label of the kind of work (e.g. 实现, 排查, 测试构建, 审查, 文档, 部署); keep using the same labels, track_record in hub_team is grouped by it. fresh=true starts the member in a new session (it forgets earlier jobs; write all the background it needs into task); default continues its current session. step: the hub_plan step this job does; the step turns doing with this member as owner, turns review when the job comes back, and the task gets the step and its upstream steps' notes prepended.", json!({"member":string,"task":string,"model":string,"effort":string,"worktree":{"type":"boolean"},"category":string,"fresh":{"type":"boolean"},"step":{"type":"integer"}}), vec!["member","task"]),
-        ("hub_plan", "The project plan the user sees as a flow chart on the delegation page: numbered steps with dependencies. steps upserts by id (only the fields given change): title (short), status (todo / doing / review / waiting / done), owner (member seat, 主脑, or 你: a waiting step owned by 你 shows as waiting on the user, e.g. hands-on testing only the user can do), depends (ids of steps that must finish first), note (one line: the conclusion and commit when done, or what it waits for when waiting). remove deletes steps by id; clear=true starts a new plan. Delegating or asking the user with step moves status by itself; you mark review steps done (or back to todo) after checking. Call with no arguments to read the plan. Returns the whole plan.", json!({"steps":{"type":"array","items":{"type":"object","properties":{"id":{"type":"integer"},"title":string,"status":{"type":"string","enum":STEP_STATES},"owner":string,"depends":{"type":"array","items":{"type":"integer"}},"note":string},"required":["id"],"additionalProperties":false}},"remove":{"type":"array","items":{"type":"integer"}},"clear":{"type":"boolean"}}), vec![]),
+        ("hub_plan", "The project plan the user sees as a flow chart on the delegation page: numbered steps with dependencies. steps upserts by id (only the fields given change): title (short), status (todo / doing / review / waiting / done), owner (member seat, 主脑, or 你: a waiting step owned by 你 shows as waiting on the user, e.g. hands-on testing only the user can do), depends (ids of steps that must finish first), note (one line: the conclusion and commit when done, or what it waits for when waiting). remove deletes steps by id; clear=true starts a new plan. Delegating or asking the user with step moves status by itself; you mark review steps done (or back to todo) after checking. Call with no arguments to read the plan: open steps in full, done steps as id and title only; ids returns those steps in full (e.g. the note of a done one). Changes return only the steps touched, plus total and open counts.", json!({"ids":{"type":"array","items":{"type":"integer"}},"steps":{"type":"array","items":{"type":"object","properties":{"id":{"type":"integer"},"title":string,"status":{"type":"string","enum":STEP_STATES},"owner":string,"depends":{"type":"array","items":{"type":"integer"}},"note":string},"required":["id"],"additionalProperties":false}},"remove":{"type":"array","items":{"type":"integer"}},"clear":{"type":"boolean"}}), vec![]),
         ("hub_member", "Look at one member: whether it is busy, its recent jobs and the tail of its last reply.", json!({"member":string}), vec!["member"]),
         ("hub_tell_member", "Interject into a member's reply that is in progress (to correct course or add information). Works for every member: those without native interjection are stopped and get this as a new message in the same session (cache stays warm); the task keeps going and is handed back when done. Use it while the member has your task open, even if its reply was cut off (for example by a Tongxi restart): it then gets this as a new message and carries on. For a member with no open task, use hub_delegate (same session, it remembers what it did).", json!({"member":string,"content":string}), vec!["member","content"]),
         ("hub_stop_member", "Stop a member's reply in progress and close its task (no hand-back follows). Returns once it has stopped, so you can hub_delegate a new task right away.", json!({"member":string}), vec!["member"]),
@@ -1680,7 +1694,7 @@ pub fn call(connection: &Connection, conversation_id: &str, name: &str, args: Va
                 Ok(json!({"seat":seat,"name":store.rename_project_seat(&ctx.room, &seat, args["name"].as_str().unwrap_or(""))?}))
             }
         }
-        "hub_plan" => Ok(json!({"steps":update_plan(connection, &ctx, &args)?})),
+        "hub_plan" => Ok(plan_reply(&update_plan(connection, &ctx, &args)?, &args)),
         "hub_broadcast" => {
             let content = text_arg(&args, "content", 4000)?;
             team_message(connection, &ctx.project, &ctx.room, Some(&ctx.seat), &content)?;
@@ -1772,19 +1786,25 @@ pub fn preamble(db: &Path, conversation_id: &str) -> Option<Option<String>> {
     let primed = format!("{native}:{digest}");
     let key = format!("brain_primed:{conversation_id}");
     let stored = metadata(&connection, &key);
-    // 原生会话还没建时记下的标记，属于随这条消息新建的那个会话。
-    if !native.is_empty() && (stored.as_deref() == Some(primed.as_str()) || stored == Some(format!(":{digest}"))) {
-        if stored.as_deref() != Some(primed.as_str()) {
-            let _ = connection.execute("UPDATE metadata SET value=?2 WHERE key=?1", params![key, primed]);
-        }
+    // 拼第一条消息时新会话号已经写进 sessions，所以看标记里记的是不是这条会话。
+    // 第一条还没等到回复就被打断的也算新会话：agent 可能整条没留下（Claude 实测）。
+    let fresh = stored.as_deref().and_then(|stored| stored.rsplit_once(':')).is_none_or(|(id, _)| id != native)
+        || connection
+            .query_row(
+                "SELECT COUNT(*)>0 AND SUM(r.status<>'interrupted' OR m.content<>'')=0 FROM runs r JOIN messages m ON m.id=r.assistant_message_id \
+                 WHERE r.conversation_id=?1 AND r.native_thread_id=?2",
+                params![conversation_id, native],
+                |row| row.get(0),
+            )
+            .unwrap_or(false);
+    if !fresh && stored.as_deref() == Some(primed.as_str()) {
         return Some(None);
     }
     connection
         .execute("INSERT INTO metadata(key,value) VALUES(?1,?2) ON CONFLICT(key) DO UPDATE SET value=?2", params![key, primed])
         .ok()?;
     // 新会话带上上一轮的交接；交接不算进说明的指纹，主脑改交接不会让说明重发。
-    let handoff = native
-        .is_empty()
+    let handoff = fresh
         .then(|| std::fs::read_to_string(handoff_path(&root)).ok())
         .flatten()
         .filter(|text| !text.trim().is_empty())
@@ -1795,7 +1815,7 @@ pub fn preamble(db: &Path, conversation_id: &str) -> Option<Option<String>> {
 
 {}", tail(text.trim(), RESULT_LIMIT)))
         .unwrap_or_default();
-    let cut = if native.is_empty() && metadata(&connection, &format!("brain_cut:{conversation_id}")).is_some() {
+    let cut = if fresh && metadata(&connection, &format!("brain_cut:{conversation_id}")).is_some() {
         "\n\n## 上一轮被打断\n上一轮意外中断（通常因额度耗尽），未能更新交接，上述交接文件可能并非最新状态。请先通过 hub_plan、hub_team 查看计划进度与在途任务，并结合项目群近期消息确认当前状态后继续执行；本轮结束后照常更新交接。"
     } else {
         ""
@@ -1866,6 +1886,10 @@ pub fn rollover(connection: &Connection, conversation_id: &str) {
     if cut {
         let _ = connection.execute("UPDATE sessions SET native_session_id=NULL WHERE conversation_id=?1 AND agent_id=?2", params![conversation_id, base_agent(&seat)]);
         let _ = connection.execute("INSERT OR REPLACE INTO metadata(key,value) VALUES(?1,'1')", [&cut_key]);
+        // 这份交接已经带进新会话了，没写新的就别再为它换一次。
+        if let Some(written) = written {
+            let _ = connection.execute("INSERT OR REPLACE INTO metadata(key,value) VALUES(?1,?2)", params![key, written.to_string()]);
+        }
         return;
     }
     let Some(written) = written else {
@@ -2862,10 +2886,10 @@ mod tests {
             store.connection.execute("UPDATE sessions SET native_session_id=?1 WHERE conversation_id=?2", params![id, chat]).unwrap();
         };
 
-        // 新会话的第一条带说明；会话建好后不再重带。
-        assert!(matches!(super::preamble(&db, &chat), Some(Some(_))));
+        // 和实际一样：先建原生会话、写进库，再拼第一条消息；之后不再重带。
         set_native(&store, "native-1");
-        assert_eq!(super::preamble(&db, &chat), Some(None), "随第一条消息建的会话已经带过说明");
+        assert!(matches!(super::preamble(&db, &chat), Some(Some(_))));
+        assert_eq!(super::preamble(&db, &chat), Some(None), "第一条已经带过说明");
 
         super::rollover(&store.connection, &chat);
         assert_eq!(native(&store).as_deref(), Some("native-1"), "没写交接就续旧会话");
@@ -2896,14 +2920,28 @@ mod tests {
         turn(&store, 120_000, 61 * 60 * 1000);
         super::rollover(&store.connection, &chat);
         assert_eq!(native(&store), None, "一轮做完写了交接、缓存凉了就换新会话");
+        set_native(&store, "native-2");
         let opening = super::preamble(&db, &chat).unwrap().expect("新会话带说明");
         assert!(opening.contains("B6 做到第二步"), "新会话带上交接");
         assert!(opening.ends_with("以下是用户的消息："));
 
-        set_native(&store, "native-2");
         super::rollover(&store.connection, &chat);
         assert_eq!(native(&store).as_deref(), Some("native-2"), "同一份交接只换一次");
         assert_eq!(super::preamble(&db, &chat), Some(None));
+
+        // 第一条还没等到回复就被打断，agent 没留下那条：下一条重新带说明和交接，回过话就不再带。
+        store.connection.execute("INSERT INTO messages(id,conversation_id,sender_id,content,status,created_at) VALUES('reply-cut',?1,'claude-win','','interrupted',1)", [&chat]).unwrap();
+        store
+            .connection
+            .execute("INSERT INTO runs(id,conversation_id,agent_id,user_message_id,assistant_message_id,status,native_thread_id) VALUES('run-cut',?1,'claude-win','ask-cut','reply-cut','interrupted','native-2')", [&chat])
+            .unwrap();
+        assert!(super::preamble(&db, &chat).unwrap().expect("重新带说明").contains("B6 做到第二步"));
+        store.connection.execute("UPDATE messages SET content='好' WHERE id='reply-cut'", []).unwrap();
+        assert_eq!(super::preamble(&db, &chat), Some(None));
+
+        // 同一条会话里只是说明变了：重带说明，不带交接。
+        store.connection.execute("INSERT INTO metadata(key,value) VALUES(?1,'可以推送')", [format!("project_grants:{room}")]).unwrap();
+        assert!(!super::preamble(&db, &chat).unwrap().expect("授权改了重带说明").contains("上一轮的交接"));
 
         std::thread::sleep(std::time::Duration::from_millis(20));
         std::fs::write(root.join(".tongxi/交接.md"), "B6 做完了").unwrap();
@@ -2922,7 +2960,11 @@ mod tests {
             .unwrap();
         super::rollover(&store.connection, &chat);
         assert_eq!(native(&store), None, "断流后缓存凉了不等交接就换");
+        set_native(&store, "native-4");
         assert!(super::preamble(&db, &chat).unwrap().unwrap().contains("上一轮被打断"));
+        turn(&store, 150_000, 2 * 60 * 60 * 1000);
+        super::rollover(&store.connection, &chat);
+        assert_eq!(native(&store).as_deref(), Some("native-4"), "断流时带过的交接没更新，缓存凉了也不再换");
         let _ = std::fs::remove_dir_all(base);
     }
 
@@ -3043,8 +3085,15 @@ mod tests {
         plan(serde_json::json!({"steps":[{"id":1,"title":"切回 DeepSeek","status":"done","note":"已切，提交 abc123"},{"id":2,"title":"重量 B6","depends":[1]},{"id":3,"title":"措辞","depends":[2]}]})).unwrap();
         assert!(plan(serde_json::json!({"steps":[{"id":1,"depends":[3]}]})).unwrap_err().contains("成环"));
         assert!(plan(serde_json::json!({"steps":[{"id":4,"title":"x","depends":[9]}]})).unwrap_err().contains("不存在"));
-        let steps = plan(serde_json::json!({"remove":[3]})).unwrap()["steps"].clone();
-        assert_eq!(steps.as_array().unwrap().len(), 2, "删掉的步骤不留，坏的改动不落库");
+        let removed = plan(serde_json::json!({"remove":[3]})).unwrap();
+        assert_eq!(removed, serde_json::json!({"steps":[],"total":2,"open":1}), "删掉的步骤不留，坏的改动不落库");
+        let changed = plan(serde_json::json!({"steps":[{"id":2,"note":"等机器"}]})).unwrap();
+        assert_eq!(changed["steps"].as_array().unwrap().len(), 1, "改动只回改到的那几步：{changed}");
+        assert_eq!(changed["steps"][0]["note"], "等机器");
+        let read = plan(serde_json::json!({})).unwrap();
+        assert_eq!(read["steps"][0], serde_json::json!({"id":1,"title":"切回 DeepSeek","status":"done"}), "做完的步骤只列标题");
+        assert_eq!(read["steps"][1]["note"], "等机器");
+        assert_eq!(plan(serde_json::json!({"ids":[1]})).unwrap()["steps"][0]["note"], "已切，提交 abc123", "点名能看做完步骤的结论");
 
         let planned = super::call(&store.connection, &brain, "hub_delegate", serde_json::json!({"member":"codex-win","task":"测重量","step":2})).unwrap();
         assert!(!planned["note"].as_str().unwrap().contains("没挂在计划上"));
