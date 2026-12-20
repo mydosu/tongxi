@@ -590,10 +590,21 @@ mod tests {
         assert!(after.iter().any(|c| c.agent_id == seat), "多开席位名单保留");
         let of = |store: &mut Store, id: &str| store.project_session_bindings(&room).unwrap().into_iter().find(|b| b.agent_id == id).unwrap();
         let carried = of(&mut store, &brain);
-        assert_eq!((carried.native_session_id.as_deref(), carried.native_cwd.as_deref()), (Some("brain-thread"), Some("D:/old")), "原生会话与目录不动");
+        assert_eq!((carried.native_session_id.as_deref(), carried.native_cwd.as_deref()), (Some("brain-thread"), Some(next_root.canonicalize().unwrap().to_str().unwrap())), "原生会话不变，目录搬到新项目");
         assert_eq!(of(&mut store, "codex-win").native_session_id, None);
         let title = store.conversation(&id(&after, &brain)).unwrap().title;
         assert!(title.starts_with("新项目 · "), "标题跟着新项目：{title}");
+
+        // 每轮开跑前也会对一次目录（v4.0.5 搬过来的还停在旧目录）；续接不认新目录的成员等换新会话再搬。
+        let chat = id(&after, &brain);
+        let root = carried.native_cwd.unwrap();
+        store.connection.execute_batch("PRAGMA foreign_keys=OFF").unwrap();
+        for (agent, native, expected) in [("claude-win", Some("s"), root.as_str()), ("dsh-win", Some("s"), "D:/old"), ("dsh-win", None, root.as_str())] {
+            store.connection.execute("UPDATE sessions SET agent_id=?1,native_session_id=?2,native_cwd='D:/old' WHERE conversation_id=?3", rusqlite::params![agent, native, chat]).unwrap();
+            store.connection.execute("UPDATE project_agent_chats SET agent_id=?1||'-brain' WHERE conversation_id=?2", rusqlite::params![agent, chat]).unwrap();
+            crate::project_brain::follow_project_root(&store.connection, &chat).unwrap();
+            assert_eq!(store.detail(&chat).unwrap().sessions[0].native_cwd.as_deref(), Some(expected), "{agent} {native:?}");
+        }
         let _ = std::fs::remove_dir_all(base);
     }
 }

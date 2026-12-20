@@ -1810,6 +1810,20 @@ fn handoff_path(root: &str) -> PathBuf {
     Path::new(root).join(".tongxi").join("交接.md")
 }
 
+/// 主脑固定在当前项目目录干活：群换了项目、接入了别处的会话，都跟到项目目录。
+/// DSH 换目录会拒绝续接，OpenCode、Antigravity 续上了也还在旧目录执行（实测），这三家等换新会话时再搬。
+pub fn follow_project_root(connection: &Connection, conversation_id: &str) -> Result<()> {
+    connection
+        .execute(
+            "UPDATE sessions SET native_cwd=p.root FROM project_agent_chats c JOIN projects p ON p.id=c.project_id \
+             WHERE sessions.conversation_id=?1 AND c.conversation_id=?1 AND c.agent_id=sessions.agent_id||'-'||?2 \
+             AND (sessions.native_session_id IS NULL OR sessions.agent_id IN ('claude-win','codex-win','hermes-win'))",
+            params![conversation_id, BRAIN_SLOT],
+        )
+        .map_err(|_| "主脑工作目录更新失败")?;
+    Ok(())
+}
+
 /// 主脑上一回合结束超过这么久，缓存就凉了，续旧会话得把整段重新写进缓存。
 const CACHE_LIFE_MS: i64 = 60 * 60 * 1000;
 /// 缓存热着也换的上下文大小：再长读起来费额度，模型也变迟钝。

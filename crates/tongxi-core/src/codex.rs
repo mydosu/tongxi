@@ -1047,7 +1047,7 @@ impl Runtime {
                 session.and_then(|session| session.native_cwd),
             )
         };
-        // 接入的原生会话回到它自己的工作目录；resume 时目录不对会被原生实现拒绝。
+        // 接入的原生会话回到它自己的工作目录；主脑的跟着项目走，可能和会话原来的目录不同。
         let cwd = match native_cwd.as_deref() {
             Some(native) => std::path::PathBuf::from(native),
             None => {
@@ -1144,7 +1144,8 @@ impl Runtime {
         let input = crate::attachments::prompt(&project_db, &conversation_id, content, true)?;
         let user_message = run_ref(&self.inner.lock().unwrap().runs, run_id)
             .map(|run| run.snapshot.record.user_message_id.clone());
-        let turn = client.rpc("turn/start", json!({"threadId":thread_id,"clientUserMessageId":user_message,"input":input,"model":model,"effort":effort,"summary":"auto","approvalPolicy":"never","sandboxPolicy":sandbox_policy}))?;
+        // 已载入的会话 resume 时不认新目录，每轮都带上 cwd。
+        let turn = client.rpc("turn/start", json!({"threadId":thread_id,"clientUserMessageId":user_message,"input":input,"cwd":cwd,"model":model,"effort":effort,"summary":"auto","approvalPolicy":"never","sandboxPolicy":sandbox_policy}))?;
         let turn_id = turn["turn"]["id"]
             .as_str()
             .ok_or("Codex 未返回运行 ID")?

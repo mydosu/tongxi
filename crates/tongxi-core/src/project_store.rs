@@ -732,7 +732,7 @@ impl Store {
                 continue;
             }
             let title = format!("{} · {}", project.name, label);
-            // 群换了项目：主脑会话跟着群走（用户定）；原生会话与目录不动（续接要回原目录）。
+            // 群换了项目：主脑会话跟着群走，工作目录也搬到新项目（用户定）。
             // 成员不带：续接会回旧目录干活，在新项目里新开。
             let carried: Option<String> = if !is_brain(&seat) { None } else { self.connection.query_row(
                 "SELECT conversation_id FROM project_agent_chats WHERE group_conversation_id=?1 AND agent_id=?2 ORDER BY created_at DESC LIMIT 1",
@@ -743,6 +743,7 @@ impl Store {
                     "UPDATE project_agent_chats SET project_id=?1 WHERE conversation_id=?2",
                     params![project.id, chat_id],
                 ).map_err(|_| "Agent 项目会话迁移失败")?;
+                crate::project_brain::follow_project_root(&self.connection, &chat_id)?;
                 self.rename(&chat_id, &title)?;
                 continue;
             }
