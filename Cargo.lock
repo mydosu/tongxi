@@ -703,7 +703,7 @@ dependencies = [
 
 [[package]]
 name = "tongxi-core"
-version = "4.0.5"
+version = "4.0.6"
 dependencies = [
  "base64",
  "flate2",

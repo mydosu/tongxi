@@ -4156,7 +4156,7 @@ checksum = "02b614978e47ce529faee66579f2b2fe19c94aa96d910a6a9a8043b2b02d8175"
 
 [[package]]
 name = "local-agent-hub"
-version = "4.0.5"
+version = "4.0.6"
 dependencies = [
  "base64 0.22.1",
  "chrono",
@@ -7273,7 +7273,7 @@ checksum = "009dbb7700f11c55ef83aebbe4c0e9cf1f1ac0844bd8d6f00dc38f302026e13a"
 
 [[package]]
 name = "tongxi-core"
-version = "4.0.5"
+version = "4.0.6"
 dependencies = [
  "base64 0.22.1",
  "flate2",
