@@ -111,7 +111,7 @@ export interface ServiceUpdateStatus {
 /// 桌面网关（crates/tongxi-core/src/remote_gateway.rs）：手机靠它打开同一份前端。
 export interface RemoteGatewayStatus {
   enabled: boolean; running: boolean;
-  /// 绑定地址 `100.x.y.z:47680`，不含令牌，可以铺在页面上。
+  /// 绑定地址 `100.x.y.z:17680`，不含令牌，可以铺在页面上。
   address: string | null;
   /// 带令牌的完整地址，只在运行时给；只进剪贴板，不写进页面。
   url: string | null;

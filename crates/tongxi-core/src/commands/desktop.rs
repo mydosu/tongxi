@@ -176,6 +176,13 @@ pub const ENTRIES: &[CommandEntry] = &[
         handler: dispatch_set_remote_gateway,
     },
     CommandEntry {
+        name: "set_remote_gateway_port",
+        access: Access::DesktopOnly,
+        exec: ExecMode::Fast,
+        max_body: MAX_BODY,
+        handler: dispatch_set_remote_gateway_port,
+    },
+    CommandEntry {
         name: "reset_remote_gateway_token",
         access: Access::DesktopOnly,
         exec: ExecMode::Fast,
@@ -616,6 +623,19 @@ fn dispatch_set_remote_gateway(core: &Core, args: Value) -> Result<Value, Dispat
     to_json(set_remote_gateway(core, a.enabled))
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SetRemoteGatewayPortArgs {
+    /// null 是自动。
+    port: Option<u16>,
+}
+
+fn dispatch_set_remote_gateway_port(core: &Core, args: Value) -> Result<Value, DispatchError> {
+    let a: SetRemoteGatewayPortArgs = parse_args(args)?;
+    let gateway = core.gateway.get().ok_or_else(|| DispatchError::Failed("远程网关尚未初始化".into()))?;
+    to_json(gateway.set_port(a.port))
+}
+
 pub fn reset_remote_gateway_token(
     core: &Core,
 ) -> Result<crate::remote_gateway::GatewayStatus, String> {
@@ -650,7 +670,7 @@ mod tests {
             };
             assert_eq!(entry.max_body, expected_limit, "{}", entry.name);
         }
-        assert_eq!(ENTRIES.len(), 24);
+        assert_eq!(ENTRIES.len(), 25);
         assert_eq!(
             meta("add_background").unwrap().max_body,
             MAX_LARGE_BODY
@@ -674,7 +694,7 @@ mod tests {
                 .iter()
                 .filter(|entry| entry.access == Access::DesktopOnly)
                 .count(),
-            6
+            7
         );
         assert_eq!(
             ENTRIES
@@ -771,6 +791,11 @@ mod tests {
         )
         .unwrap();
         assert_eq!(toggled["enabled"], false);
+
+        let set_port = |port: Value| dispatch(&core, Caller::Desktop, "set_remote_gateway_port", json!({ "port": port }));
+        assert_eq!(set_port(json!(23456)).unwrap()["port"], 23456);
+        assert!(set_port(json!(0)).is_err());
+        assert_eq!(set_port(Value::Null).unwrap()["port"], Value::Null);
 
         let reset = dispatch(
             &core,

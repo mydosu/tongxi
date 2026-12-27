@@ -526,6 +526,7 @@ pub struct RemoteGatewayStatus {
     pub address: Option<String>,
     pub url: Option<String>,
     pub error: Option<String>,
+    pub port: Option<u16>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]

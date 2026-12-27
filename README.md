@@ -220,7 +220,7 @@ When a CLI or runtime is not installed in default paths, or to override default 
 | `AGENT_HUB_ANTIGRAVITY` | Absolute path to the Antigravity CLI executable (`agy.exe`). |
 | `AGENT_HUB_OPENVIKING_PYTHON` | Path to the Python interpreter used by the OpenViking memory system. |
 | `AGENT_HUB_GIT_EXE` | Absolute path to `git.exe` (found on PATH by default). |
-| `AGENT_HUB_GATEWAY_PORT` | Port for phone access (default `47680`). |
+| `AGENT_HUB_GATEWAY_PORT` | Port for phone access; overrides the port set in the app (by default a free port is picked automatically, starting at `17680`). |
 
 </details>
 

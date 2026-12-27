@@ -22,16 +22,66 @@ use std::thread::JoinHandle;
 use std::time::Duration;
 use tiny_http::{Header, Method, Request, Response, Server};
 
-const PORT: u16 = 47680;
+/// 自动选端口从这里往上找。要低于 WSL mirrored 网络的预留段：它默认整段占走 44620–48715，被占时再往下让（见过 37795）。
+const PORT: u16 = 17680;
+const AUTO_PORTS: u16 = 200;
+/// 4.0.7 及以前的端口，落在上面那段里，WSL 先启动就绑不上；能绑就顺带听着，已配对的手机不用重配。
+const LEGACY_PORT: u16 = 47680;
 const ENABLED_KEY: &str = "remote_gateway_enabled";
 const TOKEN_KEY: &str = "remote_gateway_token";
-/// 端口默认固定；测试版要和正在跑的正式版并存时，用 AGENT_HUB_GATEWAY_PORT 换一个。
-fn gateway_port() -> u16 {
-    std::env::var("AGENT_HUB_GATEWAY_PORT")
-        .ok()
-        .and_then(|port| port.parse().ok())
-        .unwrap_or(PORT)
+/// 用户手动填的端口，空着就是自动。
+const PORT_KEY: &str = "remote_gateway_port";
+/// 自动选中的端口，选中后一直用它。
+const AUTO_PORT_KEY: &str = "remote_gateway_auto_port";
+const RETRY_EVERY: Duration = Duration::from_secs(5);
+
+/// 测试版要和正在跑的正式版并存时，用 AGENT_HUB_GATEWAY_PORT 指定端口，盖过界面上填的。
+fn env_port() -> Option<u16> {
+    std::env::var("AGENT_HUB_GATEWAY_PORT").ok()?.parse().ok()
 }
+
+fn meta_port(store: &Mutex<Store>, key: &str) -> Option<u16> {
+    meta_get(store, key)?.parse().ok()
+}
+
+/// 依次试，绑上第一个可用的；全不行就报第一个的原因。
+fn bind_first(ip: Ipv4Addr, ports: impl IntoIterator<Item = u16>) -> Result<TcpListener, String> {
+    let mut failure = None;
+    for port in ports {
+        match TcpListener::bind((ip, port)) {
+            Ok(listener) => return Ok(listener),
+            Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => {
+                failure.get_or_insert(format!(
+                    "端口 {port} 被别的程序占用，正在自动重试；一直不行就换个端口，或留空点「保存」重新找一个"
+                ));
+            }
+            Err(e) => {
+                failure.get_or_insert(format!("绑定 {ip}:{port} 失败：{e}"));
+            }
+        }
+    }
+    Err(failure.unwrap_or_default())
+}
+
+/// 手机里存的链接要长期有效：自动只在第一次找端口，选中后就固定用它，被占也只重试、不悄悄换。
+fn open_listeners(store: &Mutex<Store>, ip: Ipv4Addr) -> Result<Vec<TcpListener>, String> {
+    if let Some(port) = env_port().or_else(|| meta_port(store, PORT_KEY)) {
+        return Ok(vec![bind_first(ip, [port])?]);
+    }
+    let listener = match meta_port(store, AUTO_PORT_KEY) {
+        Some(port) => bind_first(ip, [port])?,
+        None => {
+            let listener = bind_first(ip, PORT..PORT + AUTO_PORTS)?;
+            let port = listener.local_addr().map_err(|e| e.to_string())?.port();
+            meta_set(store, AUTO_PORT_KEY, &port.to_string())?;
+            listener
+        }
+    };
+    Ok(std::iter::once(listener)
+        .chain(TcpListener::bind((ip, LEGACY_PORT)).ok())
+        .collect())
+}
+
 const MAX_EVENT_CLIENTS: usize = 16;
 const PING_EVERY: Duration = Duration::from_secs(15);
 
@@ -55,7 +105,7 @@ const EVENTS: &[&str] = &[
 struct Running {
     stop: Option<Arc<AtomicBool>>,
     thread: Option<JoinHandle<()>>,
-    front: Option<JoinHandle<()>>,
+    front: Vec<JoinHandle<()>>,
     address: Option<SocketAddr>,
     error: Option<String>,
 }
@@ -216,18 +266,22 @@ struct GatewayInner {
     shutdown: Arc<AtomicBool>,
     sse_thread: Mutex<Option<JoinHandle<()>>>,
     running: Mutex<Running>,
+    /// 开关与自动重试互斥，免得刚关掉又被重试拉起来。
+    switch: Mutex<()>,
 }
 
 #[derive(Serialize)]
 pub struct GatewayStatus {
     pub enabled: bool,
     pub running: bool,
-    /// 绑定地址 `100.x.y.z:47680`。
+    /// 绑定地址 `100.x.y.z:17680`。
     pub address: Option<String>,
     /// 带 token 的完整访问地址；只在服务运行时给。
     pub url: Option<String>,
     /// 启用了却没跑起来的原因。
     pub error: Option<String>,
+    /// 用户手动填的端口；None 是自动。
+    pub port: Option<u16>,
 }
 
 /// 100.64.0.0/10（Tailscale 的 CGNAT 段）。
@@ -527,9 +581,9 @@ impl Gateway {
                 stop.store(true, Ordering::SeqCst);
             }
             running.address = None;
-            (running.front.take(), running.thread.take())
+            (std::mem::take(&mut running.front), running.thread.take())
         };
-        for handle in [front, thread].into_iter().flatten() {
+        for handle in front.into_iter().chain(thread) {
             let _ = handle.join();
         }
         if self.0.shutdown.load(Ordering::SeqCst) {
@@ -545,20 +599,20 @@ impl Gateway {
     fn start(&self) {
         self.stop();
         let result = tailscale_ip().and_then(|ip| {
-            let address = SocketAddr::from((ip, gateway_port()));
-            let listener =
-                TcpListener::bind(address).map_err(|e| format!("绑定 {address} 失败：{e}"))?;
+            let core = self.0.core.upgrade().ok_or("后端已关闭")?;
+            let listeners = open_listeners(&core.store, ip)?;
+            let address = listeners[0].local_addr().map_err(|e| e.to_string())?;
             let server =
                 Server::http("127.0.0.1:0").map_err(|e| format!("起内部服务失败：{e}"))?;
             let backend = server.server_addr().to_ip().ok_or("内部服务地址无效")?;
-            Ok((address, listener, server, backend))
+            Ok((address, listeners, server, backend))
         });
         let Ok(mut running) = self.0.running.lock() else {
             return;
         };
         match result {
             Err(reason) => running.error = Some(reason),
-            Ok((address, listener, server, backend)) => {
+            Ok((address, listeners, server, backend)) => {
                 let stop = Arc::new(AtomicBool::new(false));
                 let (flag, core, assets, token, events) = (
                     stop.clone(),
@@ -567,7 +621,10 @@ impl Gateway {
                     self.0.token.clone(),
                     self.0.events.clone(),
                 );
-                running.front = Some(serve_front(listener, backend, stop.clone(), events.clone()));
+                running.front = listeners
+                    .into_iter()
+                    .map(|listener| serve_front(listener, backend, stop.clone(), events.clone()))
+                    .collect();
                 running.thread = Some(std::thread::spawn(move || {
                     while !flag.load(Ordering::SeqCst) {
                         match server.recv_timeout(Duration::from_millis(300)) {
@@ -598,23 +655,32 @@ impl Gateway {
         let running = self.0.running.lock().ok();
         let address = running.as_ref().and_then(|r| r.address);
         let token = self.0.token.lock().map(|t| t.clone()).unwrap_or_default();
-        let enabled = self
-            .0
-            .core
-            .upgrade()
-            .and_then(|core| meta_get(&core.store, ENABLED_KEY))
-            .as_deref()
-            == Some("1");
+        let core = self.0.core.upgrade();
+        let enabled = core.as_ref().and_then(|core| meta_get(&core.store, ENABLED_KEY)).as_deref() == Some("1");
+        let port = core.and_then(|core| meta_port(&core.store, PORT_KEY));
         GatewayStatus {
             enabled,
             running: address.is_some(),
             address: address.map(|a| a.to_string()),
             url: address.map(|a| format!("http://{a}/?token={token}")),
             error: running.and_then(|r| r.error.clone()),
+            port,
+        }
+    }
+
+    /// 开着却没跑起来（多半是同席比 Tailscale 先启动）就再试一次。
+    fn retry(&self) {
+        let Ok(_switch) = self.0.switch.lock() else {
+            return;
+        };
+        let status = self.status();
+        if status.enabled && !status.running && !self.0.shutdown.load(Ordering::SeqCst) {
+            self.start();
         }
     }
 
     pub fn set_enabled(&self, enabled: bool) -> Result<GatewayStatus, String> {
+        let _switch = self.0.switch.lock().map_err(|_| "远程网关暂不可用")?;
         let core = self.0.core.upgrade().ok_or("后端已关闭")?;
         meta_set(&core.store, ENABLED_KEY, if enabled { "1" } else { "0" })?;
         if enabled {
@@ -624,6 +690,25 @@ impl Gateway {
             if let Ok(mut running) = self.0.running.lock() {
                 running.error = None;
             }
+        }
+        Ok(self.status())
+    }
+
+    /// 换端口：None 是自动。设置没变又跑得好好的就不动，免得误点保存把手机里的链接弄失效。
+    pub fn set_port(&self, port: Option<u16>) -> Result<GatewayStatus, String> {
+        if port == Some(0) {
+            return Err("端口要在 1–65535 之间".into());
+        }
+        let _switch = self.0.switch.lock().map_err(|_| "远程网关暂不可用")?;
+        let before = self.status();
+        if before.running && before.port == port {
+            return Ok(before);
+        }
+        let core = self.0.core.upgrade().ok_or("后端已关闭")?;
+        meta_set(&core.store, PORT_KEY, &port.map(|port| port.to_string()).unwrap_or_default())?;
+        meta_set(&core.store, AUTO_PORT_KEY, "")?;
+        if before.enabled {
+            self.start();
         }
         Ok(self.status())
     }
@@ -674,6 +759,7 @@ pub fn init(core: &Arc<Core>, assets: Arc<dyn AssetProvider>) -> Result<Gateway,
         shutdown,
         sse_thread: Mutex::new(Some(sse_thread)),
         running: Mutex::new(Running::default()),
+        switch: Mutex::new(()),
     }));
     core.gateway
         .set(gateway.clone())
@@ -681,6 +767,14 @@ pub fn init(core: &Arc<Core>, assets: Arc<dyn AssetProvider>) -> Result<Gateway,
     if meta_get(&core.store, ENABLED_KEY).as_deref() == Some("1") {
         gateway.start();
     }
+    let inner = Arc::downgrade(&gateway.0);
+    std::thread::spawn(move || loop {
+        std::thread::sleep(RETRY_EVERY);
+        let Some(inner) = inner.upgrade() else {
+            break;
+        };
+        Gateway(inner).retry();
+    });
     Ok(gateway)
 }
 
@@ -712,7 +806,7 @@ mod tests {
         assert!(!bearer_ok(None, "abc123"));
     }
 
-    /// 手机要能做桌面上的全部事：读写命令由单一命令表统一放行，只有桌面专属的 14 条与未知命令被拒绝。
+    /// 手机要能做桌面上的全部事：读写命令由单一命令表统一放行，只有桌面专属的 15 条与未知命令被拒绝。
     #[test]
     fn whitelist_opens_desktop_commands_and_rejects_only_desktop_only_ones() {
         for command in [
@@ -812,6 +906,7 @@ mod tests {
             "export_diagnostics",
             "remote_gateway_status",
             "set_remote_gateway",
+            "set_remote_gateway_port",
             "reset_remote_gateway_token",
             "set_agent_default_model",
         ] {
@@ -828,7 +923,7 @@ mod tests {
         assert_eq!(meta("set_own_avatar").unwrap().max_body, MAX_BODY);
     }
 
-    /// 单一命令表全表一致性：133 条无重名（33 Read + 86 Write + 14 DesktopOnly），全部 DesktopOnly 经 RemoteGateway 必返回 Forbidden。
+    /// 单一命令表全表一致性：134 条无重名（33 Read + 86 Write + 15 DesktopOnly），全部 DesktopOnly 经 RemoteGateway 必返回 Forbidden。
     #[test]
     fn single_command_table_matches_gateway_policy_and_forbids_all_desktop_only() {
         let dir = temp_dir("policy");
@@ -851,10 +946,10 @@ mod tests {
                 }
             }
         }
-        assert_eq!(seen.len(), 133);
+        assert_eq!(seen.len(), 134);
         assert_eq!(read, 33);
         assert_eq!(write, 86);
-        assert_eq!(desktop_only, 14);
+        assert_eq!(desktop_only, 15);
         assert_eq!(
             crate::commands::dispatch(&core, Caller::RemoteGateway, "unknown_cmd", Value::Null),
             Err(DispatchError::Unknown)
@@ -928,6 +1023,35 @@ mod tests {
         ] {
             assert!(parse_tailscale_ip(bad).is_err(), "{bad} 应被拒绝");
         }
+    }
+
+    /// 自动：第一次跳过被占的端口，选中后固定不变；手动：只用填的那个。
+    #[test]
+    fn auto_port_is_picked_once_and_then_stays() {
+        let dir = temp_dir("ports");
+        let core = Core::boot(dir.clone(), EventBus::new(), Arc::new(NoopShell)).unwrap();
+        let ip = Ipv4Addr::LOCALHOST;
+        let port_of = |listeners: &[TcpListener]| listeners[0].local_addr().unwrap().port();
+
+        let taken = bind_first(ip, PORT..PORT + AUTO_PORTS).unwrap();
+        let taken_port = taken.local_addr().unwrap().port();
+        let picked = open_listeners(&core.store, ip).unwrap();
+        let port = port_of(&picked);
+        assert!(port > taken_port);
+        assert_eq!(meta_port(&core.store, AUTO_PORT_KEY), Some(port));
+        drop((picked, taken));
+        assert_eq!(port_of(&open_listeners(&core.store, ip).unwrap()), port, "前面的端口空出来也不换");
+
+        let blocker = TcpListener::bind((ip, port)).unwrap();
+        assert!(open_listeners(&core.store, ip).unwrap_err().contains(&port.to_string()));
+        assert_eq!(meta_port(&core.store, AUTO_PORT_KEY), Some(port), "被占也不换");
+        meta_set(&core.store, PORT_KEY, &taken_port.to_string()).unwrap();
+        assert_eq!(port_of(&open_listeners(&core.store, ip).unwrap()), taken_port);
+        drop(blocker);
+
+        core.shutdown();
+        core.courier.join_threads();
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

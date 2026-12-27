@@ -218,7 +218,7 @@ Leader 在项目协作中通过一组专属 MCP 工具调度整个团队：
 | `AGENT_HUB_ANTIGRAVITY` | 手动指定 Antigravity CLI（`agy.exe`）的绝对路径。 |
 | `AGENT_HUB_OPENVIKING_PYTHON` | 手动指定 OpenViking 记忆系统所用的 Python 解释器路径。 |
 | `AGENT_HUB_GIT_EXE` | 手动指定 `git.exe` 的绝对路径（默认从 PATH 里找）。 |
-| `AGENT_HUB_GATEWAY_PORT` | 手机访问用的端口（默认 `47680`）。 |
+| `AGENT_HUB_GATEWAY_PORT` | 手机访问用的端口，优先于界面里填的（默认自动找可用端口，从 `17680` 起）。 |
 
 </details>
 

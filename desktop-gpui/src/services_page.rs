@@ -168,6 +168,10 @@ pub struct ServicesState {
     pub remote_gateway_desktop_only: bool,
     pub remote_gateway_missing: bool,
     pub remote_busy: bool,
+    pub remote_poll: Option<Task<()>>,
+    pub remote_port_input: Option<Entity<InputState>>,
+    pub remote_port_sub: Option<Subscription>,
+    pub remote_port_loaded: bool,
     pub remote_reset_armed: bool,
     pub install_confirm_agent: Option<String>,
     pub install_busy: bool,
@@ -411,6 +415,16 @@ impl Hub {
             self.services.workspace_input = Some(inp);
             self.services.workspace_sub = Some(sub);
         }
+        if self.services.remote_port_input.is_none() {
+            let inp = cx.new(|cx| InputState::new(window, cx).placeholder("自动"));
+            let sub = cx.subscribe_in(&inp, window, |this, _, ev: &InputEvent, window, cx| {
+                if matches!(ev, InputEvent::PressEnter { .. }) {
+                    this.save_remote_port(window, cx);
+                }
+            });
+            self.services.remote_port_input = Some(inp);
+            self.services.remote_port_sub = Some(sub);
+        }
         if !self.services.initialized {
             self.services.initialized = true;
             self.refresh_services_data(window, cx);
@@ -425,7 +439,7 @@ impl Hub {
         self.refresh_managed_update_statuses(cx);
         self.load_default_workspace(window, cx);
         self.load_hermes_profiles(cx);
-        self.load_remote_gateway_status(cx);
+        self.load_remote_gateway_status(window, cx);
     }
 
     /// G-002：桌面启动完成后的后台扫描、按 `hub.autoConnectPicks` 静默接入及 `hub.onboarded` 首次引导实现。
@@ -623,16 +637,22 @@ impl Hub {
         .detach();
     }
 
-    fn load_remote_gateway_status(&mut self, cx: &mut Context<Self>) {
+    fn load_remote_gateway_status(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let task = invoke::<RemoteGatewayStatus>(cx, "remote_gateway_status", json!({}));
-        cx.spawn(async move |this, cx| {
+        self.services.remote_poll = Some(cx.spawn_in(window, async move |this, cx| {
             let res = task.await;
-            let _ = this.update(cx, |this, cx| {
+            let _ = this.update_in(cx, |this, window, cx| {
                 match res {
                     Ok(status) => {
-                        this.services.remote_gateway = Some(status);
-                        this.services.remote_gateway_desktop_only = false;
+                        if !this.services.remote_port_loaded {
+                            this.services.remote_port_loaded = true;
+                            if let Some(inp) = this.services.remote_port_input.clone() {
+                                let port = status.port.map(|p| p.to_string()).unwrap_or_default();
+                                inp.update(cx, |s, cx| s.set_value(port, window, cx));
+                            }
+                        }
                         this.services.remote_gateway_missing = false;
+                        this.apply_remote_status(status, window, cx);
                     }
                     Err(err) if is_desktop_only_error(&err) => {
                         this.services.remote_gateway = None;
@@ -642,6 +662,56 @@ impl Hub {
                         this.services.remote_gateway = None;
                         this.services.remote_gateway_missing = true;
                     }
+                }
+                cx.notify();
+            });
+        }));
+    }
+
+    /// 开着却没跑起来时后端每 5 秒自己重试，这里跟着重读，连上了状态行自己变。
+    fn apply_remote_status(&mut self, status: RemoteGatewayStatus, window: &mut Window, cx: &mut Context<Self>) {
+        let waiting = status.enabled && !status.running;
+        self.services.remote_gateway = Some(status);
+        self.services.remote_gateway_desktop_only = false;
+        self.services.remote_poll = waiting.then(|| {
+            cx.spawn_in(window, async move |this, cx| {
+                cx.background_executor().timer(std::time::Duration::from_secs(5)).await;
+                let _ = this.update_in(cx, |this, window, cx| this.load_remote_gateway_status(window, cx));
+            })
+        });
+    }
+
+    fn save_remote_port(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(inp) = self.services.remote_port_input.clone() else { return };
+        if self.services.remote_busy {
+            return;
+        }
+        let text = inp.read(cx).value().trim().to_string();
+        let port = match text.parse::<u16>() {
+            Ok(port) if port > 0 => Some(port),
+            _ if text.is_empty() => None,
+            _ => return self.toast("端口要填 1–65535 的数字，留空是自动", true, cx),
+        };
+        self.services.remote_busy = true;
+        cx.notify();
+        let before = self.services.remote_gateway.as_ref().and_then(|s| s.address.clone());
+        let task = invoke::<RemoteGatewayStatus>(cx, "set_remote_gateway_port", json!({ "port": port }));
+        cx.spawn_in(window, async move |this, cx| {
+            let res = task.await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                this.services.remote_busy = false;
+                match res {
+                    Ok(status) => {
+                        if status.error.is_some() {
+                            this.toast("端口已保存，但没绑上，原因见状态行", true, cx);
+                        } else if status.running && status.address != before {
+                            this.toast("端口已换，请把新地址发到手机", false, cx);
+                        } else {
+                            this.toast("端口已保存", false, cx);
+                        }
+                        this.apply_remote_status(status, window, cx);
+                    }
+                    Err(err) => this.toast(err, true, cx),
                 }
                 cx.notify();
             });
@@ -1175,7 +1245,7 @@ impl Hub {
         .detach();
     }
 
-    fn toggle_remote_gateway(&mut self, enabled: bool, cx: &mut Context<Self>) {
+    fn toggle_remote_gateway(&mut self, enabled: bool, window: &mut Window, cx: &mut Context<Self>) {
         if self.services.remote_busy {
             return;
         }
@@ -1185,15 +1255,12 @@ impl Hub {
         self.services.remote_busy = true;
         cx.notify();
         let task = invoke::<RemoteGatewayStatus>(cx, "set_remote_gateway", json!({ "enabled": enabled }));
-        cx.spawn(async move |this, cx| {
+        cx.spawn_in(window, async move |this, cx| {
             let res = task.await;
-            let _ = this.update(cx, |this, cx| {
+            let _ = this.update_in(cx, |this, window, cx| {
                 this.services.remote_busy = false;
                 match res {
-                    Ok(status) => {
-                        this.services.remote_gateway = Some(status);
-                        this.services.remote_gateway_desktop_only = false;
-                    }
+                    Ok(status) => this.apply_remote_status(status, window, cx),
                     Err(err) if is_desktop_only_error(&err) => {
                         this.services.remote_gateway_desktop_only = true;
                         this.toast("远程访问网关开关仅在桌面本地模式可用", false, cx);
@@ -2709,8 +2776,8 @@ impl Hub {
                             .text_color(rgb(0x4b5373))
                             .when(toggle_disabled, |d| d.opacity(0.55))
                             .when(!toggle_disabled, |d| {
-                                d.cursor_pointer().on_click(cx.listener(move |this, _, _, cx| {
-                                    this.toggle_remote_gateway(!enabled, cx);
+                                d.cursor_pointer().on_click(cx.listener(move |this, _, window, cx| {
+                                    this.toggle_remote_gateway(!enabled, window, cx);
                                 }))
                             })
                             .child(ui::checkbox("remote-toggle-box", enabled, btn, toggle_disabled))
@@ -2724,6 +2791,41 @@ impl Hub {
                     .text_color(if is_error { rgb(0xa56c5c) } else { rgb(0x666d8c) })
                     .child(status_text),
             )
+            .when_some(self.services.remote_port_input.as_ref().filter(|_| !desktop_only), |d, inp| {
+                let busy = self.services.remote_busy;
+                d.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(8.))
+                        .child(div().text_size(px(12.)).text_color(rgb(0x4b5373)).child("端口"))
+                        .child(
+                            div()
+                                .w(px(96.))
+                                .h(px(36.))
+                                .px(px(10.))
+                                .rounded(px(8.))
+                                .bg(rgba(0xffffff73))
+                                .border_1()
+                                .border_color(rgba(LINE))
+                                .flex()
+                                .items_center()
+                                .child(div().flex_1().min_w_0().child(Input::new(inp).appearance(false).text_size(px(12.)))),
+                        )
+                        .child(
+                            flat_btn("remote-port-save-btn", "保存", busy)
+                                .when(!busy, |d| d.on_click(cx.listener(|this, _, window, cx| this.save_remote_port(window, cx)))),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_size(px(11.5))
+                                .text_color(rgb(0x7f86a3))
+                                .child("留空自动找一个可用端口，之后固定不变，手机配对一次就行"),
+                        ),
+                )
+            })
             .when(running, |d| {
                 let url = status.and_then(|s| s.url.clone());
                 let reset_armed = self.services.remote_reset_armed;
@@ -3392,11 +3494,11 @@ mod tests {
         assert!(saved.detail.contains("发现新版本"));
 
         let gw: RemoteGatewayStatus = serde_json::from_str(
-            r#"{"enabled":true,"running":true,"address":"100.64.0.1:47680","url":"http://100.64.0.1:47680/?token=abc","error":null}"#,
+            r#"{"enabled":true,"running":true,"address":"100.64.0.1:17680","url":"http://100.64.0.1:17680/?token=abc","error":null}"#,
         )
         .unwrap();
         assert!(gw.enabled && gw.running);
-        assert_eq!(gw.address.as_deref(), Some("100.64.0.1:47680"));
+        assert_eq!(gw.address.as_deref(), Some("100.64.0.1:17680"));
 
         let upd: AppUpdate = serde_json::from_str(
             r#"{"current":"0.1.0","version":"0.2.0","notes":"notes","url":"https://example.com","exe":"https://example.com/a.exe","manifest":"https://example.com/m.json"}"#,

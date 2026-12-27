@@ -2605,7 +2605,7 @@ mod tests {
         let data_dir_args = parse_args(["--data-dir", r"D:\tmp\hub"]);
         assert_eq!(data_dir_args.data_dir, Some(std::path::PathBuf::from(r"D:\tmp\hub")));
 
-        let gw_args = parse_args(["--gateway", "http://127.0.0.1:47680", "--token", "abc"]);
+        let gw_args = parse_args(["--gateway", "http://127.0.0.1:17680", "--token", "abc"]);
         assert!(gw_args.gateway.is_some() && !gw_args.in_process);
 
         let db_args = parse_args(["--db", r"D:\tmp\copy.db"]);

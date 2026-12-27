@@ -4,7 +4,7 @@
 //! 后端有三种接法，页面不用管是哪一种：
 //! - Gateway：走同席桌面起的 HTTP 网关（POST /rpc/<cmd>、SSE /events?token=，Bearer 令牌），和手机网页同一条路。
 //! - Snapshot：只读打开库副本（snapshot.rs），网关连不上时顶着看界面；写命令一律报错，不写库。
-//! - CoreBackend：同一进程里直连 `tongxi_core::core::Core`，全部 133 条命令（含 14 条桌面专属命令）均可执行。
+//! - CoreBackend：同一进程里直连 `tongxi_core::core::Core`，全部 134 条命令（含 15 条桌面专属命令）均可执行。
 
 use std::{
     collections::HashMap,
@@ -24,10 +24,10 @@ use tongxi_core::core::Core;
 pub type Result<T> = std::result::Result<T, String>;
 
 /// 网关不放行、要在桌面进程里自己做的命令（_tmp/gpui/后端耦合摸底.md §3.2）。
-pub const DESKTOP_ONLY: [&str; 14] = [
+pub const DESKTOP_ONLY: [&str; 15] = [
     "apply_service_update", "export_diagnostics", "open_agent_client", "open_in_cli", "paste_clipboard_files", "pick_folder",
     "prepare_service_update", "remote_gateway_status", "reset_remote_gateway_token", "reveal_file", "set_agent_default_model",
-    "set_hud_bounds", "set_hud_enabled", "set_remote_gateway",
+    "set_hud_bounds", "set_hud_enabled", "set_remote_gateway", "set_remote_gateway_port",
 ];
 
 /// 前端 boot 里 listen 的事件（remote_gateway.rs 的 EVENTS），留作清单。
@@ -44,7 +44,7 @@ pub trait Backend: Send + Sync {
     /// 在后台线程里一直收事件，收到就交给 send；断了自己重连。没有事件流的后端直接返回。
     fn stream_events(&self, send: &dyn Fn(String, Value));
     fn describe(&self) -> String;
-    /// 是否放行 `DESKTOP_ONLY` 的 14 条桌面专属命令（仅进程内 `CoreBackend` 为 true）。
+    /// 是否放行 `DESKTOP_ONLY` 的 15 条桌面专属命令（仅进程内 `CoreBackend` 为 true）。
     fn supports_desktop_only(&self) -> bool {
         false
     }
@@ -263,7 +263,7 @@ mod tests {
             .unwrap()
             .is_array());
 
-        // 全部 14 条桌面专属命令均在核心命令表内登记，不再被 DESKTOP_ONLY 桩拦截。
+        // 全部 15 条桌面专属命令均在核心命令表内登记，不再被 DESKTOP_ONLY 桩拦截。
         for cmd in DESKTOP_ONLY {
             assert!(
                 commands::meta(cmd).is_some(),

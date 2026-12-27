@@ -125,7 +125,7 @@ mod tests {
     }
 
     #[test]
-    fn full_table_has_133_unique_entries_and_exact_permissions_and_limits() {
+    fn full_table_has_134_unique_entries_and_exact_permissions_and_limits() {
         let mut seen = HashSet::new();
         let mut count = 0usize;
         let (mut read_count, mut write_count, mut desktop_only_count) = (0usize, 0usize, 0usize);
@@ -143,10 +143,10 @@ mod tests {
                 assert_eq!(entry.max_body, MAX_BODY, "{} should use 1 MiB", entry.name);
             }
         }
-        assert_eq!(count, 133);
+        assert_eq!(count, 134);
         assert_eq!(read_count, 33);
         assert_eq!(write_count, 86);
-        assert_eq!(desktop_only_count, 14);
+        assert_eq!(desktop_only_count, 15);
 
         let list_conv = meta("list_conversations").unwrap();
         assert_eq!(list_conv.access, Access::Read);
