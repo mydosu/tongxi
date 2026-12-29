@@ -80,17 +80,14 @@ fn restore_method(capabilities: &Value) -> &'static str {
 fn config_option<'a>(response: &'a Value, id: &str) -> Option<&'a Value> {
     response["configOptions"].as_array()?.iter().find(|option| option["id"] == id)
 }
-/// 要发的思考强度：会话选的 > 模型默认；都没有时，配置项里有空值（Claude 的「默认」）就发空值
-/// 把上次的设置清掉，没有就不发。没有这个配置项的（OpenCode、Antigravity）不发。
-fn effort_value(catalog: &Value, chosen: Option<String>) -> Option<String> {
-    let option = config_option(catalog, "reasoning_effort")?;
-    chosen.or_else(|| {
-        option["options"]
-            .as_array()?
-            .iter()
-            .any(|entry| entry["value"] == "")
-            .then(String::new)
-    })
+/// 要发的思考强度（配置项 id、值）：会话选的 > 模型默认；都没有时，配置项里有「默认」档（Claude 是空值，
+/// OpenCode 是 default）就发它把上次的设置清掉，没有就不发。没有这个配置项的（Antigravity）不发。
+fn effort_value(response: &Value, chosen: Option<String>) -> Option<(&str, String)> {
+    let option = crate::dsh::effort_option(response)?;
+    let value = chosen.or_else(|| {
+        option["options"].as_array()?.iter().filter_map(|entry| entry["value"].as_str()).find(|value| matches!(*value, "" | "default")).map(String::from)
+    })?;
+    Some((option["id"].as_str()?, value))
 }
 /// 各家同一套停止原因：只有正常收尾算完成；撞输出上限算失败（内容可能不完整）。
 fn completion(name: &str, reason: Option<&str>) -> (&'static str, Option<String>) {
@@ -297,7 +294,8 @@ impl Runtime {
         let mut models = models_from_response(&catalog);
         if let Some(session_id) = catalog["sessionId"].as_str() {
             // 思考强度跟着模型变（DSH、Claude）：回包只带当前模型的，逐个切过去问一遍。
-            if standard_models(&catalog) && config_option(&catalog, "reasoning_effort").is_some() {
+            // OpenCode 当前模型不带思考强度时没有这一项，别的模型可能有，照样问。
+            if standard_models(&catalog) && (crate::dsh::effort_option(&catalog).is_some() || matches!(self.target, Target::OpenCode)) {
                 for model in &mut models {
                     let response = client.rpc(
                         "session/set_config_option",
@@ -314,6 +312,9 @@ impl Runtime {
             }
             let _ = client.rpc("session/close", json!({"sessionId":session_id}));
         }
+        if matches!(self.target, Target::OpenCode) {
+            crate::opencode::apply_configured_effort(&mut models);
+        }
         // 同席自己定的默认模型优先（比如固定走某个提供商），目录里没有它才退回 harness 的默认。
         let default_model = self
             .store
@@ -323,11 +324,20 @@ impl Runtime {
             .filter(|model| models.iter().any(|entry| &entry.id == model))
             .or_else(|| catalog["models"]["currentModelId"].as_str().map(String::from))
             .or_else(|| crate::dsh::current_option(&catalog, "model"));
-        let default_effort = non_empty(crate::dsh::current_option(&catalog, "reasoning_effort"));
+        let default_effort = if matches!(self.target, Target::OpenCode) {
+            models.iter().find(|entry| Some(&entry.id) == default_model.as_ref()).and_then(|entry| entry.default_effort.clone())
+        } else {
+            non_empty(crate::dsh::current_option(&catalog, "reasoning_effort"))
+        };
         Ok((models, default_model, default_effort, catalog))
     }
-    /// 不断开、不动正在跑的会话，只把模型目录重读一遍。
-    pub fn refresh_models(&self) -> Result<RuntimeSnapshot> {
+    /// 不断开、不动正在跑的会话，只把模型目录重读一遍。OpenCode 例外：它的进程只在启动时读配置，
+    /// 不重启就一直是旧的模型和默认，所以空闲时重连，正在回复就如实说。
+    pub fn refresh_models(self: &Arc<Self>) -> Result<RuntimeSnapshot> {
+        if matches!(self.target, Target::OpenCode) && self.inner.lock().unwrap().connection == "connected" {
+            self.disconnect_idle("刷新模型")?;
+            return self.connect();
+        }
         let client = {
             let inner = self.inner.lock().unwrap();
             inner
@@ -661,9 +671,9 @@ impl Runtime {
     ) -> Result<()> {
         // 思考强度是逐个模型问出来的（DSH、Claude）时，回包只带当前模型的，不拿它覆盖目录。
         let models = models_from_response(response);
-        let probed = config_option(catalog, "reasoning_effort").is_some();
         {
             let mut inner = self.inner.lock().unwrap();
+            let probed = standard_models(catalog) && inner.models.iter().any(|model| !model.efforts.is_empty());
             if !models.is_empty() && !probed {
                 crate::pricing::remember(self.target.id(), &models);
                 inner.models = models;
@@ -703,15 +713,18 @@ impl Runtime {
             if let Some(model_id) = selected_model.as_ref() {
                 applied = client.rpc("session/set_config_option", json!({"sessionId":session_id,"configId":"model","value":model_id}))?;
             }
-            if let Some(effort) = effort_value(catalog, settings.reasoning_effort.clone().or(model_effort)) {
-                applied = client.rpc("session/set_config_option", json!({"sessionId":session_id,"configId":"reasoning_effort","value":effort}))?;
+            // 以刚切到的模型的回包为准：有的模型没有思考强度，发了会报错。
+            let current = if applied["configOptions"].is_array() { &applied } else { catalog };
+            if let Some((option, effort)) = effort_value(current, settings.reasoning_effort.clone().or(model_effort)) {
+                applied = client.rpc("session/set_config_option", json!({"sessionId":session_id,"configId":option,"value":effort}))?;
             }
             // 带 plan 模式的（OpenCode、Antigravity）：只读档切到 plan（不许改文件），别的档回到默认 build。
             if config_option(catalog, "mode").is_some() {
                 let read = access.as_ref().is_some_and(|(tier, _)| *tier == "read");
                 client.rpc("session/set_config_option", json!({"sessionId":session_id,"configId":"mode","value":if read {"plan"} else {"build"}}))?;
             }
-            (selected_model.clone(), non_empty(crate::dsh::current_option(&applied, "reasoning_effort")))
+            let effort = crate::dsh::effort_option(&applied).and_then(|option| option["currentValue"].as_str());
+            (selected_model.clone(), effort.filter(|value| !matches!(*value, "" | "default")).map(String::from))
         } else {
             if let Some(model_id) = selected_model.as_ref() {
                 client.rpc("session/set_model", json!({"sessionId":session_id,"modelId":model_id}))?;
@@ -997,10 +1010,10 @@ impl Runtime {
     pub fn stop(&self) {
         self.stop_expected(None);
     }
-    /// 换 profile 用：没有回复在跑才断开，下次连接按新 profile 起进程。
-    pub(crate) fn disconnect_idle(&self) -> Result<()> {
+    /// 换 profile、OpenCode 重读配置用：没有回复在跑才断开，下次连接按新配置起进程。
+    pub(crate) fn disconnect_idle(&self, purpose: &str) -> Result<()> {
         if !busy_ids(&self.inner.lock().unwrap().runs).is_empty() {
-            return Err(format!("{} 正在回复，请完成或停止后再切换 profile", self.target.name()));
+            return Err(format!("{} 正在回复，请完成或停止后再{purpose}", self.target.name()));
         }
         self.stop();
         Ok(())
@@ -1077,15 +1090,28 @@ mod model_catalog_tests {
         assert_eq!(restore_method(&json!(null)), "session/load");
     }
 
+    fn opencode_catalog() -> serde_json::Value {
+        json!({"configOptions":[
+            {"id":"model","currentValue":"m","options":[{"value":"m","name":"M"}]},
+            {"id":"effort","category":"thought_level","currentValue":"low","options":[{"value":"low"},{"value":"high"},{"value":"default"}]}
+        ]})
+    }
+
     #[test]
     fn effort_is_sent_only_when_the_agent_has_the_option() {
         let claude = json!({"configOptions":[{"id":"model","currentValue":"m"},{"id":"reasoning_effort","currentValue":"","options":[{"value":""},{"value":"high"}]}]});
         let dsh = json!({"configOptions":[{"id":"model","currentValue":"m"},{"id":"reasoning_effort","currentValue":"high","options":[{"value":"off"},{"value":"high"}]}]});
-        let opencode = json!({"configOptions":[{"id":"model","currentValue":"m"},{"id":"mode","currentValue":"build"}]});
-        assert_eq!(effort_value(&claude, None).as_deref(), Some(""), "Claude 没选时发空值回到 CLI 默认");
-        assert_eq!(effort_value(&claude, Some("high".into())).as_deref(), Some("high"));
-        assert_eq!(effort_value(&dsh, None), None, "DSH 没有空值选项，不发");
-        assert_eq!(effort_value(&opencode, Some("high".into())), None);
+        let opencode = json!({"configOptions":[{"id":"model","currentValue":"m"},{"id":"effort","category":"thought_level","currentValue":"low","options":[{"value":"low"},{"value":"high"},{"value":"default"}]}]});
+        let without = json!({"configOptions":[{"id":"model","currentValue":"m"},{"id":"mode","currentValue":"build"}]});
+        assert_eq!(effort_value(&claude, None), Some(("reasoning_effort", String::new())), "Claude 没选时发空值回到 CLI 默认");
+        assert_eq!(effort_value(&claude, Some("high".into())), Some(("reasoning_effort", "high".into())));
+        assert_eq!(effort_value(&dsh, None), None, "DSH 没有默认档，不发");
+        assert_eq!(effort_value(&opencode, Some("high".into())), Some(("effort", "high".into())));
+        assert_eq!(effort_value(&opencode, None), Some(("effort", "default".into())), "不发的话 OpenCode 会用最低档");
+        assert_eq!(effort_value(&without, Some("high".into())), None);
+        let models = models_from_response(&opencode_catalog());
+        assert_eq!(models[0].efforts, ["low", "high"]);
+        assert_eq!(models[0].default_effort, None, "currentValue 只是第一档，不当默认");
         assert_eq!(non_empty(Some(String::new())), None);
     }
 }

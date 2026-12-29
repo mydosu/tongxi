@@ -30,6 +30,14 @@ pub(crate) fn current_option(response: &Value, id: &str) -> Option<String> {
         .map(String::from)
 }
 
+/// 思考强度那一项：我们的桥和 DSH 叫 `reasoning_effort`，OpenCode 叫 `effort`，按 ACP 标准分类认。
+pub(crate) fn effort_option(response: &Value) -> Option<&Value> {
+    response["configOptions"]
+        .as_array()?
+        .iter()
+        .find(|option| option["id"] == "reasoning_effort" || option["category"] == "thought_level")
+}
+
 pub(crate) fn models_from_response(response: &Value) -> Vec<ModelOption> {
     let Some(options) = response["configOptions"].as_array() else {
         return vec![];
@@ -80,24 +88,14 @@ pub(crate) fn models_from_response(response: &Value) -> Vec<ModelOption> {
         .iter_mut()
         .find(|choice| Some(choice.id.as_str()) == model["currentValue"].as_str())
     {
-        if let Some(effort) = options
-            .iter()
-            .find(|option| option["id"] == "reasoning_effort")
-        {
-            selected.efforts = effort["options"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter_map(|entry| {
-                    entry["value"]
-                        .as_str()
-                        .filter(|value| !value.is_empty())
-                        .map(String::from)
-                })
-                .collect();
+        if let Some(effort) = effort_option(response) {
+            let values = || effort["options"].as_array().into_iter().flatten().filter_map(|entry| entry["value"].as_str());
+            // 有「default」这一档的（OpenCode）：没选过时 currentValue 只是列表第一档，不是谁设的默认。
+            let unset = values().any(|value| value == "default");
+            selected.efforts = values().filter(|value| !value.is_empty() && *value != "default").map(String::from).collect();
             selected.default_effort = effort["currentValue"]
                 .as_str()
-                .filter(|value| !value.is_empty())
+                .filter(|value| !value.is_empty() && !unset)
                 .map(String::from);
         }
     }

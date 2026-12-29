@@ -667,7 +667,7 @@ pub fn set_hermes_profile(core: &Core, profile: Option<String>) -> Result<(), St
             return Err(format!("本机没有 Hermes profile「{name}」"));
         }
     }
-    core.hermes.disconnect_idle()?;
+    core.hermes.disconnect_idle("切换 profile")?;
     core.with_store(|store| store.set_hermes_profile(profile.as_deref()))?;
     service_updates::set_hermes_profile(profile);
     Ok(())
