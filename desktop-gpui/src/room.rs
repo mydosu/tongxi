@@ -38,7 +38,7 @@ impl Hub {
                     let name = this.member_name(&agent);
                     let draft = prefs::get(&format!("hub.draft.{chat}")).unwrap_or_default();
                     this.input.update(cx, |s, cx| { s.set_placeholder(format!("发消息给 {name}…"), window, cx); s.set_value(draft, window, cx); });
-                    this.room = Some(Room { group: group.clone(), agent: agent.clone(), chat: chat.clone(), detail, entries, sending: false });
+                    this.room = Some(Room { group: group.clone(), agent: agent.clone(), chat: chat.clone(), detail, entries, sending: false, clear_armed: false });
                     this.scroller.update(cx, |s, cx| { s.reset(n, cx); s.scroll_to_end(cx); });
                     cx.notify();
                 }
@@ -206,6 +206,26 @@ impl Hub {
         }).detach();
     }
 
+    /// 清空这条会话的聊天记录：点两下才清。
+    fn clear_room(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(room) = self.room.as_mut() else { return };
+        room.clear_armed = !room.clear_armed;
+        cx.notify();
+        if room.clear_armed { return; }
+        let (group, agent) = (room.group.clone(), room.agent.clone());
+        let task = invoke::<ConversationDetail>(cx, "clear_project_chat", json!({ "conversationId": room.chat }));
+        cx.spawn_in(window, async move |this, cx| {
+            let result = task.await;
+            let _ = this.update_in(cx, |this, window, cx| match result {
+                Ok(_) => {
+                    this.toast("聊天记录已清空，下一条消息从新会话开始", false, cx);
+                    this.open_room(group, agent, window, cx);
+                }
+                Err(e) => { let e = ui::relabel(&e, &this.leader); this.toast(e, true, cx) }
+            });
+        }).detach();
+    }
+
     pub fn room_page(&mut self, narrow: bool, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let room = self.room.as_ref().expect("room");
         let (agent, chat, group) = (room.agent.clone(), room.chat.clone(), room.group.clone());
@@ -238,6 +258,13 @@ impl Hub {
         let heading = div().h(px(36.)).flex_none().flex().items_center().gap(px(12.)).px(px(2.)).pt(px(4.)).pb(px(8.)).border_b_1().border_color(rgba(LINE))
             .child(div().min_w_0().truncate().text_size(px(12.)).line_height(px(17.)).text_color(rgb(0x7f86a3)).child(note))
             .child(div().flex_1())
+            .when(!busy && !handed && self.room.as_ref().is_some_and(|r| !r.detail.messages.is_empty()), |d| {
+                let armed = self.room.as_ref().is_some_and(|r| r.clear_armed);
+                d.child(text_button("clear-chat", if armed { "确认清空？删了找不回来" } else { "清空聊天记录" })
+                    .when(armed, |d| d.text_color(rgb(0xb0634f)))
+                    .tooltip(ui::hover_tip("只清这条会话：删掉同席里的聊天记录，下一条消息从新会话开始。派活结果、用量和交接都保留"))
+                    .on_click(cx.listener(|this, _, window, cx| this.clear_room(window, cx))))
+            })
             .child(text_button("open-cli", if handed { "收回到同席" } else { "在 CLI 中打开" })
                 .tooltip(ui::hover_tip(format!("在新终端里用 {name} 自己的 CLI 续上这条原生会话")))
                 .on_click({ let (agent, chat) = (agent.clone(), chat.clone()); cx.listener(move |this, _, window, cx| this.toggle_cli(agent.clone(), chat.clone(), window, cx)) }))

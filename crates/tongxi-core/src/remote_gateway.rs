@@ -855,6 +855,7 @@ mod tests {
             "set_project_grants",
             "set_project_spend_cap",
             "bind_project_sessions",
+            "clear_project_chat",
             "save_companion",
             "test_companion",
             "install_agent",
@@ -923,7 +924,7 @@ mod tests {
         assert_eq!(meta("set_own_avatar").unwrap().max_body, MAX_BODY);
     }
 
-    /// 单一命令表全表一致性：134 条无重名（33 Read + 86 Write + 15 DesktopOnly），全部 DesktopOnly 经 RemoteGateway 必返回 Forbidden。
+    /// 单一命令表全表一致性：135 条无重名（33 Read + 87 Write + 15 DesktopOnly），全部 DesktopOnly 经 RemoteGateway 必返回 Forbidden。
     #[test]
     fn single_command_table_matches_gateway_policy_and_forbids_all_desktop_only() {
         let dir = temp_dir("policy");
@@ -946,9 +947,9 @@ mod tests {
                 }
             }
         }
-        assert_eq!(seen.len(), 134);
+        assert_eq!(seen.len(), 135);
         assert_eq!(read, 33);
-        assert_eq!(write, 86);
+        assert_eq!(write, 87);
         assert_eq!(desktop_only, 15);
         assert_eq!(
             crate::commands::dispatch(&core, Caller::RemoteGateway, "unknown_cmd", Value::Null),

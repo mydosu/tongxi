@@ -127,6 +127,13 @@ pub const ENTRIES: &[CommandEntry] = &[
         handler: dispatch_rename_project_seat,
     },
     CommandEntry {
+        name: "clear_project_chat",
+        access: Access::Write,
+        exec: ExecMode::Fast,
+        max_body: MAX_BODY,
+        handler: dispatch_clear_project_chat,
+    },
+    CommandEntry {
         name: "bind_project_sessions",
         access: Access::Write,
         exec: ExecMode::Fast,
@@ -565,6 +572,16 @@ fn dispatch_bind_project_sessions(core: &Core, args: Value) -> Result<Value, Dis
     to_json(bind_project_sessions(core, &a.conversation_id, &a.bindings))
 }
 
+/// conversation_id 是席位自己的会话，不是项目群。
+pub fn clear_project_chat(core: &Core, conversation_id: &str) -> Result<ConversationDetail, String> {
+    core.guard_all(conversation_id, |store| store.clear_project_chat(conversation_id))
+}
+
+fn dispatch_clear_project_chat(core: &Core, args: Value) -> Result<Value, DispatchError> {
+    let a: ConversationIdArgs = parse_args(args)?;
+    to_json(clear_project_chat(core, &a.conversation_id))
+}
+
 pub fn discussion_status(core: &Core) -> Result<Option<Discussion>, String> {
     core.discussion.active()
 }
@@ -640,7 +657,7 @@ mod tests {
             assert!(seen.insert(entry.name), "duplicate command {}", entry.name);
             assert_eq!(entry.max_body, MAX_BODY);
         }
-        assert_eq!(ENTRIES.len(), 20);
+        assert_eq!(ENTRIES.len(), 21);
         assert_eq!(
             ENTRIES
                 .iter()
@@ -653,7 +670,7 @@ mod tests {
                 .iter()
                 .filter(|entry| entry.access == Access::Write)
                 .count(),
-            17
+            18
         );
         assert_eq!(
             ENTRIES

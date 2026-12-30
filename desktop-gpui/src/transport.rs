@@ -4,7 +4,7 @@
 //! 后端有三种接法，页面不用管是哪一种：
 //! - Gateway：走同席桌面起的 HTTP 网关（POST /rpc/<cmd>、SSE /events?token=，Bearer 令牌），和手机网页同一条路。
 //! - Snapshot：只读打开库副本（snapshot.rs），网关连不上时顶着看界面；写命令一律报错，不写库。
-//! - CoreBackend：同一进程里直连 `tongxi_core::core::Core`，全部 134 条命令（含 15 条桌面专属命令）均可执行。
+//! - CoreBackend：同一进程里直连 `tongxi_core::core::Core`，全部 135 条命令（含 15 条桌面专属命令）均可执行。
 
 use std::{
     collections::HashMap,

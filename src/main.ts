@@ -1179,6 +1179,16 @@ function bindProjectChatHost(host: HTMLElement, agentId: string, chatId: string)
     if ((event.target as HTMLElement).closest('[data-open-cli]')) void openInCli(agentId, chatId);
   });
   host.addEventListener('click', event => {
+    const button = (event.target as HTMLElement).closest<HTMLButtonElement>('[data-clear-chat]');
+    if (!button || !armed(button, '确认清空？删了找不回来')) return;
+    delete button.dataset.armed; button.textContent = '清空聊天记录'; button.classList.remove('danger');
+    button.disabled = true;
+    void invoke('clear_project_chat', { conversationId: chatId })
+      .then(() => { toast('聊天记录已清空，下一条消息从新会话开始'); return refreshProjectAgentChat(chatId); })
+      .catch(error => toast(errorText(error), true))
+      .finally(() => { button.disabled = false; });
+  });
+  host.addEventListener('click', event => {
     const target = (event.target as HTMLElement).closest<HTMLButtonElement>('[data-stop-project-chat-run]');
     if (!target) return;
     target.disabled = true;
@@ -1232,6 +1242,8 @@ function syncProjectAgentChat(host: HTMLElement, agentId: string, chat: Conversa
     // 否则这条会话在手机上一直发不出消息。
     cliButton.hidden = isRemote && !cli;
   }
+  const clear = host.querySelector<HTMLButtonElement>('[data-clear-chat]');
+  if (clear) clear.hidden = cli || !chat.messages.length || busyIn(runtimes[agentId], chat.conversation.id);
   const input = host.querySelector<HTMLTextAreaElement>('[data-project-agent-chat-input]');
   const send = host.querySelector<HTMLButtonElement>('[data-project-agent-chat-send]');
   if (input) input.disabled = blocked;

@@ -585,6 +585,8 @@ impl Store {
                agent_id TEXT NOT NULL, native_session_id TEXT NOT NULL, pid INTEGER NOT NULL DEFAULT 0,
                since INTEGER NOT NULL, PRIMARY KEY(conversation_id, agent_id));
              DROP INDEX IF EXISTS one_active_agent;
+             -- 删消息时外键要按它找回合，没有就每删一条扫一遍全表（清空 4749 条要 40 秒）。
+             CREATE INDEX IF NOT EXISTS run_user_message ON runs(user_message_id);
              CREATE UNIQUE INDEX IF NOT EXISTS one_active_agent_conversation ON runs(agent_id,conversation_id)
                WHERE status IN ('starting','running','cancelling');",
         )

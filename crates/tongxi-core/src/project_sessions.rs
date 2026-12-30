@@ -147,6 +147,40 @@ impl Store {
         }
     }
 
+    /// 用户手动清空项目里一条会话的聊天记录：连原生会话一起断开，下一条消息从新会话开始（主脑照常带交接）。
+    /// 只留每回合的用量（总账、每日花费上限要算）和派活的交回（派活页要显示）。
+    pub fn clear_project_chat(&mut self, chat: &str) -> Result<crate::store::ConversationDetail> {
+        let (project, _, seat) = self.project_agent_chat_context(chat)?.ok_or("只能清空项目里的会话")?;
+        if self.member_busy(chat, &seat)? {
+            return Err("正在回复，停止或等它回复完再清空".into());
+        }
+        self.guard_cli_handoff(chat, base_agent(&seat))?;
+        let held: bool = self
+            .connection
+            .query_row("SELECT EXISTS(SELECT 1 FROM brain_jobs WHERE chat=?1 AND status IN ('pending','running'))", [chat], |row| row.get(0))
+            .map_err(|_| "派活状态读取失败")?;
+        if held {
+            return Err("手上有主脑派的活，先停止或等它交回再清空".into());
+        }
+        let root = self.project(&project)?.root;
+        let tx = self.connection.transaction().map_err(|_| "清空失败")?;
+        for sql in [
+            "INSERT OR REPLACE INTO kept_runs(id,room,seat,agent_id,model,effort,status,usage,content,created_at)
+             SELECT r.id,p.group_conversation_id,p.agent_id,r.agent_id,r.model,r.reasoning_effort,r.status,r.usage,IIF(r.id IN (SELECT run_id FROM brain_jobs),m.content,NULL),m.created_at
+             FROM project_agent_chats p JOIN runs r ON r.conversation_id=p.conversation_id JOIN messages m ON m.id=r.assistant_message_id
+             WHERE p.conversation_id=?1 AND (r.usage IS NOT NULL OR r.id IN (SELECT run_id FROM brain_jobs))",
+            "DELETE FROM messages WHERE conversation_id=?1",
+            "DELETE FROM member_notes WHERE chat=?1",
+            "DELETE FROM wake_inbox WHERE chat=?1",
+        ] {
+            tx.execute(sql, [chat]).map_err(|_| "清空失败")?;
+        }
+        tx.execute("UPDATE sessions SET native_session_id=NULL,native_cwd=?1 WHERE conversation_id=?2", params![root, chat])
+            .map_err(|_| "清空失败")?;
+        tx.commit().map_err(|_| "清空失败")?;
+        self.detail(chat)
+    }
+
     /// 群里给同一成员额外开的席位：(席位 id, 名字)。
     pub fn project_seats(&self, room: &str) -> Result<Vec<(String, String)>> {
         let mut statement = self
@@ -566,6 +600,48 @@ mod tests {
         let chats = store.ensure_project_agent_chats(&room).unwrap();
         let names: Vec<_> = chats.iter().map(|chat| chat.name.as_str()).collect();
         assert_eq!(names, ["Leader", "Claude 1号", "审稿"], "主脑排第一；两个会话就是两位成员");
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn clearing_a_project_chat_drops_its_history_but_keeps_usage_and_reports() {
+        let (mut store, room, base) = room();
+        std::fs::create_dir_all(base.join("project/.tongxi")).unwrap();
+        std::fs::write(base.join("project/.tongxi/交接.md"), "做到第二步").unwrap();
+        let id = |store: &mut Store, seat: &str| store.ensure_project_agent_chats(&room).unwrap().into_iter().find(|chat| chat.agent_id == seat).unwrap().conversation_id;
+        let (brain, member) = (id(&mut store, "codex-win-brain"), id(&mut store, "hermes-win"));
+        for (seat, chat) in [("codex-win-brain", &brain), ("hermes-win", &member)] {
+            let agent = crate::project_store::base_agent(seat);
+            store.bind_member_session(&room, seat, Some(&format!("{seat}-old")), None).unwrap();
+            let mut run = store.begin_agent_run(chat, &Uuid::new_v4().to_string(), "以前的话", agent).unwrap();
+            store.mark_turn(&mut run, "turn").unwrap();
+            assert!(store.clear_project_chat(chat).err().unwrap().contains("正在回复"));
+            run.status = "completed".into();
+            store.checkpoint(&run, "以前的结论", "").unwrap();
+            store.connection.execute("UPDATE runs SET usage='{\"usage\":{\"inputTokens\":7}}' WHERE id=?1", [&run.id]).unwrap();
+            store.connection.execute("INSERT INTO brain_jobs(id,room,seat,chat,kind,content,status,run_id,created_at) VALUES(?1,?2,'hermes-win',?3,'task','做事','running',?1,9)", rusqlite::params![run.id, room, chat]).unwrap();
+            assert!(store.clear_project_chat(chat).err().unwrap().contains("派的活"));
+            store.connection.execute("UPDATE brain_jobs SET status='done'", []).unwrap();
+        }
+        let page = |store: &Store| {
+            let page = serde_json::to_value(store.brain_overview(&room).unwrap()).unwrap();
+            let mut ledger: Vec<_> = page["ledger"].as_array().unwrap().iter().map(|row| row.to_string()).collect();
+            ledger.sort();
+            (page["jobs"].clone(), ledger)
+        };
+        let before = page(&store);
+        assert_eq!(before.0[0]["result"], "以前的结论");
+        store.clear_project_chat(&member).unwrap();
+        assert_eq!(store.detail(&brain).unwrap().messages.len(), 2, "只清点到的那条");
+        let cleared = store.clear_project_chat(&brain).unwrap();
+        assert!(cleared.messages.is_empty() && cleared.sessions[0].native_session_id.is_none());
+        assert_eq!(id(&mut store, "codex-win-brain"), brain, "还是同一条会话");
+        assert_eq!(page(&store), before, "派活页和总账不变");
+        // 主脑的新会话照常带交接。
+        store.connection.execute("UPDATE sessions SET native_session_id='new' WHERE conversation_id=?1", [&brain]).unwrap();
+        assert!(crate::project_brain::preamble(&base.join("data").join("hub.db"), &brain).unwrap().unwrap().contains("做到第二步"));
+        let private = store.create("私聊", "direct", &["codex-win".into()]).unwrap().id;
+        assert!(store.clear_project_chat(&private).is_err());
         let _ = std::fs::remove_dir_all(base);
     }
 

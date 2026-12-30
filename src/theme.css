@@ -639,6 +639,8 @@ html:not([data-hud]) #share-project-summary[aria-pressed="true"] { color: var(--
 html:not([data-hud]) .project-agent-chat-heading { border-bottom-color: var(--glass-line); padding: 4px 2px 8px; }
 html:not([data-hud]) .project-chat-settings-note { font-size: 12px; color: var(--faint); }
 html:not([data-hud]) .project-agent-chat-heading > button { padding: 3px 10px; border-radius: var(--r-s); font-size: 12px; color: var(--muted); }
+.project-agent-chat-heading > [data-clear-chat] { margin-left: auto; }
+html:not([data-hud]) .project-agent-chat-heading > button.danger { color: var(--err); }
 html:not([data-hud]) .project-agent-chat-heading > button:hover { background: rgb(255 255 255 / .75); color: var(--accent-2); }
 html:not([data-hud]) .project-agent-room-body { padding: 12px 20px 14px; }
 html:not([data-hud]) .agent-turn-meta { font-size: 12px; }

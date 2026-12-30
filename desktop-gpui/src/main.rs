@@ -324,7 +324,7 @@ pub enum Filter { All, Direct, Group }
 pub enum Screen { Chat, Services }
 
 /// 打开着的项目成员会话（main.ts 的 projectAgentChatDetails + projectTranscript）。
-pub struct Room { pub group: String, pub agent: String, pub chat: String, pub detail: ConversationDetail, pub entries: Rc<Vec<data::Entry>>, pub sending: bool }
+pub struct Room { pub group: String, pub agent: String, pub chat: String, pub detail: ConversationDetail, pub entries: Rc<Vec<data::Entry>>, pub sending: bool, pub clear_armed: bool }
 
 struct Auto { up: bool, ix: usize, last: Option<Instant>, frames: Vec<f32> }
 

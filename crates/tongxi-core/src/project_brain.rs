@@ -47,7 +47,11 @@ pub fn migrate(tx: &Transaction<'_>) -> Result<()> {
            agent TEXT NOT NULL,content TEXT NOT NULL,created_at INTEGER NOT NULL);
          CREATE TABLE IF NOT EXISTS member_notes (
            id INTEGER PRIMARY KEY AUTOINCREMENT,chat TEXT NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
-           content TEXT NOT NULL,created_at INTEGER NOT NULL);",
+           content TEXT NOT NULL,created_at INTEGER NOT NULL);
+         CREATE TABLE IF NOT EXISTS kept_runs (
+           id TEXT PRIMARY KEY,room TEXT NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
+           seat TEXT NOT NULL,agent_id TEXT NOT NULL,model TEXT,effort TEXT,status TEXT NOT NULL,
+           usage TEXT,content TEXT,created_at INTEGER NOT NULL);",
     )
     .map_err(|_| "主脑结构迁移失败")?;
     crate::project_store::add_column(tx, "brain_jobs", "category", "TEXT")?;
@@ -78,8 +82,8 @@ fn track_record(connection: &Connection) -> Vec<Value> {
     let mut tallies: std::collections::BTreeMap<(String, Option<String>, Option<String>, String), Tally> = Default::default();
     let rows = connection
         .prepare(
-            "SELECT j.seat,COALESCE(r.model,j.model),COALESCE(r.reasoning_effort,j.effort),COALESCE(j.category,'未分类'),j.status,r.status,COALESCE(j.error,''),j.created_at,j.finished_at
-             FROM brain_jobs j LEFT JOIN runs r ON r.id=j.run_id WHERE j.kind='task' AND j.status IN ('done','failed') AND j.created_at>=?1",
+            "SELECT j.seat,COALESCE(r.model,k.model,j.model),COALESCE(r.reasoning_effort,k.effort,j.effort),COALESCE(j.category,'未分类'),j.status,COALESCE(r.status,k.status),COALESCE(j.error,''),j.created_at,j.finished_at
+             FROM brain_jobs j LEFT JOIN runs r ON r.id=j.run_id LEFT JOIN kept_runs k ON k.id=j.run_id WHERE j.kind='task' AND j.status IN ('done','failed') AND j.created_at>=?1",
         )
         .and_then(|mut query| {
             query
@@ -340,8 +344,9 @@ impl Store {
             .prepare(
                 "SELECT j.id,j.seat,j.chat,IIF(j.hidden,'',j.content),COALESCE(j.model,(SELECT model FROM sessions WHERE conversation_id=j.chat LIMIT 1)),
                         COALESCE(j.effort,(SELECT reasoning_effort FROM sessions WHERE conversation_id=j.chat LIMIT 1)),
-                        j.worktree,j.branch,j.status,j.error,r.status,IIF(j.hidden,NULL,m.content),j.created_at,j.finished_at,r.usage,r.agent_id,r.model,j.hidden
-                 FROM brain_jobs j LEFT JOIN runs r ON r.id=j.run_id LEFT JOIN messages m ON m.id=r.assistant_message_id
+                        j.worktree,j.branch,j.status,j.error,COALESCE(r.status,k.status),IIF(j.hidden,NULL,COALESCE(m.content,k.content)),j.created_at,j.finished_at,
+                        COALESCE(r.usage,k.usage),COALESCE(r.agent_id,k.agent_id),COALESCE(r.model,k.model),j.hidden
+                 FROM brain_jobs j LEFT JOIN runs r ON r.id=j.run_id LEFT JOIN messages m ON m.id=r.assistant_message_id LEFT JOIN kept_runs k ON k.id=j.run_id
                  WHERE j.room=?1 AND j.kind='task' AND COALESCE(j.category,'')<>?2 ORDER BY j.created_at DESC",
             )
             .map_err(|_| "任务记录读取失败")?;
@@ -624,11 +629,10 @@ pub struct LedgerRow {
 /// 项目里主脑和各席位每回合的用量，按天、席位、模型归到一起。
 fn ledger(connection: &Connection, room: &str) -> Result<Vec<LedgerRow>> {
     let mut query = connection
-        .prepare(
-            "SELECT date(m.created_at/1000,'unixepoch','localtime'),c.agent_id,r.agent_id,COALESCE(r.model,''),r.usage,m.created_at
-             FROM project_agent_chats c JOIN runs r ON r.conversation_id=c.conversation_id JOIN messages m ON m.id=r.assistant_message_id
-             WHERE c.group_conversation_id=?1 AND r.usage IS NOT NULL ORDER BY 1 DESC",
-        )
+        .prepare(&format!(
+            "SELECT date(created_at/1000,'unixepoch','localtime'),seat,agent_id,COALESCE(model,''),usage,created_at
+             FROM {SPENDING} WHERE usage IS NOT NULL ORDER BY 1 DESC"
+        ))
         .map_err(|_| "项目总账读取失败")?;
     let rows = query
         .query_map([room], |row| {
@@ -878,6 +882,11 @@ pub fn brain_agent(store: &Store, room: &str) -> Result<String> {
         .map(String::from)
         .ok_or_else(|| "项目里还没有能当主脑的成员".into())
 }
+
+/// 群（?1）里每回合的用量：现在各席位的，加上清空聊天记录时留下的。
+const SPENDING: &str = "(SELECT c.agent_id AS seat,r.agent_id,r.model,r.usage,m.created_at
+       FROM project_agent_chats c JOIN runs r ON r.conversation_id=c.conversation_id JOIN messages m ON m.id=r.assistant_message_id WHERE c.group_conversation_id=?1
+     UNION ALL SELECT seat,agent_id,model,usage,created_at FROM kept_runs WHERE room=?1)";
 
 pub fn brain_seat(store: &Store, room: &str) -> Result<String> {
     Ok(format!("{}-{BRAIN_SLOT}", brain_agent(store, room)?))
@@ -1207,11 +1216,10 @@ fn spend_caps(connection: &Connection, room: &str) -> BTreeMap<String, f64> {
 
 /// 这个成员今天在项目里花了多少美元（它的各个会话、当主脑的回合都算）。
 fn paid_today(connection: &Connection, room: &str, agent: &str) -> f64 {
-    let Ok(mut query) = connection.prepare(
-        "SELECT r.model,r.usage,m.created_at
-         FROM project_agent_chats c JOIN runs r ON r.conversation_id=c.conversation_id JOIN messages m ON m.id=r.assistant_message_id
-         WHERE c.group_conversation_id=?1 AND r.agent_id=?2 AND r.usage IS NOT NULL AND date(m.created_at/1000,'unixepoch','localtime')=date('now','localtime')",
-    ) else {
+    let Ok(mut query) = connection.prepare(&format!(
+        "SELECT model,usage,created_at FROM {SPENDING}
+         WHERE agent_id=?2 AND usage IS NOT NULL AND date(created_at/1000,'unixepoch','localtime')=date('now','localtime')"
+    )) else {
         return 0.0;
     };
     let rows = query.query_map([room, agent], |row| Ok((row.get::<_, Option<String>>(0)?, row.get::<_, String>(1)?, row.get::<_, i64>(2)?)));
