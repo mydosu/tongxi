@@ -517,7 +517,7 @@ impl Hub {
             motion: motion::MotionController::new(Instant::now()),
             thumbs, scroller, input, search, sidebar_scroll: ScrollHandle::new(), sidebar_scrolled: false, faces: HashMap::new(),
             btn: default_btn, btn_soft: hsla(0., 0., 1., 0.64), btn_from: default_btn, btn_target: default_btn, btn_anim_start: None, pulse_frame_pending: false,
-            theme_id: "chenwu".into(), theme_veil: 50., theme_focus: 30.0, theme_pastel: true, theme_tinted: false,
+            theme_id: String::new(), theme_veil: 50., theme_focus: 30.0, theme_pastel: true, theme_tinted: false,
             composer_height,
             picture: None, mode: Mode::Cover, veil: backdrop::veil_at(50.), backdrop: None, backdrop_version: 0, backdrop_seq: 0, backdrop_pending: None, modal_backdrop: None, modal_backdrop_seq: 0, modal_backdrop_pending: None,
             started, first_frame: false, switching: None, open_arg: args.open.clone(), scroll_to: args.scroll_to, autoscroll: args.autoscroll, switch_test: args.switch_test,
@@ -1244,46 +1244,8 @@ impl Hub {
     fn load_theme(&mut self, veil: Option<f32>, cx: &mut Context<Self>) {
         let mut saved = theme_picker::load_saved_choice();
         if let Some(v) = veil { saved.veil = v.clamp(0.0, 100.0); }
-        self.theme_id = saved.id.clone();
-        self.theme_veil = saved.veil;
-        self.veil = backdrop::veil_at(saved.veil);
-        if saved.id == "plain" { return; }
-        let custom = saved.id.strip_prefix("custom:").map(str::to_string);
-        let (image, list) = match &custom {
-            Some(c) => (Some(invoke::<String>(cx, "background_image", json!({ "id": c }))), Some(invoke::<Vec<types::Background>>(cx, "list_backgrounds", json!({})))),
-            None => (None, None),
-        };
-        cx.spawn(async move |this, cx| {
-            let mut picture = None;
-            let mut mode = Mode::Cover;
-            let mut focus = 30.0f32;
-            let mut pastel = false;
-            if let (Some(image), Some(list)) = (image, list) {
-                if let (Ok(url), Ok(list)) = (image.await, list.await) {
-                    use base64::Engine;
-                    picture = url.split_once(',').and_then(|(_, b)| base64::engine::general_purpose::STANDARD.decode(b).ok()).and_then(|b| image::load_from_memory(&b).ok()).map(|i| i.to_rgba8());
-                    if let Some(bg) = list.iter().find(|b| Some(&b.id) == custom.as_ref()) {
-                        if bg.mode == "figure" { mode = Mode::Figure; }
-                        if let Some(f) = bg.focus { focus = (f as f32).clamp(0.0, 100.0); }
-                    }
-                }
-            }
-            if picture.is_none() {
-                let builtin = if custom.is_some() { "chenwu".to_string() } else { saved.id };
-                pastel = builtin != "plain";
-                picture = theme_picker::builtin_picture(&builtin);
-            }
-            let _ = this.update(cx, |this, cx| {
-                // 按钮色 hsl(h 34% 64%)，取自背景图（accent.ts）；450ms 平滑过渡（G-026）。
-                let h = picture.as_ref().map(backdrop::hue).unwrap_or(248.0) / 360.0;
-                let target_btn = hsla(h, 0.34, 0.64, 1.0);
-                this.set_target_btn(target_btn, Instant::now());
-                this.theme_focus = focus;
-                this.theme_pastel = pastel;
-                (this.picture, this.mode, this.backdrop) = (picture, mode, None);
-                cx.notify();
-            });
-        }).detach();
+        // 和在主题页里点选走同一条路：亮度、彩底、焦点都在那边算。
+        self.apply_theme_choice(saved, false, cx);
     }
 
     /// 侧栏和主区贴满窗口，背景连同两块的磨砂一起合成一张图；窗口尺寸、缩放或 theme 版本变了走 80ms 去抖异步合成（0ms 阻塞，G-056）。
