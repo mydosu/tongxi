@@ -58,11 +58,15 @@ html[data-remote] .window-controls, html[data-remote] .resize-edge { display: no
   /* 返回钮浮在会话页标题行左侧，标题让出位置。 */
   html:not([data-hud])[data-mview="chat"] .mobile-back { display: inline-flex; position: fixed; z-index: 21; top: calc(env(safe-area-inset-top, 0px) + 18px); left: 6px; width: 48px; height: 48px; padding: 0; } /* 点击区 48×48，下移避开状态栏 */
   html:not([data-hud]) .chat-header { padding: 0 12px 0 58px; gap: 8px; }
-  html:not([data-hud]) .chat-header h1 { font-size: 16px; }
+  html:not([data-hud]) .chat-header h1 { font-size: 18px; }
   html:not([data-hud]) .header-actions { gap: 6px; }
   /* 右上角按钮点击区也不小于 44px（视觉大小不变的用透明外扩：这里直接加大盒子）。 */
   html:not([data-hud]) .chat-header :is(button, summary):not(.mobile-back) { min-height: 44px; min-width: 44px; }
   html:not([data-hud]) #new-conversation { width: 44px; height: 44px; }
+  /* 和桌面一样平铺：版本号、加号不套框，选中只铺一层主题色淡底；没有键盘就不提示 Ctrl K；胶囊窄，只留模型名。 */
+  html:not([data-hud]) :is(#app-version, #new-conversation) { background: transparent; border-color: transparent; box-shadow: none; }
+  html:not([data-hud]) :is(.conversation.active, .nav-glider.card, .project-module-row.active, .nav-glider.module) { background: color-mix(in srgb, var(--btn, hsl(248 34% 64%)) 16%, rgb(255 255 255 / .3)); border-color: transparent; box-shadow: none; }
+  html:not([data-hud]) .search kbd, html:not([data-hud]) .tool-chip .chip-label { display: none; }
   /* 打开客户端是桌面动作，原生会话在抽屉里也有。「在 CLI 中打开」也是桌面动作（要在这台电脑上开终端），
      但会话已经交给 CLI 时它是「收回到同席」（.active）——那个手机上要做，否则这条会话一直发不出消息。 */
   html:not([data-hud]) .connection-badge, html:not([data-hud]) #open-client, html:not([data-hud]) #native-sessions, html:not([data-hud]) #open-cli:not(.active) { display: none; }
@@ -121,7 +125,7 @@ html[data-remote] .window-controls, html[data-remote] .resize-edge { display: no
   /* 手机屏大、圆角看着更小：面板 22 / 卡片与输入框 16 / 小件 12（胶囊按钮仍是 999px）。 */
   html:not([data-hud]) { --r-l: 22px; --r-m: 16px; --r-s: 12px; }
   /* styles.css 里写死小圆角的件跟着放大：卡片、输入框、弹层用 --r-m，行、按钮和小件用 --r-s。 */
-  html:not([data-hud]) :is(.service-card, .storage-card, .chat-question-card, .filters, .setup-line,
+  html:not([data-hud]) :is(.service-card, .storage-card, .chat-question-card, .setup-line,
     .plan-tip, .project-controls, .member-option, .suggestions button) { border-radius: var(--r-m); }
   html:not([data-hud]) :is(.native-session, .rename-agent, .roster-option .avatar,
     .composer .primary, .project-chat-composer-bottom .primary) { border-radius: var(--r-s); }

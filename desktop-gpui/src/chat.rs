@@ -844,7 +844,6 @@ pub fn tool_chip(id: impl Into<ElementId>, label: &str, value: String, open: boo
         .bg(if open { rgba(0xffffffeb) } else { rgba(0xffffff66) }).cursor_pointer().hover(|d| d.bg(rgba(0xffffffeb)))
         .child(div().flex_none().text_size(px(11.)).text_color(rgb(FAINT)).child(label.to_string()))
         .child(div().min_w_0().truncate().text_size(px(12.)).text_color(rgb(0x4b5373)).child(value))
-        .child(ui::caret(open))
 }
 
 /// 设置面板里的一颗选项（选中：淡紫底 + 深字）。
@@ -862,11 +861,10 @@ pub fn icon_button(id: impl Into<ElementId>, name: &'static str) -> Stateful<Div
 }
 
 /// 成员头像栈（.member-stack / .stack-item / .stack-dot / .stack-toggle）：26px 圆头像叠着，右下角在线点。
-/// 悬停时头像散开（margin-left -7 → -2，.2s var(--ease)），被压住的在线点露出来；悬停或面板开着时白 .9 底 + 3px 淡紫外圈。
+/// 悬停时头像散开（margin-left -7 → -2，.2s var(--ease)），被压住的在线点露出来；平时没有底，悬停或面板开着才浮出一层淡白底。
 pub fn member_stack(hub: &mut Hub, conv_id: String, roster: &[String], id: &'static str, cx: &mut Context<Hub>) -> Stateful<Div> {
     let open = hub.member_panel.open && hub.member_panel.conversation_id == conv_id;
-    let (hovered, spread) = hub.motion.hover(id);
-    let lit = open || hovered;
+    let (_, spread) = hub.motion.hover(id);
     let gap = crate::motion::lerp(-7., -2., spread);
     let step = 26. + gap;
     let mut items = Vec::new();
@@ -881,12 +879,11 @@ pub fn member_stack(hub: &mut Hub, conv_id: String, roster: &[String], id: &'sta
             .child(dot.absolute().right(px(-1.)).bottom(px(-1.))));
     }
     let faces = div().relative().flex_none().w(px(items.len() as f32 * step)).h(px(26.)).children(items);
-    let pill = div().flex().items_center().pl(px(10.)).pr(px(7.)).py(px(3.)).rounded_full()
-        .bg(hsla(0., 0., 1., if open { 0.9 } else { crate::motion::lerp(0.5, 0.9, spread) })).border_1().border_color(rgba(0xffffffd9))
+    let pill = div().flex().items_center().h(px(34.)).px(px(8.)).rounded(px(10.))
+        .bg(hsla(0., 0., 1., if open { 0.75 } else { 0.7 * spread }))
         .child(faces)
-        .child(div().ml(px(6.)).child(icon("panel", 15., if open { rgb(0x7f74b4) } else { rgb(FAINT) })));
+        .child(div().ml(px(8.)).child(icon("panel", 17., if open { rgb(0x7f74b4) } else { rgb(0x666d8c) })));
     div().id(id).relative().flex_none().cursor_pointer()
-        .when(lit, |d| d.child(ui::ring_plate(3., 999., rgba(0xa598d829).into())))
         .child(pill)
         .on_hover(cx.listener(move |this, hovering: &bool, _, cx| { this.motion.set_hover(id, *hovering, 200.); cx.notify(); }))
         .on_click(cx.listener(move |this, _, window, cx| this.toggle_member_panel(conv_id.clone(), window, cx)))
@@ -1305,7 +1302,7 @@ impl Hub {
 pub fn title_with_badge(id: &'static str, title: impl Into<SharedString>, subtitle: impl Into<SharedString>, badge: Option<(bool, SharedString)>, narrow: bool) -> Stateful<Div> {
     div().id(id).flex().flex_col().min_w_0()
         .child(div().flex().items_center().min_w_0()
-            .child(div().min_w_0().truncate().text_size(px(17.)).line_height(px(25.)).font_weight(FontWeight::SEMIBOLD).text_color(rgba(INK)).child(title.into()))
+            .child(div().min_w_0().truncate().font_family(ui::HAND).text_size(px(18.5)).line_height(px(25.)).text_color(rgba(INK)).child(title.into()))
             .when_some(badge.filter(|_| !narrow), |d, (ok, tip)| d.child(ui::ringed_dot(7., if ok { rgb(0x4a9f7b) } else { rgb(0xc6c9d8) }, ok.then(|| (rgba(0x4a9f7b29).into(), 3.)))
                 .id("conn-badge").ml(px(9.)).tooltip(ui::hover_tip(tip)))))
         .child(div().mt(px(4.)).text_size(px(12.)).line_height(px(17.)).text_color(rgb(0x666d8c)).truncate().child(subtitle.into()))
@@ -1351,7 +1348,7 @@ pub fn page(hub: &mut Hub, narrow: bool, window: &mut Window, cx: &mut Context<H
         }));
     let heading = if direct {
         let face = hub.agent_face(&agent);
-        div().flex().items_center().gap(px(13.)).child(ui::face(&face, 35., 11., 1.5)).child(title)
+        div().flex().items_center().min_w_0().gap(px(13.)).child(ui::face(&face, 35., 11., 1.5)).child(title)
     } else {
         let face = match hub.conversation_face(&conversation.id) {
             Some(f) => ui::face(&f, 35., 11., 1.5),
@@ -1360,7 +1357,7 @@ pub fn page(hub: &mut Hub, narrow: bool, window: &mut Window, cx: &mut Context<H
             None => { let f = ui::face_of(None, &conversation.title); ui::face(&f, 35., 11., 1.5) }
         };
         let target = format!("conversation:{}", conversation.id);
-        div().flex().items_center().gap(px(13.))
+        div().flex().items_center().min_w_0().gap(px(13.))
             .child(div().id("chat-avatar").cursor_pointer().tooltip(ui::hover_tip("换群聊头像")).child(face)
                 .on_click(cx.listener(move |this, _, _, cx| this.open_avatar_picker(target.clone(), cx))))
             .child(title)
@@ -1511,7 +1508,7 @@ pub fn page(hub: &mut Hub, narrow: bool, window: &mut Window, cx: &mut Context<H
                 .child(ui::ring_plate(6., 54., rgba(0xa598d840).into()))
                 .child(ui::ring_plate(5., 53., rgba(0xffffffbf).into()))
                 .child(img(src).size(px(96.)).rounded_full().object_fit(ObjectFit::Cover))))
-            .child(div().text_size(px(18.)).font_weight(FontWeight::SEMIBOLD).text_color(rgb(0x4b5373)).child(text))
+            .child(ui::hand_line(text))
             .children(suggestions)
     };
 
@@ -1557,6 +1554,8 @@ pub fn page(hub: &mut Hub, narrow: bool, window: &mut Window, cx: &mut Context<H
     });
     let tools = div().flex().items_center().gap(px(8.)).flex_1().min_w_0().child(chip).when_some(discussion_chip, |d, c| d.child(c));
 
+    // 窗口窄了会话区左右内边距 20 → 25（styles.css 的 @media(max-width:980px)），输入框的负边距跟着走。
+    let side = if narrow { 25. } else { 20. };
     // 工具面板是盖在输入区上方的浮层（不撑开、不挤消息区），点外面关闭。
     let panel_open = chat.model_open || (!direct && chat.discussion_open);
     let panels = panel_open.then(|| {
@@ -1565,7 +1564,7 @@ pub fn page(hub: &mut Hub, narrow: bool, window: &mut Window, cx: &mut Context<H
             .when(chat.model_open, |d| d.child(model_panel(hub, &chat, &conversation.id, &roster, &settings_agent, direct, &models, default_model.as_deref(),
                 &effort, &session, settings_runtime.as_ref(), conversation.archived, cx)))
             .when(!direct && chat.discussion_open, |d| d.child(discussion_panel(hub, &conversation.id, &roster, &chat.participants, chat.rounds, &disc_status, participants_ready, connecting_members, cx)));
-        deferred(div().absolute().bottom(relative(1.)).left_0().right_0().pb(px(8.)).child(inner)).with_priority(2)
+        deferred(div().absolute().bottom(relative(1.)).left_0().right_0().px(px(side)).pb(px(8.)).child(inner)).with_priority(2)
     });
 
     let tray = crate::attachments::composer_tray(hub, &conversation.id, &hub.thumbs, cx);
@@ -1583,8 +1582,6 @@ pub fn page(hub: &mut Hub, narrow: bool, window: &mut Window, cx: &mut Context<H
     let handle = composer_handle(hub, th, cx);
     let drop_room = conversation.id.clone();
 
-    // 窗口窄了会话区左右内边距 20 → 25（styles.css 的 @media(max-width:980px)），输入框的负边距跟着走。
-    let side = if narrow { 25. } else { 20. };
     // 群聊顶部的项目控制栏（#project-controls）：没绑目录时「选择项目目录 / 成员与会话」。
     let banner = (!direct).then(|| crate::team::project_controls(hub, &detail, discussion_busy, cx)).flatten();
     let composer = div().id("chat-composer").relative().flex_none().border_t_1().border_color(rgba(LINE)).mx(px(-side)).mb(px(-14.)).mt(px(6.))
@@ -1683,12 +1680,12 @@ fn select_field(key: &'static str, title: &'static str, width: f32, text: String
         .when(open, |d| d.child(ui::dropdown_overlay(SharedString::from(format!("{key}-list")), 34., width, list_max_h, list.into_any_element())))
 }
 
-/// 模型 / 思考强度浮层（main.ts 的 renderLiveSettings，theme.css 三列网格：设置哪位成员 / 提供商 + 模型 / Hermes profile + 思考强度 / 底栏）。
+/// 模型 / 思考强度浮层（main.ts 的 renderLiveSettings，两列：提供商 + 模型、Hermes profile + 思考强度，落单的那个占整行）。
 #[allow(clippy::too_many_arguments)]
 fn model_panel(hub: &Hub, chat: &Chat, conv_id: &str, roster: &[String], settings_agent: &str, direct: bool, models: &[ModelOption], default_model: Option<&str>,
                efforts: &[String], session: &Session, runtime: Option<&RuntimeSnapshot>, archived: bool, cx: &mut Context<Hub>) -> Div {
-    const COL: f32 = 208.; // (648 - 2 × 12) / 3
-    const WIDE: f32 = 648.;
+    const COL: f32 = 244.;
+    const WIDE: f32 = 2. * COL + 12.;
     let open = chat.select_open;
     let mut grid = div().flex().flex_wrap().gap(px(12.));
     if !direct && roster.len() > 1 {
@@ -1699,6 +1696,8 @@ fn model_panel(hub: &Hub, chat: &Chat, conv_id: &str, roster: &[String], setting
     let providers = model_providers(models);
     let picked = chat.provider_pick.get(settings_agent).cloned().unwrap_or_else(|| selected_provider(models, session.model.as_deref().or(default_model)));
     let multi = providers.len() > 1;
+    let has_profile = base_agent(settings_agent) == "hermes-win" && hub.services.hermes_profiles.is_some();
+    let (model_w, effort_w) = (if !multi && has_profile { WIDE } else { COL }, if multi && !has_profile { WIDE } else { COL });
     if multi {
         let options = providers.iter().map(|(id, name, list)| {
             let (agent, pid, first) = (settings_agent.to_string(), id.clone(), list.first().map(|m| m.id.clone()));
@@ -1728,9 +1727,9 @@ fn model_panel(hub: &Hub, chat: &Chat, conv_id: &str, roster: &[String], setting
     let unverified = session.model.as_ref().filter(|id| !models.iter().any(|m| &m.id == *id)).map(|id| format!("{} · 待验证", model_label(id)));
     if let Some(label) = &unverified { options.push((label.clone(), true, act(|_, _| {}))); }
     let model_text = unverified.clone().or_else(|| session.model.as_ref().map(|id| models.iter().find(|m| &m.id == id).map(|m| m.name.clone()).unwrap_or_else(|| model_label(id)))).unwrap_or(default_text);
-    grid = grid.child(select_field("model", "模型", if multi { 2. * COL + 12. } else { WIDE }, model_text, open == Some("model"), archived, options, cx));
+    grid = grid.child(select_field("model", "模型", model_w, model_text, open == Some("model"), archived, options, cx));
     // Hermes 每条会话可以各用一个 profile；没选就跟随 Hermes 卡片上的默认。
-    if base_agent(settings_agent) == "hermes-win" {
+    if has_profile {
         if let Some(info) = hub.services.hermes_profiles.as_ref() {
             let mut names: Vec<String> = info.options.clone();
             if let Some(p) = session.profile.as_ref().filter(|p| !names.contains(p)) { names.push(p.clone()); }
@@ -1751,7 +1750,7 @@ fn model_panel(hub: &Hub, chat: &Chat, conv_id: &str, roster: &[String], setting
         options.push((effort_label(&value).to_string(), session.reasoning_effort.as_deref().map(effort_label) == Some(effort_label(&value)), act(move |this, cx| this.set_session_setting(None, Some(Some(v.clone())), cx))));
     }
     let effort_text = session.reasoning_effort.as_deref().map(effort_label).unwrap_or("默认").to_string();
-    grid = grid.child(select_field("effort", "思考强度", COL, effort_text, open == Some("effort"), archived, options, cx));
+    grid = grid.child(select_field("effort", "思考强度", effort_w, effort_text, open == Some("effort"), archived, options, cx));
     let connected = runtime.is_some_and(|r| r.connection == "connected");
     let connecting = runtime.is_some_and(|r| r.connection == "connecting");
     let busy = data::busy_in(runtime, conv_id);
@@ -1769,7 +1768,7 @@ fn model_panel(hub: &Hub, chat: &Chat, conv_id: &str, roster: &[String], setting
             if let Some(chat) = this.chat.as_mut() { let a = chat.settings_agent.clone(); chat.provider_pick.remove(&a); chat.select_open = None; }
             this.set_session_setting(Some(None), Some(None), cx)
         })));
-    div().w(px(680.)).max_w(relative(1.)).rounded(px(16.)).px(px(16.)).pt(px(14.)).pb(px(10.)).bg(rgba(0xfbfbfffb)).border_1().border_color(rgba(0xffffffeb)).when(archived, |d| d.opacity(0.9))
+    div().w(px(WIDE + 34.)).max_w(relative(1.)).rounded(px(16.)).px(px(16.)).pt(px(14.)).pb(px(10.)).bg(rgba(0xfbfbfffe)).border_1().border_color(rgba(0xffffffeb)).when(archived, |d| d.opacity(0.9))
         .shadow(vec![BoxShadow { color: rgba(0x5a60a024).into(), offset: point(px(0.), px(8.)), blur_radius: crate::ui::css_blur(24.), spread_radius: px(0.), inset: false }])
         .flex().flex_col().gap(px(12.)).on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation()).child(grid).child(foot)
 }
@@ -1787,7 +1786,7 @@ fn discussion_panel(hub: &Hub, conv_id: &str, roster: &[String], participants: &
             .on_click(cx.listener(move |this, _, _, cx| this.set_rounds(value, cx))));
     }
     let cid_modal = conv_id.to_string();
-    div().rounded(px(16.)).px(px(16.)).py(px(14.)).bg(rgba(0xfbfbfffb)).border_1().border_color(rgba(0xffffffeb))
+    div().rounded(px(16.)).px(px(16.)).py(px(14.)).bg(rgba(0xfbfbfffe)).border_1().border_color(rgba(0xffffffeb))
         .shadow(vec![BoxShadow { color: rgba(0x5a60a024).into(), offset: point(px(0.), px(8.)), blur_radius: crate::ui::css_blur(24.), spread_radius: px(0.), inset: false }])
         .flex().flex_col().gap(px(9.))
         .child(div().flex().items_center().gap(px(8.))

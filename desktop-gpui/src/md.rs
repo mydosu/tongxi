@@ -9,7 +9,7 @@ use serde_json::json;
 
 use crate::{math, text::{Kind, Paragraph, Span as TextSpan}, transport::invoke, ui, Hub};
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, PartialEq, Debug)]
 enum Span { Plain, Bold, Code }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -131,28 +131,35 @@ fn list_item(t: &str) -> Option<(bool, &str)> {
     rest.strip_prefix(|c: char| c.is_whitespace()).map(|r| (true, r.trim_start())).filter(|(_, r)| !r.is_empty())
 }
 
-/// 行内：反引号里是代码，其余里 **…** 是粗体（agent_markdown.ts 的 inline/bold）。
+/// 行内：反引号里是代码，**…** 是粗体，粗体里可以夹代码（agent_markdown.ts 的 inline）。
 fn spans(line: &str) -> Vec<(String, Span)> {
-    let mut out = Vec::new();
-    let mut rest = line;
+    // 先把代码里的星号遮掉（等长替换，位置不变），再找 **…**，这样粗体能跨过中间的代码。
+    let mut masked = line.to_string();
+    let mut from = 0;
+    while let Some(a) = line[from..].find('`').map(|a| from + a) {
+        let Some(b) = line[a + 1..].find('`').map(|b| a + 1 + b) else { break };
+        masked.replace_range(a..b, &line[a..b].replace('*', "x"));
+        from = b + 1;
+    }
+    let (mut out, mut at) = (Vec::new(), 0);
+    while let Some(a) = masked[at..].find("**").map(|a| at + a) {
+        let Some(b) = masked[a + 2..].find("**").filter(|b| *b > 0 && !masked[a + 2..a + 2 + b].contains('\n')).map(|b| a + 2 + b) else { break };
+        split_code(&line[at..a], Span::Plain, &mut out);
+        split_code(&line[a + 2..b], Span::Bold, &mut out);
+        at = b + 2;
+    }
+    split_code(&line[at..], Span::Plain, &mut out);
+    out
+}
+fn split_code(text: &str, kind: Span, out: &mut Vec<(String, Span)>) {
+    let mut rest = text;
     while let Some(a) = rest.find('`') {
         let Some(b) = rest[a + 1..].find('`') else { break };
-        bold(&rest[..a], &mut out);
+        if a > 0 { out.push((rest[..a].to_string(), kind)); }
         out.push((rest[a + 1..a + 1 + b].to_string(), Span::Code));
         rest = &rest[a + 2 + b..];
     }
-    bold(rest, &mut out);
-    out
-}
-fn bold(text: &str, out: &mut Vec<(String, Span)>) {
-    let mut rest = text;
-    while let Some(a) = rest.find("**") {
-        let Some(b) = rest[a + 2..].find("**").filter(|b| *b > 0 && !rest[a + 2..a + 2 + b].contains('\n')) else { break };
-        if a > 0 { out.push((rest[..a].to_string(), Span::Plain)); }
-        out.push((rest[a + 2..a + 2 + b].to_string(), Span::Bold));
-        rest = &rest[a + 4 + b..];
-    }
-    if !rest.is_empty() { out.push((rest.to_string(), Span::Plain)); }
+    if !rest.is_empty() { out.push((rest.to_string(), kind)); }
 }
 
 /// 几行行内文字拼成一段（行间硬换行），交给自写的段落元素排：行内代码小一号、带内边距和圆角底。
@@ -722,7 +729,7 @@ pub fn render_styled(blocks: &[Block], id: u64, size: f32, line: f32, color: Hsl
                 let mut list = div().flex().flex_col().text_size(px(ls)).line_height(px(ll));
                 for (k, item) in items.iter().enumerate() {
                     let marker = if *ordered { format!("{}.", k + 1) } else { "•".into() };
-                    list = list.child(div().flex().my(px(style.li_my)).child(div().w(px(22.)).flex_none().flex().justify_end().pr(px(6.)).child(marker))
+                    list = list.child(div().flex().my(px(style.li_my)).child(div().w(px(22.)).flex_none().flex().justify_end().pr(px(6.)).text_color(color).child(marker))
                         .child(div().flex_1().min_w_0().child(inline_lines(std::slice::from_ref(item), ls, ll, color, FontWeight::NORMAL, &style, id.wrapping_add(k as u64 + 1), links.as_deref_mut()))));
                 }
                 m(list).into_any_element()
@@ -782,6 +789,13 @@ mod tests {
         assert!(matches!(&b[4], Block::Heading(h) if h == "标题"));
         assert!(matches!(&b[5], Block::Quote(q) if q == "引用"));
     }
+    #[test]
+    fn bold_may_wrap_inline_code() {
+        let got: Vec<_> = spans("证据：**前提是 `a**b` 缺失**。").into_iter().map(|(t, k)| (t, format!("{k:?}"))).collect();
+        let want = [("证据：", "Plain"), ("前提是 ", "Bold"), ("a**b", "Code"), (" 缺失", "Bold"), ("。", "Plain")];
+        assert_eq!(got, want.map(|(t, k)| (t.to_string(), k.to_string())));
+    }
+
     #[test]
     fn inline_code_and_bold() {
         let s = spans("用 `cargo` 跑 **测试** 完");

@@ -1524,7 +1524,8 @@ impl Render for HudView {
             // 模型与思考强度切换按钮（#hud-model，G-012 / G-062）
             .when(model_ctx.is_some(), |d| {
                 d.child(
-                    hud_icon_button("hud-model", "⌄".into(), "模型与思考强度")
+                    hud_icon_button("hud-model", "".into(), "模型与思考强度")
+                        .child(ui::icon(if self.model_open { "up" } else { "down" }, 17., rgb(0x5f6670)))
                         .when(self.model_open, |b| {
                             b.bg(rgba(0xa598d826)).text_color(rgb(0x4b5373))
                         })
@@ -1565,7 +1566,7 @@ impl Render for HudView {
             // Enter 就是发送（Tauri HUD 顶栏只有 `⋮⋮ ＋ 输入框 ⌄ ×`）。
             // 返回主窗口按钮（30×30 圆，G-062）
             .child(
-                hud_icon_button("hud-exit", "×".into(), "退出 HUD（回到主窗口）").on_click(
+                hud_icon_button("hud-exit", "".into(), "退出 HUD（回到主窗口）").child(ui::icon("close", 16., rgb(0x5f6670))).on_click(
                     |_, _, cx| {
                         let _ = set_hud_enabled(false, cx);
                     },

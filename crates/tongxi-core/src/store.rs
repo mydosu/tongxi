@@ -686,9 +686,11 @@ impl Store {
 
     pub fn conversation(&self, id: &str) -> Result<Conversation> {
         let mut conversation = self.connection.query_row(
-            "SELECT id,title,kind,archived,created_at,updated_at,
+            "SELECT id,title,kind,archived,created_at,
+                max(updated_at,COALESCE((SELECT max(created_at) FROM project_team_messages WHERE conversation_id=conversations.id AND recipient_agent IS NULL),0)),
                 (SELECT count(*) FROM messages WHERE conversation_id=conversations.id),
-                COALESCE((SELECT substr(content,1,100) FROM messages WHERE conversation_id=conversations.id ORDER BY sequence DESC LIMIT 1),'')
+                COALESCE((SELECT substr(content,1,100) FROM project_team_messages WHERE conversation_id=conversations.id AND recipient_agent IS NULL ORDER BY created_at DESC,id DESC LIMIT 1),
+                    (SELECT substr(content,1,100) FROM messages WHERE conversation_id=conversations.id ORDER BY sequence DESC LIMIT 1),'')
              FROM conversations WHERE id=?1", [id],
             |row| Ok(Conversation {
                 id: row.get(0)?, title: row.get(1)?, kind: row.get(2)?, archived: row.get(3)?,

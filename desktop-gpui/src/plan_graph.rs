@@ -962,48 +962,10 @@ pub fn steps_signature(nodes: &[LayoutNode], edges: &[(String, String)]) -> Stri
     s
 }
 
-/// 按字符宽估算折行并截断到最多 `max_lines` 行，返回 `(文本, 是否发生截断)`。
-pub fn clamp_title_lines(text: &str, max_lines: usize, line_units: f32) -> (String, bool) {
-    if max_lines == 0 {
-        return (String::new(), !text.is_empty());
-    }
-    let char_unit = |ch: char| -> f32 {
-        if ch.is_ascii() { 0.58 } else { 1.0 }
-    };
-    let cap = line_units.max(3.0);
-    let mut lines: Vec<String> = vec![String::new()];
-    let mut cur_w = 0.0f32;
-    let mut truncated = false;
-    let mut chars = text.chars().peekable();
-    while let Some(ch) = chars.next() {
-        if ch == '\n' {
-            if lines.len() >= max_lines {
-                truncated = chars.peek().is_some();
-                break;
-            }
-            lines.push(String::new());
-            cur_w = 0.0;
-            continue;
-        }
-        let w = char_unit(ch);
-        if cur_w + w > cap && !lines.last().unwrap().is_empty() {
-            if lines.len() >= max_lines {
-                truncated = true;
-                break;
-            }
-            lines.push(String::new());
-            cur_w = 0.0;
-        }
-        lines.last_mut().unwrap().push(ch);
-        cur_w += w;
-    }
-    if truncated {
-        if let Some(last) = lines.last_mut() {
-            last.pop();
-            last.push('…');
-        }
-    }
-    (lines.join("\n"), truncated)
+/// 标题大概放不放得下 `max_lines` 行（只用来决定要不要给悬停提示；真正折行、省略交给 gpui，不切断英文单词）。
+pub fn title_overflows(text: &str, max_lines: usize, line_units: f32) -> bool {
+    let units: f32 = text.chars().map(|c| if c.is_ascii() { 0.58 } else { 1.0 }).sum();
+    units > max_lines as f32 * (line_units - 1.0).max(3.0)
 }
 
 pub fn should_show_plan_tip(
@@ -1262,8 +1224,8 @@ pub fn step_look(kind: &str) -> (&'static str, &'static str, u32) {
     match kind {
         "doing" => ("●", "进行中", 0x4a9f7bff),
         "review" => ("◐", "待审核", 0x6c86b6ff),
-        "you" => ("⏸", "待你处理", 0xb5873aff),
-        "waiting" => ("⏸", "等待中", 0x7f86a3ff),
+        "you" => ("!", "待你处理", 0xb5873aff),
+        "waiting" => ("‖", "等待中", 0x7f86a3ff),
         "done" => ("✓", "已完成", 0x7f74b4ff),
         _ => ("○", "未开始", 0x666d8cff),
     }
@@ -2169,7 +2131,7 @@ impl Hub {
                 let avail_w = (NODE_W * scale - pad_x * 2.0 - icon_reserve).max(20.0);
                 let line_units = avail_w / title_size;
                 let max_title_lines = if tiny { 2 } else if far { 3 } else { 2 };
-                let (clamped_title, title_truncated) = clamp_title_lines(&step.title, max_title_lines, line_units);
+                let title_truncated = title_overflows(&step.title, max_title_lines, line_units);
                 let foot_avail_units = (NODE_W * scale - pad_x * 2.0).max(20.0) / foot_size;
                 let show_tip = should_show_plan_tip(scale, title_truncated, &line, foot_avail_units, held);
                 tip_metrics.insert(step.id, (step.title.clone(), line.clone(), held, show_tip));
@@ -2295,10 +2257,12 @@ impl Hub {
                                         .flex_1()
                                         .min_w_0()
                                         .text_size(px(title_size))
-                                        .line_height(px((title_size * 1.4).max(13.0)))
+                                        .line_height(px(title_size * if far { 1.3 } else { 1.45 }))
+                                        .line_clamp(max_title_lines)
+                                        .text_ellipsis()
                                         .font_weight(FontWeight::MEDIUM)
                                         .text_color(if kind == "done" { rgb(0x666d8c) } else { rgba(INK) })
-                                        .child(clamped_title),
+                                        .child(step.title.clone()),
                                 ),
                         )
                         .when(!far, |d| {
@@ -2753,7 +2717,7 @@ impl Hub {
 #[cfg(test)]
 mod tests {
     use super::{
-        clamp_title_lines, flowing_edge_dashes, layout_plan, plan_tip_placement,
+        title_overflows, flowing_edge_dashes, layout_plan, plan_tip_placement,
         reveal_pan_for_node, should_show_plan_tip, step_note_non_empty, steps_signature,
         trace_delay_ms, visible_steps, LayoutNode, GAP_X, GAP_Y, NODE_H, NODE_W, PORT_GAP,
     };
@@ -2878,13 +2842,8 @@ mod tests {
 
     #[test]
     fn title_clamping_and_tip_visibility() {
-        let (short, trunc_short) = clamp_title_lines("短标题", 2, 10.0);
-        assert_eq!(short, "短标题");
-        assert!(!trunc_short);
-
-        let (long, trunc_long) = clamp_title_lines("这是一个非常长的步骤标题用来测试多行折行与截断省略号逻辑", 2, 8.0);
-        assert!(trunc_long);
-        assert!(long.ends_with('…'));
+        assert!(!title_overflows("短标题", 2, 10.0));
+        assert!(title_overflows("这是一个非常长的步骤标题用来测试多行折行与截断省略号逻辑", 2, 8.0));
 
         assert!(!should_show_plan_tip(1.0, false, "张三", 12.0, 0));
         assert!(should_show_plan_tip(0.75, false, "张三", 12.0, 0));

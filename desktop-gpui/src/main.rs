@@ -55,7 +55,6 @@ use types::*;
 use ui::{Face, INK, SANS};
 
 const DEFAULT_DB: &str = r"D:\AI\tongxi\_tmp\gpui\test-data\hub.db";
-const BRAND: &str = include_str!("../../src/assets/brand.svg");
 const BACKDROP_DEBOUNCE_MS: u64 = 80;
 const SEARCH_DEBOUNCE_MS: u64 = 180;
 const BTN_TRANSITION_MS: f32 = 450.0;
@@ -426,7 +425,6 @@ pub struct Hub {
     btn_target: Hsla,
     btn_anim_start: Option<Instant>,
     pulse_frame_pending: bool,
-    pub brand: ImageSource,
     pub theme_id: String,
     pub theme_veil: f32,
     /// 自定义横图画面位置（0..100，默认 30，G-024）与视觉保护标记（G-055）。
@@ -519,7 +517,6 @@ impl Hub {
             motion: motion::MotionController::new(Instant::now()),
             thumbs, scroller, input, search, sidebar_scroll: ScrollHandle::new(), sidebar_scrolled: false, faces: HashMap::new(),
             btn: default_btn, btn_soft: hsla(0., 0., 1., 0.64), btn_from: default_btn, btn_target: default_btn, btn_anim_start: None, pulse_frame_pending: false,
-            brand: ui::svg_image(BRAND).expect("brand.svg"),
             theme_id: "chenwu".into(), theme_veil: 50., theme_focus: 30.0, theme_pastel: true, theme_tinted: false,
             composer_height,
             picture: None, mode: Mode::Cover, veil: backdrop::veil_at(50.), backdrop: None, backdrop_version: 0, backdrop_seq: 0, backdrop_pending: None, modal_backdrop: None, modal_backdrop_seq: 0, modal_backdrop_pending: None,
@@ -1615,7 +1612,7 @@ impl Render for Hub {
         let vp = window.viewport_size();
         let side_w = sidebar::width(f32::from(vp.width));
         let maximized = window.is_maximized();
-        let window_button = |id: &'static str, glyph: &'static str| {
+        let window_button = |id: &'static str, glyph: &'static str, color: Hsla| {
             div()
                 .id(id)
                 .size(px(32.))
@@ -1624,13 +1621,10 @@ impl Render for Hub {
                 .items_center()
                 .justify_center()
                 .cursor_pointer()
-                // □ × 用 Noto Sans SC 会是全角大方块；Chromium 实际落到了 Segoe UI 上，这里也指定它。
-                .font_family("Segoe UI")
-                .text_size(px(15.))
-                .text_color(rgb(0x666d8c))
                 .hover(|d| d.bg(rgba(0xffffffbf)))
-                .child(glyph)
+                .child(ui::icon(glyph, 17., color))
         };
+        let win_ink: Hsla = rgb(0x666d8c).into();
         let main_el = self.main_area(window, cx);
         let main_wrapped = self.motion.apply_view_enter(
             div()
@@ -1749,13 +1743,12 @@ impl Render for Hub {
                     .flex()
                     .gap(px(2.))
                     .child(
-                        window_button("hud", "▣")
-                            .when(hud_active, |d| d.text_color(rgba(ui::ACCENT2)))
+                        window_button("hud", "hud", if hud_active { rgba(ui::ACCENT2).into() } else { win_ink })
                             .tooltip(ui::hover_tip("HUD 模式"))
                             .on_click(cx.listener(|this, _, _, cx| this.toggle_hud(cx))),
                     )
                     .child(
-                        window_button("min", "−")
+                        window_button("min", "win-min", win_ink)
                             .tooltip(ui::hover_tip("最小化到托盘"))
                             .on_click(|_, window, cx| {
                                 if let Some(host) = cx.try_global::<InProcessHost>() {
@@ -1779,25 +1772,23 @@ impl Render for Hub {
                             }),
                     )
                     .child(
-                        window_button("max", if maximized { "❐" } else { "□" })
+                        window_button("max", if maximized { "win-restore" } else { "win-max" }, win_ink)
                             .tooltip(ui::hover_tip(if maximized { "还原窗口" } else { "最大化" }))
                             .on_click(|_, window, _| window.zoom_window()),
                     )
                     .child(
                         div()
                             .id("close")
+                            .group("win-close")
                             .size(px(32.))
                             .rounded(px(8.))
                             .flex()
                             .items_center()
                             .justify_center()
                             .cursor_pointer()
-                            .font_family("Segoe UI")
-                            .text_size(px(15.))
-                            .text_color(rgb(0x666d8c))
-                            .hover(|d| d.bg(rgb(0xd0656b)).text_color(white()))
+                            .hover(|d| d.bg(rgb(0xd0656b)))
                             .tooltip(ui::hover_tip("退出同席"))
-                            .child("×")
+                            .child(ui::icon("close", 16., win_ink).group_hover("win-close", |d| d.text_color(white())))
                             .on_click(|_, _, cx| {
                                 if let Some(host) = cx.try_global::<InProcessHost>() {
                                     host.core.request_quit();
@@ -2518,6 +2509,9 @@ fn main() {
             None
         };
         transport::install(backend, cx);
+        if let Err(e) = cx.text_system().add_fonts(vec![include_bytes!("../assets/LXGWWenKai-Regular.ttf").as_slice().into()]) {
+            log(format!("标题字体没注册上，用系统字体：{e}"));
+        }
         let theme = Theme::global_mut(cx);
         theme.font_family = SANS.into();
         theme.font_size = px(14.);
@@ -2749,8 +2743,6 @@ mod tests {
         // #brand 外层和按钮自身不得在 Drag 内，Drag 只在 brand-drag 与 brand-drag-spacer 上。
         let before_brand_drag = brand_src.split(r#".id("brand-drag")"#).next().unwrap();
         assert!(!before_brand_drag.contains("WindowControlArea::Drag"));
-        let app_version_segment = brand_src.split(r#".id("app-version")"#).nth(1).unwrap().split(r#".id("brand-drag-spacer")"#).next().unwrap();
-        assert!(!app_version_segment.contains("WindowControlArea::Drag"));
         let new_conv_segment = brand_src.split(r#".id("new-conversation")"#).nth(1).unwrap().split(r#".child(icon("search""#).next().unwrap();
         assert!(!new_conv_segment.contains("WindowControlArea::Drag"));
     }

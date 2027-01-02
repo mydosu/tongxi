@@ -16,6 +16,8 @@ pub const LINE: u32 = 0x767eac24; // --glass-line rgb(118 126 172 / .14)
 pub const ACCENT2: u32 = 0x7f74b4ff;
 pub const SANS: &str = "Noto Sans SC";
 pub const MONO: &str = "Cascadia Code";
+/// 手写标题字（霞鹜文楷，随程序带，main.rs 启动时注册）：只用在品牌字、页面标题、弹窗标题和空状态那一句，正文不用。
+pub const HAND: &str = "LXGW WenKai";
 
 // 输入框自动增高与拖拽调高常量（main.ts resizeComposer + COMPOSER_HEIGHT，G-027）
 pub const COMPOSER_HEIGHT_KEY: &str = "hub.composerHeight";
@@ -50,6 +52,10 @@ fn icon_svg(name: &str) -> &'static str {
         "panel" => r#"<rect x="3" y="4" width="18" height="16" rx="3"/><path d="M15 4v16"/>"#,
         "camera" => r#"<path d="M4 8.5A2.5 2.5 0 0 1 6.5 6h1.3l1.4-2h5.6l1.4 2h1.3A2.5 2.5 0 0 1 20 8.5v8a2.5 2.5 0 0 1-2.5 2.5h-11A2.5 2.5 0 0 1 4 16.5z"/><circle cx="12" cy="12.5" r="3.2"/>"#,
         "chevron" => r#"<path d="M9 5.25 15.75 12 9 18.75"/>"#, // 展开钮：16×16 viewBox 的 M6 3.5 10.5 8 6 12.5 放大到 24
+        "win-min" => r#"<path d="M6.5 12h11"/>"#,
+        "win-max" => r#"<rect x="6.5" y="6.5" width="11" height="11" rx="2"/>"#,
+        "win-restore" => r#"<rect x="5.5" y="8.5" width="10" height="10" rx="2"/><path d="M9 5.5h7.5a2 2 0 0 1 2 2V15"/>"#,
+        "hud" => r#"<rect x="3.5" y="5" width="17" height="14" rx="3"/><path d="M8 15h8"/>"#,
         "down" => r#"<path d="M6 9.5 12 15.5 18 9.5"/>"#,
         "up" => r#"<path d="M6 14.5 12 8.5 18 14.5"/>"#,
         _ => r#"<path d="M21 11.5a8.5 8.5 0 0 1-8.5 8.5H4l-2 2v-9.5A8.5 8.5 0 0 1 10.5 4h2A8.5 8.5 0 0 1 21 11.5Z"/>"#,
@@ -405,26 +411,14 @@ pub fn face_with_badge(
 /// 未自定头像的群聊双成员叠放头像（`.avatar.group-avatar.paired`，theme.css:868-871，G-031）。
 #[allow(dead_code)]
 pub fn paired_group_face(a: &Face, b: &Face, size: f32) -> AnyElement {
-    paired_group_face_with_badges(a, b, size, None, None, white())
-}
-
-/// 带可选右下角工位角标的群聊双成员叠放头像（R2-2）。
-pub fn paired_group_face_with_badges(
-    a: &Face,
-    b: &Face,
-    size: f32,
-    badge_a: Option<&str>,
-    badge_b: Option<&str>,
-    btn: Hsla,
-) -> AnyElement {
     let sub = (size * 0.66).round();
     let rad = (sub * 0.35).round();
     div()
         .relative()
         .size(px(size))
         .flex_none()
-        .child(div().absolute().top_0().left_0().child(face_with_badge(a, sub, rad, 1.5, badge_a, btn)))
-        .child(div().absolute().bottom_0().right_0().child(face_with_badge(b, sub, rad, 1.5, badge_b, btn)))
+        .child(div().absolute().top_0().left_0().child(face(a, sub, rad, 1.5)))
+        .child(div().absolute().bottom_0().right_0().child(face(b, sub, rad, 1.5)))
         .into_any_element()
 }
 
@@ -461,9 +455,9 @@ pub fn title_block(title: impl Into<SharedString>, subtitle: impl Into<SharedStr
         .min_w_0()
         .child(
             div()
-                .text_size(px(17.))
+                .font_family(HAND)
+                .text_size(px(18.5))
                 .line_height(px(25.))
-                .font_weight(FontWeight::SEMIBOLD)
                 .text_color(rgba(INK))
                 .truncate()
                 .child(title.into()),
@@ -477,6 +471,11 @@ pub fn title_block(title: impl Into<SharedString>, subtitle: impl Into<SharedStr
                 .truncate()
                 .child(subtitle.into()),
         )
+}
+
+/// 空状态里的一句话（欢迎语、启动出错）。
+pub fn hand_line(text: impl Into<SharedString>) -> Div {
+    div().font_family(HAND).text_size(px(22.)).line_height(px(32.)).text_color(rgb(0x4b5373)).child(text.into())
 }
 
 /// 次按钮在页头里的样子（.header-actions .secondary）：透明底、11px、悬停淡白。
@@ -699,9 +698,9 @@ pub fn modal_shell(
                                 .gap(px(8.))
                                 .child(
                                     div()
-                                        .text_size(px(20.))
-                                        .line_height(px(28.))
-                                        .font_weight(FontWeight::MEDIUM)
+                                        .font_family(HAND)
+                                        .text_size(px(22.))
+                                        .line_height(px(30.))
                                         .text_color(rgba(INK))
                                         .child(title.into()),
                                 )
@@ -718,6 +717,7 @@ pub fn modal_shell(
                         .child(
                             div()
                                 .id("modal-close-btn")
+                                .mr(px(-7.))
                                 .size(px(32.))
                                 .flex_none()
                                 .rounded(px(8.))

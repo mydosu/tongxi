@@ -1,3 +1,5 @@
+/* 手写标题字（霞鹜文楷子集，OFL，许可见 desktop-gpui/assets/OFL-LXGWWenKai.txt）：品牌字、页面与弹窗标题、空状态那一句，正文不用。 */
+@font-face { font-family: HubHand; src: url('./assets/LXGWWenKai-Regular.woff2') format('woff2'); font-display: swap; }
 @font-face { font-family: HubSans; src: local('Segoe UI Variable Text'), local('Segoe UI'); }
 :root { font-family: 'Noto Sans SC', 'MiSans', HubSans, 'Microsoft YaHei UI', 'Microsoft YaHei', sans-serif; color: #303844; background: #f8f9fb; font-synthesis: none; text-rendering: optimizeLegibility; -webkit-font-smoothing: antialiased; font-size: 14px; --accent: #33383e; --line: #e3e5e8; --muted: #848990; }
 * { box-sizing: border-box; }
@@ -60,9 +62,10 @@ body.maximized .resize-edge { display: none; }
 .model-setting-note { color: #767b83; font-size: 12px; line-height: 1.7; }
 .sidebar { background: #edeff1; border-right: 1px solid #dddfe3; display: flex; flex-direction: column; padding: 26px 16px 0; min-height: 0; }
 .brand { display: flex; align-items: center; gap: 11px; padding: 0 8px 32px; }
-.brand-mark { width: 40px; height: 40px; flex-shrink: 0; }
+/* 不用文字标的地方（连接提示页）才出图形标。 */
+.brand-mark { width: 64px; height: 64px; flex-shrink: 0; }
+.brand strong, .chat-header h1, .modal h2, .welcome h2, .no-selection h1, .project-agent-chat-empty h2, .services-intro h2 { font-family: HubHand, 'Noto Sans SC', 'Microsoft YaHei', sans-serif; font-weight: 400 !important; letter-spacing: .02em; }
 .brand strong { font-size: 24px; letter-spacing: 2px; display: block; line-height: 1.25; }
-.brand div > span { font-size: 9px; letter-spacing: 2.7px; color: #898e94; }
 .version { margin-left: auto; font-size: 11px; color: #8f949b; border: 1px solid #d4d7db; border-radius: 5px; padding: 3px 5px; background: none; cursor: pointer; font-family: inherit; }
 .version:hover { color: #5d636b; border-color: #b9bdc3; }
 .version.has-update { color: #6d5fb0; border-color: rgb(165 152 216 / .7); background: rgb(165 152 216 / .12); }
@@ -81,10 +84,6 @@ body.maximized .resize-edge { display: none; }
 .filters { display: grid; grid-template-columns: repeat(3, 1fr); padding: 4px; background: #e3e6e8; border-radius: 8px; margin-top: 15px; gap: 3px; }
 .filters button { padding: 6px; font-size: 11px; color: #797f88; border-radius: 5px; }
 .filters button.selected { background: #f9f9fa; color: #3f454e; box-shadow: 0 1px 3px rgba(44, 48, 54, .10); }
-.list-label { display: flex; align-items: center; justify-content: space-between; margin: 25px 8px 10px; font-size: 10px; color: #8d949e; letter-spacing: .6px; }
-.list-label button { font-size: 10px; display: flex; gap: 4px; align-items: center; }
-.list-label button .icon { width: 13px; height: 13px; }
-.list-label button.active { color: #3f444c; }
 .conversation-list { overflow: auto; flex: 1; margin: 0 -7px; padding: 0 7px 16px; }
 .conversation { display: flex; width: 100%; align-items: center; gap: 10px; text-align: left; border-radius: 10px; padding: 13px 10px; margin-bottom: 5px; border: 1px solid transparent; }
 .conversation-branch { margin-bottom: 5px; }

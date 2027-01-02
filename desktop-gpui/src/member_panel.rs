@@ -1538,8 +1538,8 @@ impl Hub {
                         .opacity(drawer_frame.opacity)
                         .rounded(px(18.))
                         // theme.css:182-184：rgb(250 250 255 / .9) + backdrop-filter: blur(22px)。
-                        // GPUI 这一层没有背景模糊，90% 会把后面的紫钮轮廓透出来（v4 审图 13/14），把那档模糊折算成不透明度：97%。
-                        .bg(rgba(0xfafafff7))
+                        // GPUI 这一层没有背景模糊，90% 会把后面的紫钮轮廓透出来（v4 审图 13/14），再薄的底也会透出重影，所以基本不透明。
+                        .bg(rgba(0xfafafffe))
                         .border_1()
                         .border_color(rgba(0xffffffe6))
                         // d2ae647: .members-panel { box-shadow: none; }
@@ -1567,7 +1567,7 @@ impl Hub {
                                 .flex()
                                 .items_center()
                                 .justify_between()
-                                .child(div().text_size(px(13.)).font_weight(FontWeight::SEMIBOLD).text_color(rgba(INK)).child(panel_title))
+                                .child(div().font_family(ui::HAND).text_size(px(18.)).line_height(px(25.)).text_color(rgba(INK)).child(panel_title))
                                 .child(
                                     div()
                                         .id("close-members")

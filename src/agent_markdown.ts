@@ -4,9 +4,9 @@ const LOCAL_LINK = /(!?)\[([^\]\n]*)\]\(<?((?:[A-Za-z]:[\\/]|\\\\|file:\/\/\/)[^
 /** Small, escaped text renderer. Native output cannot insert HTML or scripts. */
 export function agentMarkdown(text: string, escape: (value: string | number) => string): string {
   const inline = (line: string) => line.split(/(`[^`]*`)/g).map(piece => piece.startsWith('`') && piece.endsWith('`')
-    ? `<code>${escape(piece.slice(1, -1))}</code>`
-    : withMath(piece, localFiles)).join('');
-  const bold = (plain: string) => escape(plain).replace(/\*\*([^*\n]+)\*\*/g, '<strong>$1</strong>');
+    // 代码里的星号转义掉，最后统一找 **…**，这样粗体里可以夹代码。
+    ? `<code>${escape(piece.slice(1, -1)).replace(/\*/g, '&#42;')}</code>`
+    : withMath(piece, localFiles)).join('').replace(/\*\*([^*\n]+)\*\*/g, '<strong>$1</strong>');
   // 成员发图发文件：`![说明](本机绝对路径)` 显示图片，`[文件名](本机绝对路径)` 显示成可定位的文件。
   function localFiles(plain: string) {
     let html = '', last = 0;
@@ -14,7 +14,7 @@ export function agentMarkdown(text: string, escape: (value: string | number) => 
       let path = match[3].trim();
       if (path.startsWith('file:///')) try { path = decodeURIComponent(path.slice(8)); } catch { path = path.slice(8); }
       const label = match[2].trim() || path.split(/[\\/]/).pop() || path;
-      html += bold(plain.slice(last, match.index)) + (match[1]
+      html += escape(plain.slice(last, match.index)) + (match[1]
         ? `<img class="md-image" data-local-image="${escape(path)}" alt="${escape(label)}" title="${escape(path)}">`
         // 手机上没有资源管理器：文件只显示名字，不给「在本机定位」的按钮（网关也不放开 reveal_file）。
         : isRemote
@@ -22,7 +22,7 @@ export function agentMarkdown(text: string, escape: (value: string | number) => 
           : `<button type="button" class="md-file" data-local-file="${escape(path)}" title="${escape(path)}"><span aria-hidden="true">▤</span>${escape(label)}</button>`);
       last = match.index! + match[0].length;
     }
-    return html + bold(plain.slice(last));
+    return html + escape(plain.slice(last));
   }
   const output: string[] = [];
   let paragraph: string[] = [];

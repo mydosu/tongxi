@@ -1586,7 +1586,7 @@ impl Hub {
         if let Some(el) = self.render_native_sessions_modal(cx) {
             out.push(el);
         }
-        if let Some(el) = self.render_dialogs_modal(cx) {
+        if let Some(el) = self.render_dialogs_modal(window, cx) {
             out.push(el);
         }
         if let Some(el) = self.render_conversation_context_menu(window, cx) {
@@ -2032,9 +2032,9 @@ impl Hub {
         )
     }
 
-    pub fn render_dialogs_modal(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
+    pub fn render_dialogs_modal(&mut self, window: &Window, cx: &mut Context<Self>) -> Option<AnyElement> {
         match self.dialogs.active.as_ref()? {
-            ActiveDialog::NewConversation(_) => self.render_new_conversation_modal(cx),
+            ActiveDialog::NewConversation(_) => self.render_new_conversation_modal(f32::from(window.viewport_size().height), cx),
             ActiveDialog::ProjectBinding(_) => self.render_project_binding_modal(cx),
             ActiveDialog::ConversationActions(_) => self.render_conversation_actions_modal(cx),
             ActiveDialog::DeleteConfirm(_) => self.render_delete_confirm_modal(cx),
@@ -2101,7 +2101,7 @@ impl Hub {
         .into_any_element()
     }
 
-    fn render_new_conversation_modal(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
+    fn render_new_conversation_modal(&mut self, vp_h: f32, cx: &mut Context<Self>) -> Option<AnyElement> {
         let Some(ActiveDialog::NewConversation(m)) = self.dialogs.active.as_ref() else {
             return None;
         };
@@ -2179,10 +2179,8 @@ impl Hub {
                     .px(px(12.))
                     .py(px(10.))
                     .rounded(px(9.))
-                    .border_1()
-                    .border_color(if checked { btn.opacity(0.55) } else { rgba(LINE).into() })
-                    .bg(if checked { btn.opacity(0.16) } else { rgba(0xffffffb8).into() })
-                    .hover(|d| d.bg(rgba(0xffffffeb)))
+                    .when(checked, |d| d.bg(btn.opacity(0.14)))
+                    .when(!checked, |d| d.hover(|d| d.bg(rgba(0x767eac14))))
                     .flex()
                     .items_center()
                     .gap(px(11.))
@@ -2268,11 +2266,12 @@ impl Hub {
                     .child(
                         div()
                             .id("new-conv-members")
-                            .max_h(px(370.))
+                            // 窗口矮时列表让出高度，底下的「创建会话」始终露着（弹窗限高是窗口的 90%，其余部分约 430）。
+                            .max_h(px((vp_h * 0.9 - 430.).clamp(150., 370.)))
                             .overflow_y_scroll()
                             .flex()
                             .flex_col()
-                            .gap(px(9.))
+                            .gap(px(3.))
                             .children(member_rows),
                     ),
             )

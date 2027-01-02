@@ -2184,30 +2184,15 @@ impl Hub {
                 let aid_setup = id.clone();
                 let aid_rb = id.clone();
                 let docs = docs_url.clone();
-                d.child(
-                    deferred(
+                d.child(crate::ui::dropdown_overlay(
+                    format!("svc-menu-pop-{id}"),
+                    34.,
+                    176.,
+                    280.,
                         div()
-                            .id(SharedString::from(format!("svc-menu-pop-{id}")))
-                            .absolute()
-                            .right_0()
-                            .bottom(px(38.))
-                            .w(px(176.))
-                            .p(px(6.))
-                            .rounded(px(12.))
-                            .bg(rgba(0xfbfbfffa))
-                            .border_1()
-                            .border_color(rgba(0xffffffeb))
-                            .shadow(vec![BoxShadow {
-                                color: rgba(0x464a8233).into(),
-                                offset: point(px(0.), px(16.)),
-                                blur_radius: crate::ui::css_blur(40.),
-                                spread_radius: px(0.),
-                                inset: false,
-                            }])
                             .flex()
                             .flex_col()
                             .gap(px(2.))
-                            .on_click(|_, _, cx| cx.stop_propagation())
                             .child(
                                 menu_item(format!("m-chk-{id}"), if checking { "检查中…" } else { "检查更新" }, checking || connection == "connecting")
                                     .when(!checking && connection != "connecting", |d| {
@@ -2270,10 +2255,9 @@ impl Hub {
                                             }))
                                         }),
                                 )
-                            }),
-                    )
-                    .with_priority(1),
-                )
+                            })
+                            .into_any_element(),
+                ))
             });
 
         // 受管更新版本行（DSH / Codex）
@@ -2353,7 +2337,7 @@ impl Hub {
 
         let header = page_header(
             narrow,
-            div().text_size(px(17.)).line_height(px(25.)).font_weight(FontWeight::SEMIBOLD).text_color(rgba(INK)).child("成员与服务"),
+            div().font_family(ui::HAND).text_size(px(18.5)).line_height(px(25.)).text_color(rgba(INK)).child("成员与服务"),
             div()
                 .flex()
                 .items_center()

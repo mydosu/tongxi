@@ -24,10 +24,7 @@ pub fn message_page(title: &str, text: String) -> Div {
         .text_color(rgba(INK))
         .when(!title.is_empty(), |d| {
             d.child(
-                div()
-                    .text_size(px(20.))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .child(title.to_string()),
+                crate::ui::hand_line(title.to_string()),
             )
         })
         .child(
@@ -138,10 +135,7 @@ pub fn error_page_with_retry(
         .px(px(24.))
         .text_color(rgba(INK))
         .child(
-            div()
-                .text_size(px(20.))
-                .font_weight(FontWeight::SEMIBOLD)
-                .child(title.to_string()),
+            crate::ui::hand_line(title.to_string()),
         )
         .child(
             div()

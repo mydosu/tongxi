@@ -76,22 +76,20 @@ html:not([data-hud]) .window-controls #hud-toggle.active { color: var(--accent-2
 /* ---------- 侧栏 ---------- */
 html:not([data-hud]) .brand { padding: 2px 6px 16px; gap: 10px; }
 html:not([data-hud]) .brand #new-conversation { margin-left: 2px; width: 32px; height: 32px; flex-shrink: 0; }
-html:not([data-hud]) .brand-mark { width: 34px; height: 34px; }
-html:not([data-hud]) .brand strong { font-size: 19px; letter-spacing: 3px; background: linear-gradient(120deg, #4f587f, #8a7cc0); -webkit-background-clip: text; background-clip: text; color: transparent; }
-html:not([data-hud]) .brand div > span { font-size: 8.5px; white-space: nowrap; }
-html:not([data-hud]) .brand > div { flex: 1; min-width: 0; }
+html:not([data-hud]) .brand strong { flex: 1; padding-left: 4px; font-size: 24px; letter-spacing: 4px; background: linear-gradient(120deg, #4f587f, #8a7cc0); -webkit-background-clip: text; background-clip: text; color: transparent; }
 html:not([data-hud]) .version { border-color: var(--glass-line); background: rgb(255 255 255 / .4); font-size: 11px; }
 html:not([data-hud]) .sidebar-top { padding: 0 6px 10px; }
 html:not([data-hud]) .search { padding: 8px 10px; border-radius: var(--r-m); background: rgb(255 255 255 / .6); border-color: var(--glass-edge); box-shadow: inset 0 1px 2px rgb(90 96 150 / .06); transition: border-color .15s, box-shadow .15s; }
 html:not([data-hud]) .search:focus-within { border-color: rgb(165 152 216 / .7); box-shadow: 0 0 0 3px rgb(165 152 216 / .18); }
-html:not([data-hud]) .filters { margin-top: 8px; padding: 3px; border-radius: 11px; background: rgb(255 255 255 / .34); border: 1px solid rgb(255 255 255 / .55); }
-html:not([data-hud]) .filters button { padding: 4px; font-size: 12px; border-radius: var(--r-s); }
-html:not([data-hud]) .filters button.selected { background: rgb(255 255 255 / .92); color: var(--ink-2); box-shadow: 0 2px 8px rgb(96 100 160 / .12); }
-html:not([data-hud]) .list-label { margin: 18px 6px 8px; font-size: 12px; }
+html:not([data-hud]) .filters { display: flex; align-items: center; gap: 2px; margin: 12px 0 6px; padding: 0; background: none; }
+html:not([data-hud]) .filters button { padding: 5px 11px; font-size: 12px; border-radius: 9px; }
+html:not([data-hud]) #archive-filter { display: flex; align-items: center; gap: 5px; margin-left: auto; padding-inline: 8px; }
+html:not([data-hud]) #archive-filter .icon { width: 15px; height: 15px; }
+html:not([data-hud]) #archive-filter:not(.selected) span { display: none; }
+html:not([data-hud]) .filters button.selected { background: color-mix(in srgb, var(--btn, hsl(248 34% 64%)) 14%, transparent); color: var(--ink-2); box-shadow: none; }
 html:not([data-hud]) .conversation { position: relative; padding: 10px; border-radius: var(--r-m); margin-bottom: 3px; transition: background .18s, box-shadow .18s, transform .18s var(--ease); }
 html:not([data-hud]) .conversation:hover { background: rgb(255 255 255 / .5); transform: translateX(2px); }
 html:not([data-hud]) .conversation.active { background: rgb(255 255 255 / .86); border-color: rgb(255 255 255 / .95); box-shadow: 0 6px 20px rgb(98 96 168 / .13); transform: none; }
-html:not([data-hud]) .conversation.active::before { content: ''; position: absolute; left: 0; top: 13px; bottom: 13px; width: 3px; border-radius: 3px; background: linear-gradient(var(--lilac), var(--ice)); }
 html:not([data-hud]) .conversation-title { font-size: 13px; }
 html:not([data-hud]) .conversation-preview { font-size: 12px; }
 html:not([data-hud]) .conversation-meta, html:not([data-hud]) .conversation-meta small { font-size: 11px; }
@@ -112,7 +110,7 @@ html:not([data-hud]) .local-indicator .status-dot { background: #8fc3a9; box-sha
 
 /* ---------- 标题行 ---------- */
 html:not([data-hud]) .chat-header { height: 68px; padding: 0 184px 0 24px; border-bottom-color: var(--glass-line); }
-html:not([data-hud]) .chat-header h1 { font-size: 17px; }
+html:not([data-hud]) .chat-header h1 { font-size: 18.5px; }
 html:not([data-hud]) .chat-header p { margin-top: 4px; font-size: 12px; }
 html:not([data-hud]) .header-actions { gap: 8px; }
 html:not([data-hud]) .header-actions .secondary { padding: 7px 12px; border-radius: var(--r-s); }
@@ -284,12 +282,10 @@ html:not([data-hud]) .message.own.arrive, html:not([data-hud]) .project-team-mes
 html:not([data-hud]) .conversation-item, html:not([data-hud]) .project-module-row { position: relative; z-index: 1; }
 .nav-glider { position: absolute; z-index: 0; pointer-events: none; box-sizing: border-box; }
 .nav-glider.card { border-radius: var(--r-m); background: rgb(255 255 255 / .86); border: 1px solid rgb(255 255 255 / .95); box-shadow: 0 6px 20px rgb(98 96 168 / .13), inset 0 1px 0 #fff; }
-.nav-glider.card::before { content: ''; position: absolute; left: -1px; top: 12px; bottom: 12px; width: 3px; border-radius: 3px; background: linear-gradient(var(--lilac), var(--ice)); }
 .nav-glider.module { border-radius: var(--r-s); background: rgb(255 255 255 / .88); box-shadow: 0 2px 10px rgb(96 100 160 / .1); }
 /* 选中态不渐变底色：滑块一停，卡片的底色要当场接上，渐变会让它闪一下。 */
 html:not([data-hud]) .conversation.active, html:not([data-hud]) .project-module-row.active { transition: transform .18s var(--ease); }
 html:not([data-hud]) .conversation.active.gliding, html:not([data-hud]) .project-module-row.active.gliding { background: transparent; border-color: transparent; box-shadow: none; }
-html:not([data-hud]) .conversation.active.gliding::before { opacity: 0; }
 /* 折叠块（思考、工具记录、计划……）展开收起都顺滑：高度在 0 和 auto 之间过渡。 */
 html:not([data-hud]) { interpolate-size: allow-keywords; }
 html:not([data-hud]) details::details-content { block-size: 0; overflow: clip; transition: block-size .3s var(--ease), content-visibility .3s allow-discrete; }
@@ -426,10 +422,9 @@ html:not([data-hud]) .chat-heading { flex: 1; }
 .tool-chip { display: inline-flex; align-items: center; gap: 7px; max-width: 100%; min-width: 0; padding: 6px 10px 6px 12px; border-radius: 999px; font-size: 12px; color: var(--ink-2);
   background: rgb(255 255 255 / .55); border: 1px solid rgb(255 255 255 / .9); box-shadow: 0 1px 3px rgb(90 96 150 / .07); }
 .tool-chip:hover, .tool-chip[aria-expanded="true"] { background: rgb(255 255 255 / .92); box-shadow: 0 0 0 3px rgb(165 152 216 / .16); }
-.tool-chip .chip-label { font-size: 11px; color: var(--faint); letter-spacing: .5px; }
+.tool-chip .chip-label { flex: none; font-size: 11px; color: var(--faint); letter-spacing: .5px; }
 .tool-chip .chip-value { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.tool-chip .chip-caret { font-size: 12px; color: var(--faint); transition: transform .18s; }
-.tool-chip[aria-expanded="true"] .chip-caret { transform: rotate(180deg); }
+.tool-chip .chip-caret { display: none; }
 /* 浮层的位置和外观开着关着都在（关的时候本来就 display:none），收起时才能就地淡出而不是先掉回文档流。 */
 .tool-pop { display: none !important; opacity: 0; translate: 0 -6px; scale: .98; transform-origin: 0 0;
   transition: opacity .14s ease, translate .18s var(--ease), scale .18s var(--ease), display .18s allow-discrete; }
@@ -560,7 +555,7 @@ html:not([data-hud]) .fact-row > .status-dot.muted { background: #c6c9d8; box-sh
 html:not([data-hud]) .conversation-meta, html:not([data-hud]) .conversation-meta small { font-size: 12px; }
 html:not([data-hud]) .conversation-meta small { color: var(--faint); }
 html:not([data-hud]) .conversation-preview { font-size: 12px; color: #8b90a8; }
-html:not([data-hud]) .local-indicator, html:not([data-hud]) .list-label { font-size: 12px; }
+html:not([data-hud]) .local-indicator { font-size: 12px; }
 html:not([data-hud]) .chat-header p { font-size: 12px; color: var(--muted); }
 html:not([data-hud]) .message-author { font-size: 12px; }
 html:not([data-hud]) .message-author time, html:not([data-hud]) .message-delivery, html:not([data-hud]) .date-divider { font-size: 12px; color: var(--faint); }
@@ -807,8 +802,8 @@ html:not([data-hud]) { --glass: rgb(255 255 255 / .42); }
 html:not([data-hud]) .main { background: rgb(255 255 255 / .32); }
 html:not([data-hud]) .sidebar { box-shadow: 0 10px 30px rgb(86 92 150 / .08), inset 0 1px 0 rgb(255 255 255 / .8); }
 /* 渐变标题是模板味的来源之一，回到纯色。 */
-.no-selection h1 { background: none; color: var(--ink); font-size: 20px; font-weight: 600; }
-.welcome h2 { font-size: 18px; font-weight: 600; margin: 4px 0 14px; color: var(--ink-2); }
+.no-selection h1 { background: none; color: var(--ink); font-size: 22px; }
+.welcome h2 { font-size: 22px; margin: 4px 0 14px; color: var(--ink-2); }
 .albion-hero.small { width: 96px; height: 96px; margin-bottom: 12px; }
 /* 消息：自己的话不铺满整行，行距收紧。 */
 html:not([data-hud]) .message { max-width: min(72%, 680px); margin-bottom: 16px; }
@@ -1012,7 +1007,6 @@ html:not([data-hud]) .handoff-body { color: var(--ink); font-size: 14px; line-he
 /* 侧栏选中也扁平：不再是浮起的白卡片加投影，改铺一层按钮色淡底，左边细条也换成按钮色；滑块跟着一起换，滑行和停下看起来是同一块。 */
 @media (min-width: 601px) {
   html:not([data-hud]) :is(.conversation.active, .nav-glider.card, .project-module-row.active, .nav-glider.module) { background: color-mix(in srgb, var(--btn, hsl(248 34% 64%)) 14%, transparent); border-color: transparent; box-shadow: none; }
-  html:not([data-hud]) :is(.conversation.active, .nav-glider.card)::before { background: var(--btn, hsl(248 34% 64%)); }
 }
 
 /* 换主题时按钮色渐变过去，不是一下跳色：把 --btn 注册成颜色才能过渡。初值和各处 var() 的兜底色一致。 */
@@ -1077,8 +1071,6 @@ html:not([data-hud]) { transition: --btn .45s var(--ease), --btn-hover .45s var(
   html:not([data-hud]) :is(#app-version, #new-conversation, .chat-header .header-actions .secondary, .chat-header .secondary):hover:not(:disabled) { background: rgb(255 255 255 / .55); border-color: transparent; }
   html:not([data-hud]) .search { background: rgb(255 255 255 / .35); border-color: transparent; box-shadow: none; transition: border-color .15s; }
   html:not([data-hud]) .search:focus-within { border-color: var(--btn, hsl(248 34% 64%)); box-shadow: none; }
-  html:not([data-hud]) .filters { background: transparent; border-color: transparent; }
-  html:not([data-hud]) .filters button.selected { background: color-mix(in srgb, var(--btn, hsl(248 34% 64%)) 14%, transparent); box-shadow: none; }
 }
 
 /* 成员与服务页本身：页内的次级按钮（重新扫描、保存、切换、复制访问地址、重置令牌）和标题栏一样常态透明、悬停浮淡底，

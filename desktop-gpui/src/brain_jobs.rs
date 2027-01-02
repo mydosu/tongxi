@@ -713,9 +713,9 @@ impl Hub {
             .min_w_0()
             .child(
                 div()
-                    .text_size(px(17.))
+                    .font_family(ui::HAND)
+                    .text_size(px(18.5))
                     .line_height(px(25.))
-                    .font_weight(FontWeight::SEMIBOLD)
                     .text_color(rgba(INK))
                     .truncate()
                     .child(format!("{}任务", ld(&leader, false, true))),

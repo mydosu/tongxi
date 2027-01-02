@@ -13,7 +13,7 @@ use std::{
 
 use gpui_kit::*;
 
-use crate::ui::{MONO, SANS};
+use crate::ui::{HAND, MONO, SANS};
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Kind {
@@ -23,6 +23,8 @@ pub enum Kind {
     Code,
     /// 块级等宽正文（代码块、思考过程、工具输入输出）：按原字号与给定颜色排，不画行内胶囊底。
     Mono,
+    /// 手写标题字（品牌字）。
+    Hand,
 }
 
 #[derive(Clone, Debug)]
@@ -93,14 +95,14 @@ impl Paragraph {
         p.wrap = false;
         p
     }
-    /// 带字间距的短标签（侧栏「AGENT HUB」「最近会话」、品牌字）：按内容宽，不折行，不参与正文拖选。
-    pub fn letters(text: &str, size: f32, line_height: f32, spacing: f32, weight: FontWeight, colors: Vec<Hsla>) -> Self {
+    /// 带字间距的手写短标签（侧栏品牌字）：按内容宽，不折行，不参与正文拖选。
+    pub fn letters(text: &str, size: f32, line_height: f32, spacing: f32, colors: Vec<Hsla>) -> Self {
         Self {
-            spans: Rc::new(vec![Span { text: text.into(), kind: Kind::Plain }]),
+            spans: Rc::new(vec![Span { text: text.into(), kind: Kind::Hand }]),
             size,
             line_height,
             spacing,
-            weight,
+            weight: FontWeight::NORMAL,
             colors: Rc::new(colors),
             block: false,
             wrap: false,
@@ -174,7 +176,7 @@ pub fn break_lines(glyphs: &[Glyph], width: f32) -> Vec<Line> {
 }
 
 fn font_for(kind: Kind, weight: FontWeight) -> Font {
-    let mut f = font(if matches!(kind, Kind::Code | Kind::Mono) { MONO } else { SANS });
+    let mut f = font(match kind { Kind::Code | Kind::Mono => MONO, Kind::Hand => HAND, _ => SANS });
     f.weight = if kind == Kind::Bold { FontWeight::BOLD } else { weight };
     f
 }
@@ -973,7 +975,8 @@ impl Element for Paragraph {
         let metrics = |kind: Kind| {
             let id = ts.resolve_font(&font_for(kind, self.weight));
             let size = px(self.span_size(kind));
-            (f32::from(ts.ascent(id, size)), f32::from(ts.descent(id, size)))
+            // gpui 给的下沉量在 Windows 上是负数；不取正，代码底框会矮一截、整体偏低。
+            (f32::from(ts.ascent(id, size)), f32::from(ts.descent(id, size)).abs())
         };
         let (asc, desc) = metrics(Kind::Plain);
         let (code_asc, code_desc) = metrics(Kind::Code);

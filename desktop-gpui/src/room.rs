@@ -242,7 +242,7 @@ impl Hub {
         let blocked = handed || (!steering && busy) || connection != "connected";
         let f = self.agent_face(&agent);
         let connecting = connection == "connecting";
-        let header = page_header(narrow, div().flex().items_center().gap(px(13.)).child(ui::face(&f, 35., 11., 1.5)).child(title_block(name.clone(), format!("{project} · 专属会话"))),
+        let header = page_header(narrow, div().flex().items_center().min_w_0().gap(px(13.)).child(ui::face(&f, 35., 11., 1.5)).child(title_block(name.clone(), format!("{project} · 专属会话"))),
             div().flex().items_center().gap(px(8.))
                 // 连接状态（窗口宽 ≤980 时隐藏，theme.css @media max-width 980）。
                 .when(!narrow, |d| d.child(div().flex().items_center().gap(px(6.)).text_size(px(12.)).text_color(rgb(0x666d8c))
@@ -301,7 +301,7 @@ impl Hub {
             })
             .flex_1().min_h_0();
         let welcome = div().flex_1().min_h_0().flex().flex_col().items_center().justify_center().gap(px(10.))
-            .child(div().text_size(px(18.)).font_weight(FontWeight::SEMIBOLD).text_color(rgb(0x4b5373)).child(format!("与 {name} 一起工作")))
+            .child(ui::hand_line(format!("与 {name} 一起工作")))
             .child(div().text_size(px(13.)).line_height(px(21.)).text_color(rgb(0x878d96)).flex().flex_col().items_center()
                 .child("在这里直接交给它一项任务。").child("项目执行的思考、工具和回复也会显示在这条会话中。"));
         let tray = crate::attachments::composer_tray(self, &chat, &self.thumbs, cx);

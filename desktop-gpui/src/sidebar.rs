@@ -323,46 +323,21 @@ impl Hub {
                     }
                 }),
             )
-            // 顶部：logo+标题、弹性拖动占位在版本按钮前（G-035），版本按钮紧挨「+」且不挂 Drag。
+            // 顶部：手写品牌字、弹性拖动占位、「+」。
             .child(
                 div()
                     .id("brand")
                     .flex()
                     .items_center()
-                    .gap(px(10.))
-                    .pt(px(2.))
-                    .px(px(6.))
-                    .pb(px(16.))
+                    .pl(px(10.))
+                    .pr(px(2.))
+                    .pb(px(14.))
                     .child(
                         div()
                             .id("brand-drag")
-                            .flex()
-                            .items_center()
-                            .gap(px(10.))
                             .window_control_area(WindowControlArea::Drag)
                             .tooltip(ui::hover_tip("拖动窗口，双击最大化"))
-                            .child(img(self.brand.clone()).size(px(34.)).flex_none())
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_col()
-                                    .child(Paragraph::letters(
-                                        "同席",
-                                        19.,
-                                        23.75,
-                                        3.,
-                                        FontWeight::BOLD,
-                                        vec![rgb(0x5a6290).into(), rgb(0x7f74b4).into()],
-                                    ))
-                                    .child(div().mt(px(6.)).child(Paragraph::letters(
-                                        "AGENT HUB",
-                                        8.5,
-                                        12.,
-                                        2.7,
-                                        FontWeight::NORMAL,
-                                        vec![rgb(0x898e94).into()],
-                                    ))),
-                            ),
+                            .child(Paragraph::letters("同席", 24., 34., 4., vec![rgb(0x4f5780).into(), rgb(0x7f74b4).into()])),
                     )
                     .child(
                         div()
@@ -370,58 +345,6 @@ impl Hub {
                             .flex_1()
                             .h(px(34.))
                             .window_control_area(WindowControlArea::Drag),
-                    )
-                    .child(
-                        div()
-                            .id("app-version")
-                            .px(px(5.))
-                            .py(px(3.))
-                            .rounded(px(5.))
-                            .border_1()
-                            .border_color(if has_update {
-                                self.btn.opacity(0.45)
-                            } else {
-                                rgba(0xffffff00).into()
-                            })
-                            .text_size(px(11.))
-                            .text_color(if has_update {
-                                self.btn
-                            } else {
-                                rgb(0x8f949b).into()
-                            })
-                            .when(has_update, |d| d.bg(self.btn.opacity(0.14)))
-                            .when(!booted, |d| d.opacity(0.45))
-                            .when(booted, |d| d.cursor_pointer().hover(|d| d.bg(rgba(0xffffff8c))))
-                            .tooltip(ui::hover_tip(update_tip))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                if !this.booted {
-                                    return;
-                                }
-                                if let Some(update) = this.services.app_update.clone() {
-                                    this.services.app_update_modal = Some(services_page::AppUpdateModal {
-                                        update,
-                                        busy: false,
-                                        error: String::new(),
-                                    });
-                                    cx.notify();
-                                } else {
-                                    this.check_app_update_cmd(cx);
-                                }
-                            }))
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(4.))
-                                    .child(if self.info.version.is_empty() {
-                                        "…".to_string()
-                                    } else {
-                                        self.info.version.clone()
-                                    })
-                                    .when(has_update, |d| {
-                                        d.child(div().size(px(5.)).rounded_full().bg(rgba(ACCENT2)))
-                                    }),
-                            ),
                     )
                     .child(
                         div()
@@ -483,20 +406,19 @@ impl Hub {
                     .child(
                         div()
                             .id("search-kbd")
-                            .text_size(px(8.))
-                            .font_family("Consolas")
-                            .text_color(rgb(0x9298a0))
+                            .text_size(px(10.5))
+                            .text_color(rgb(0x8a90a8))
                             .tooltip(ui::hover_tip("快捷键 Ctrl+K 聚焦搜索"))
                             .child("Ctrl K"),
                     ),
             )
             .child(
                 div()
-                    .mt(px(8.))
-                    .p(px(3.))
-                    .gap(px(3.))
-                    .rounded(px(11.))
+                    .mt(px(12.))
+                    .mb(px(6.))
+                    .gap(px(2.))
                     .flex()
+                    .items_center()
                     .when(!booted, |d| d.opacity(0.45))
                     .children(
                         [(Filter::All, "全部"), (Filter::Direct, "私聊"), (Filter::Group, "群聊")]
@@ -505,20 +427,16 @@ impl Hub {
                                 let on = self.filter == f;
                                 div()
                                     .id(label)
-                                    .flex_1()
-                                    .h(px(25.))
-                                    .rounded(px(8.))
+                                    .h(px(26.))
+                                    .px(px(10.))
+                                    .rounded(px(9.))
                                     .flex()
                                     .items_center()
-                                    .justify_center()
                                     .text_size(px(12.))
-                                    .when(booted, |d| d.cursor_pointer())
-                                    .text_color(if on {
-                                        rgb(0x4b5373)
-                                    } else {
-                                        rgb(0x797f88)
-                                    })
+                                    .text_color(if on { rgb(0x4b5373) } else { rgb(0x7f86a3) })
                                     .when(on, |d| d.bg(self.btn.opacity(0.14)))
+                                    .when(booted && !on, |d| d.hover(|d| d.bg(rgba(0xffffff66))))
+                                    .when(booted, |d| d.cursor_pointer())
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         if this.booted {
                                             this.filter = f;
@@ -527,52 +445,23 @@ impl Hub {
                                     }))
                                     .child(label)
                             }),
-                    ),
-            )
-            .child(
-                div()
-                    .mt(px(18.))
-                    .mx(px(6.))
-                    .mb(px(8.))
-                    .flex()
-                    .items_center()
-                    .h(px(17.))
-                    .child(Paragraph::letters(
-                        if self.archived_filter {
-                            "归档会话"
-                        } else {
-                            "最近会话"
-                        },
-                        12.,
-                        17.,
-                        0.6,
-                        FontWeight::NORMAL,
-                        vec![muted.into()],
-                    ))
+                    )
                     .child(
                         div()
                             .id("archive-filter")
                             .ml_auto()
+                            .h(px(26.))
+                            .px(px(7.))
+                            .rounded(px(9.))
                             .flex()
                             .items_center()
-                            .gap(px(4.))
-                            .px(px(6.))
-                            .py(px(2.))
-                            .rounded(px(6.))
-                            .text_size(px(10.))
-                            .text_color(if self.archived_filter {
-                                rgb(0x4b5373)
-                            } else {
-                                muted
-                            })
+                            .gap(px(5.))
+                            .text_size(px(12.))
+                            .text_color(rgb(0x4b5373))
                             .when(self.archived_filter, |d| d.bg(self.btn.opacity(0.14)))
-                            .when(!booted, |d| d.opacity(0.45))
-                            .when(booted, |d| d.hover(|d| d.bg(rgba(0xffffff8c))).cursor_pointer())
-                            .tooltip(ui::hover_tip(if self.archived_filter {
-                                "返回最近会话"
-                            } else {
-                                "查看归档会话"
-                            }))
+                            .when(booted && !self.archived_filter, |d| d.hover(|d| d.bg(rgba(0xffffff66))))
+                            .when(booted, |d| d.cursor_pointer())
+                            .tooltip(ui::hover_tip(if self.archived_filter { "返回最近会话" } else { "查看归档会话" }))
                             .on_click(cx.listener(|this, _, window, cx| {
                                 if !this.booted {
                                     return;
@@ -581,16 +470,8 @@ impl Hub {
                                 this.refresh_list(false, window, cx);
                                 cx.notify();
                             }))
-                            .child(icon(
-                                "archive",
-                                13.,
-                                if self.archived_filter {
-                                    Hsla::from(rgb(0x4b5373))
-                                } else {
-                                    Hsla::from(muted)
-                                },
-                            ))
-                            .child("归档"),
+                            .child(icon("archive", 15., if self.archived_filter { rgb(0x4b5373) } else { rgb(0x8a90a8) }))
+                            .when(self.archived_filter, |d| d.child("归档")),
                     ),
             )
             .child(
@@ -652,7 +533,7 @@ impl Hub {
                                         .py(px(20.))
                                         .text_size(px(12.))
                                         .text_color(muted)
-                                        .child("这里还没有会话"),
+                                        .child(if self.archived_filter { "没有归档的会话" } else { "这里还没有会话" }),
                                 )
                             })
                             .children(items)
@@ -674,7 +555,8 @@ impl Hub {
                     .border_t_1()
                     .border_color(rgba(LINE))
                     .flex()
-                    .gap(px(6.))
+                    .items_center()
+                    .gap(px(4.))
                     .child(
                         div()
                             .id("service-link")
@@ -704,15 +586,57 @@ impl Hub {
                             .child("成员与服务")
                             .child(
                                 div()
-                                    .ml_auto()
-                                    .px(px(6.))
-                                    .py(px(2.))
-                                    .rounded(px(5.))
-                                    .bg(rgba(0xffffff99))
-                                    .text_size(px(10.))
-                                    .line_height(px(15.))
-                                    .text_color(rgb(0x7f8996))
+                                    .text_size(px(11.))
+                                    .text_color(rgb(0x8a90a8))
                                     .child(connected.to_string()),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id("app-version")
+                            .h(px(26.))
+                            .px(px(7.))
+                            .rounded(px(8.))
+                            .flex()
+                            .items_center()
+                            .text_size(px(11.))
+                            .text_color(if has_update {
+                                self.btn
+                            } else {
+                                rgb(0x8a90a8).into()
+                            })
+                            .when(has_update, |d| d.bg(self.btn.opacity(0.14)))
+                            .when(!booted, |d| d.opacity(0.45))
+                            .when(booted, |d| d.cursor_pointer().hover(|d| d.bg(rgba(0xffffff8c))))
+                            .tooltip(ui::hover_tip(update_tip))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                if !this.booted {
+                                    return;
+                                }
+                                if let Some(update) = this.services.app_update.clone() {
+                                    this.services.app_update_modal = Some(services_page::AppUpdateModal {
+                                        update,
+                                        busy: false,
+                                        error: String::new(),
+                                    });
+                                    cx.notify();
+                                } else {
+                                    this.check_app_update_cmd(cx);
+                                }
+                            }))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(4.))
+                                    .child(if self.info.version.is_empty() {
+                                        "…".to_string()
+                                    } else {
+                                        self.info.version.clone()
+                                    })
+                                    .when(has_update, |d| {
+                                        d.child(div().size(px(5.)).rounded_full().bg(rgba(ACCENT2)))
+                                    }),
                             ),
                     )
                     .child(
@@ -932,18 +856,12 @@ impl Hub {
         } else if direct {
             c.members
                 .first()
-                .map(|m| {
-                    let f = self.agent_face(m);
-                    let badge = self.seat_number(m);
-                    ui::face_with_badge(&f, 35., 11., 1.5, badge.as_deref(), self.btn)
-                })
+                .map(|m| ui::face(&self.agent_face(m), 35., 11., 1.5))
                 .unwrap_or_else(|| div().into_any_element())
         } else if c.members.len() >= 2 {
-            // 没自定头像的群：前两位成员的头像叠在一起（ui::paired_group_face_with_badges，G-031/R2-2）。
-            let (m0, m1) = (&c.members[0], &c.members[1]);
-            let (a, b) = (self.agent_face(m0), self.agent_face(m1));
-            let (badge_a, badge_b) = (self.seat_number(m0), self.seat_number(m1));
-            ui::paired_group_face_with_badges(&a, &b, 35., badge_a.as_deref(), badge_b.as_deref(), self.btn)
+            // 没自定头像的群：前两位成员的头像叠在一起；这么小不带席位角标，只会盖住脸。
+            let (a, b) = (self.agent_face(&c.members[0]), self.agent_face(&c.members[1]));
+            ui::paired_group_face(&a, &b, 35.)
         } else {
             div()
                 .size(px(35.))
@@ -961,10 +879,12 @@ impl Hub {
             let (body, atts) = data::strip_attachments(&c.preview);
             let clean = chat::strip_question_blocks(&body, false)
                 .replace('\n', " ")
+                .replace("**", "")
+                .replace('`', "")
                 .trim()
                 .to_string();
             if !clean.is_empty() {
-                clean
+                ui::relabel(&clean, &self.leader)
             } else if !atts.is_empty() {
                 "[附件]".into()
             } else if direct {
@@ -977,7 +897,7 @@ impl Hub {
                 format!("{} 位成员 · 新的讨论", c.members.len())
             }
         };
-        let time = (c.message_count > 0).then(|| data::hm(c.updated_at));
+        let time = (c.message_count > 0 || !c.preview.is_empty()).then(|| data::list_time(c.updated_at, chrono::Local::now()));
         let renaming_inp = self
             .renaming_conv
             .as_ref()
@@ -1125,85 +1045,82 @@ impl Hub {
                             }))
                             .child(Input::new(&inp).appearance(false).px_0().text_size(px(12.5)))
                             .into_any_element(),
+                        // 标题和时间一行；项目群悬停时时间让位给展开钮（同一个位置）。
                         None => div()
-                            .text_size(px(13.))
-                            .line_height(px(19.))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rgba(INK))
-                            .truncate()
-                            .child(c.title.clone())
+                            .flex()
+                            .items_center()
+                            .gap(px(8.))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .text_size(px(13.))
+                                    .line_height(px(19.))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgba(INK))
+                                    .truncate()
+                                    .child(c.title.clone()),
+                            )
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .when(!rooms.is_empty(), |d| d.min_w(px(20.)).group_hover(row_group.clone(), |d| d.opacity(0.)))
+                                    .when(expanded, |d| d.opacity(0.))
+                                    .text_size(px(11.))
+                                    .text_color(rgb(0x8a90a8))
+                                    .children(time),
+                            )
                             .into_any_element(),
                     })
                     .child(
                         div()
-                            .mt(px(6.))
-                            .text_size(px(12.))
-                            .line_height(px(17.))
-                            .text_color(rgb(0x8b90a8))
-                            .truncate()
-                            .child(preview),
+                            .mt(px(4.))
+                            .flex()
+                            .items_center()
+                            .gap(px(6.))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .text_size(px(12.))
+                                    .line_height(px(17.))
+                                    .text_color(rgb(0x8389a3))
+                                    .truncate()
+                                    .child(preview),
+                            )
+                            .when(conv_pending || inquiries > 0, |d| {
+                                let (label, tip) = if conv_pending {
+                                    ("待回答".to_string(), "有成员在等待你的回答".to_string())
+                                } else {
+                                    (format!("{inquiries} 问"), format!("{inquiries} 个问题待你确认"))
+                                };
+                                d.child(
+                                    div()
+                                        .id(("conv-inq", i))
+                                        .flex_none()
+                                        .px(px(6.))
+                                        .rounded_full()
+                                        .bg(rgba(0xb5873a24))
+                                        .text_size(px(11.))
+                                        .line_height(px(17.))
+                                        .text_color(rgb(0x9c6d1f))
+                                        .tooltip(ui::hover_tip(tip))
+                                        .child(label),
+                                )
+                            }),
                     ),
             )
-            // 右侧：待回答角标 / N 问角标 / 最后一条时间（折叠项目悬停整行时整块淡出让位给 .project-expand，G-033）。
-            .when(!expanded, |d| {
-                d.child(
-                    div()
-                        .flex_none()
-                        .flex()
-                        .flex_col()
-                        .items_end()
-                        .gap(px(5.))
-                        .text_size(px(12.))
-                        .text_color(rgb(0x98a0ab))
-                        .when(!rooms.is_empty(), |d| {
-                            d.group_hover(row_group.clone(), |d| d.opacity(0.))
-                        })
-                        .when(conv_pending, |d| {
-                            d.child(
-                                div()
-                                    .id(("conv-pending", i))
-                                    .px(px(6.))
-                                    .rounded_full()
-                                    .bg(rgba(0xb5873a29))
-                                    .text_size(px(11.))
-                                    .line_height(px(17.))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(rgb(0xa37121))
-                                    .tooltip(ui::hover_tip("有成员在等待你的回答"))
-                                    .child("待回答"),
-                            )
-                        })
-                        .when(!conv_pending && inquiries > 0, |d| {
-                            d.child(
-                                div()
-                                    .id(("conv-inq", i))
-                                    .px(px(6.))
-                                    .rounded_full()
-                                    .bg(rgba(0xb5873a21))
-                                    .text_size(px(11.))
-                                    .line_height(px(17.))
-                                    .text_color(rgb(0xb5873a))
-                                    .tooltip(ui::hover_tip(format!("{inquiries} 个问题待你确认")))
-                                    .child(format!("{inquiries} 问")),
-                            )
-                        })
-                        .child(match time {
-                            Some(t) => div().child(t),
-                            None => div().size(px(4.)).rounded_full().bg(rgb(0xb4b9c1)),
-                        }),
-                )
-            })
             // 项目群右侧展开钮：.project-expand（styles.css:102-104 + theme.css:667-671）。
-            // 24×24 圆、14px 箭头（16 视图的 M6 3.5→10.5 8→6 12.5，描边 1.7 缩到 14px 合 1.5px）；
+            // 23×23 圆、14px 箭头，压在标题行右端（时间的位置）（16 视图的 M6 3.5→10.5 8→6 12.5，描边 1.7 缩到 14px 合 1.5px）；
             // 收起态平时不占地方、悬停整行才浮出；悬停是白 90% 圆底 + 淡紫 1px 内描边 + 2px/8px 投影；展开态淡紫 14% 圆底、箭头转 90°。
             .when(!rooms.is_empty(), |d| {
                 d.child(
                     div()
                         .id(("expand", i))
                         .absolute()
-                        .right(px(7.))
-                        .top(px(18.))
-                        .size(px(24.))
+                        .right(px(6.))
+                        .top(px(8.))
+                        .size(px(23.))
                         .rounded_full()
                         .flex()
                         .items_center()

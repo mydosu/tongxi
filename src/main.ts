@@ -389,10 +389,9 @@ app.innerHTML = `
   ${backdropHtml}
   <div class="shell">
     <aside class="sidebar">
-      <div class="brand" id="window-drag-region" title="拖动窗口，双击最大化">${brand}<div><strong>同席</strong><span>AGENT HUB</span></div><button type="button" class="version" id="app-version" title="检查更新">…</button><button id="new-conversation" class="icon-button filled" aria-label="新建会话" title="新建会话">${icon('plus')}</button></div>
+      <div class="brand" id="window-drag-region" title="拖动窗口，双击最大化"><strong>同席</strong><button type="button" class="version" id="app-version" title="检查更新">…</button><button id="new-conversation" class="icon-button filled" aria-label="新建会话" title="新建会话">${icon('plus')}</button></div>
       <label class="search">${icon('search')}<input id="search" placeholder="搜索会话或消息" aria-label="搜索会话或消息" maxlength="120"><kbd>Ctrl K</kbd></label>
-      <div class="filters" aria-label="会话类型"><button data-filter="all" class="selected">全部</button><button data-filter="direct">私聊</button><button data-filter="group">群聊</button></div>
-      <div class="list-label"><span id="list-label">最近会话</span><button id="archive-filter" title="查看归档">${icon('archive')}<span>归档</span></button></div>
+      <div class="filters" aria-label="会话类型"><button data-filter="all" class="selected">全部</button><button data-filter="direct">私聊</button><button data-filter="group">群聊</button><button id="archive-filter" title="查看归档">${icon('archive')}<span>归档</span></button></div>
       <div id="conversation-list" class="conversation-list" aria-label="会话列表"></div>
       <div class="sidebar-bottom"><div class="sidebar-actions"><button id="service-link">${icon('settings')}<span>成员与服务</span><span class="count-pill" id="member-count">${agents.length}</span></button><button id="theme-link" class="icon-button" aria-label="主题背景" title="主题背景">${icon('palette')}</button></div></div>
     </aside>
@@ -618,6 +617,15 @@ function globalMember(id: string): Agent {
   return agents.find(agent => agent.id === id) || { id, name: id, subtitle: '', role: '', location: '', accent: '', status: 'not_connected' };
 }
 function time(timestamp: number) { return new Intl.DateTimeFormat('zh-CN', { hour: '2-digit', minute: '2-digit' }).format(timestamp); }
+/** 会话列表里的时间：今天写时刻，昨天写「昨天」，一周内写星期，再早写月/日，隔了大半年写年/月（同 desktop-gpui 的 data::list_time）。 */
+function listTime(timestamp: number) {
+  const then = new Date(timestamp), day = (value: Date) => Date.UTC(value.getFullYear(), value.getMonth(), value.getDate());
+  const days = (day(new Date()) - day(then)) / 864e5;
+  if (days <= 0) return time(timestamp);
+  if (days === 1) return '昨天';
+  if (days < 7) return `周${'日一二三四五六'[then.getDay()]}`;
+  return days <= 270 ? `${then.getMonth() + 1}/${then.getDate()}` : `${then.getFullYear()}/${then.getMonth() + 1}`;
+}
 function date(timestamp: number) { return new Intl.DateTimeFormat('zh-CN', { month: 'short', day: 'numeric' }).format(timestamp); }
 function draftKey(id: string) { return `hub.draft.${id}`; }
 function readDraft(id: string) { return localStorage.getItem(draftKey(id)) || ''; }
@@ -627,8 +635,9 @@ function renderList() {
   if (renamingConversation) { listRenderPending = true; return; }
   if (document.documentElement.dataset.mview === 'chat' && matchMedia('(max-width: 600px)').matches) { listStale = true; return; }
   document.querySelectorAll<HTMLButtonElement>('[data-filter]').forEach(button => button.classList.toggle('selected', button.dataset.filter === filter));
-  document.querySelector('#list-label')!.textContent = archived ? '归档会话' : '最近会话';
-  document.querySelector('#archive-filter')!.classList.toggle('active', archived);
+  const archiveButton = document.querySelector<HTMLButtonElement>('#archive-filter')!;
+  archiveButton.classList.toggle('selected', archived);
+  archiveButton.title = archived ? '返回最近会话' : '查看归档';
   const visible = conversations.filter(conversation => filter === 'all' || conversation.kind === filter);
   const list = document.querySelector<HTMLDivElement>('#conversation-list')!;
   const before = measure(list);
@@ -640,15 +649,15 @@ function renderList() {
     const active = screen === 'chat' && conversation.id === selectedId;
     const row = `<button class="conversation ${active ? 'active' : ''}" data-conversation="${escape(conversation.id)}">
       ${agent ? avatar(agent) : groupFace(conversation.id, '', conversation.members)}
-      <span class="conversation-text"><span class="conversation-title">${escape(conversation.title)}</span><span class="conversation-preview">${escape(attachmentText(visibleQuestionReply(conversation.preview,true)) || (conversation.kind === 'group' ? `${conversation.members.length} 位成员 · 新的讨论` : agent!.subtitle))}</span></span>
-<span class="conversation-meta">${pendingQuestions.some(q=>q.conversation_id===conversation.id||q.group_id===conversation.id)?'<span class="question-sidebar-badge">待回答</span>':!expanded&&openInquiries.get(conversation.id)?`<span class="question-sidebar-badge" title="协作问答里有 ${openInquiries.get(conversation.id)} 个问题待你确认">${openInquiries.get(conversation.id)} 问</span>`:''}${conversation.message_count ? `<span>${time(conversation.updated_at)}</span>` : '<span class="new-dot"></span>'}</span>
+      <span class="conversation-text"><span class="conversation-title">${escape(conversation.title)}</span><span class="conversation-preview">${escape(relabel(attachmentText(visibleQuestionReply(conversation.preview,true)).replace(/\*\*|`/g, '').trim()) || (conversation.kind === 'group' ? `${conversation.members.length} 位成员 · 新的讨论` : agent!.subtitle))}</span></span>
+<span class="conversation-meta">${pendingQuestions.some(q=>q.conversation_id===conversation.id||q.group_id===conversation.id)?'<span class="question-sidebar-badge">待回答</span>':!expanded&&openInquiries.get(conversation.id)?`<span class="question-sidebar-badge" title="协作问答里有 ${openInquiries.get(conversation.id)} 个问题待你确认">${openInquiries.get(conversation.id)} 问</span>`:''}${conversation.message_count || conversation.preview ? `<span>${listTime(conversation.updated_at)}</span>` : ''}</span>
     </button>`;
     if (!rooms.length) return `<div class="conversation-item" data-order-id="${escape(conversation.id)}">${row}</div>`;
     const children = `<button class="project-module-row ${active && activeProjectModule === 'team' ? 'active' : ''}" data-project-module="team" data-group-id="${escape(conversation.id)}"><span class="project-module-icon">☷</span><span>团队对话</span></button><button class="project-module-row ${active && activeProjectModule === 'inquiries' ? 'active' : ''}" data-project-module="inquiries" data-group-id="${escape(conversation.id)}"><span class="project-module-icon">?</span><span>协作问答</span>${openInquiries.get(conversation.id) ? `<span class="question-sidebar-badge" title="${openInquiries.get(conversation.id)} 个问题待你确认">${openInquiries.get(conversation.id)}</span>` : ''}</button><button class="project-module-row ${active && activeProjectModule === 'brain-jobs' ? 'active' : ''}" data-project-module="brain-jobs" data-group-id="${escape(conversation.id)}"><span class="project-module-icon">⇄</span><span>${ld(0, 1)}任务</span>${liveBrainJobs.get(conversation.id) ? `<span class="brain-jobs-badge" title="${liveBrainJobs.get(conversation.id)} 项任务进行中">${liveBrainJobs.get(conversation.id)} 进行中</span>` : ''}</button>${rooms.map(chat => `<button class="project-module-row ${active && activeProjectModule === chat.agent_id ? 'active' : ''}" data-project-module="${escape(chat.agent_id)}" data-group-id="${escape(conversation.id)}">${avatar(member(chat.agent_id), 'project-module-avatar')}<span>${escape(chat.name || globalMember(chat.agent_id).name)}</span>${pendingQuestions.some(q=>q.group_id===conversation.id&&q.agent_id===chat.agent_id)?'<span class="question-sidebar-badge">待答</span>':busyIn(runtimes[baseAgent(chat.agent_id)], chat.conversation_id) ? '<i class="project-active-dot"></i>' : ''}</button>`).join('')}`;
     // 展开钮在卡片外面（按钮不能套按钮）：点卡片只选中，点它才展开、收起子栏。
     const toggle = `<button class="project-expand" data-project-expand="${escape(conversation.id)}" aria-expanded="${expanded}" aria-controls="project-subnav-${escape(conversation.id)}" aria-label="${expanded ? '收起' : '展开'}${escape(conversation.title)}" title="${expanded ? '收起' : '展开'}"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M6 3.5 10.5 8 6 12.5"/></svg></button>`;
     return `<div class="conversation-item conversation-branch ${expanded ? 'expanded' : ''}" data-order-id="${escape(conversation.id)}"><div class="conversation-branch-row">${row}${toggle}</div><div class="project-subnav" id="project-subnav-${escape(conversation.id)}" ${expanded ? '' : 'hidden'}>${children}</div></div>`;
-  }).join('') : `<div class="list-empty">这里还没有会话</div>`;
+  }).join('') : `<div class="list-empty">${archived ? '没有归档的会话' : '这里还没有会话'}</div>`;
   // 就地合并而不是整列重建：切会话时没变的卡片、头像、展开的子栏原样留着，不会整列闪一下。
   morphChildren(list, next.content, '.nav-glider');
   // 卡片会被就地复用，点击用委托、只绑一次。

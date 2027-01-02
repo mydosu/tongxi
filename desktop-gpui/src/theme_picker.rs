@@ -838,7 +838,7 @@ impl Hub {
                     .h(px(thumb_h))
                     .rounded(px(8.))
                     .overflow_hidden()
-                    .child(img(src).size_full().object_fit(ObjectFit::Cover))
+                    .child(img(src).size_full().rounded(px(8.)).object_fit(ObjectFit::Cover))
                     .into_any_element()
             } else {
                 div()
@@ -930,7 +930,7 @@ impl Hub {
                     .h(px(thumb_h))
                     .rounded(px(8.))
                     .overflow_hidden()
-                    .child(img(src).size_full().object_fit(ObjectFit::Cover))
+                    .child(img(src).size_full().rounded(px(8.)).object_fit(ObjectFit::Cover))
                     .into_any_element()
             } else {
                 div()

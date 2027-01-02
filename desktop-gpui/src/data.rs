@@ -288,6 +288,19 @@ pub fn hm(ms: i64) -> SharedString {
     chrono::Local.timestamp_millis_opt(ms).single().map(|t| t.format("%H:%M").to_string()).unwrap_or_default().into()
 }
 
+/// 会话列表里的时间：今天写时刻，昨天写「昨天」，一周内写星期，再早写月/日，隔了大半年写年/月。
+pub fn list_time(ms: i64, now: chrono::DateTime<chrono::Local>) -> SharedString {
+    use chrono::{Datelike, TimeZone};
+    let Some(t) = chrono::Local.timestamp_millis_opt(ms).single() else { return SharedString::default() };
+    match (now.date_naive() - t.date_naive()).num_days() {
+        ..=0 => hm(ms),
+        1 => "昨天".into(),
+        2..=6 => ["周一", "周二", "周三", "周四", "周五", "周六", "周日"][t.weekday().num_days_from_monday() as usize].into(),
+        7..=270 => format!("{}/{}", t.month(), t.day()).into(),
+        _ => format!("{}/{}", t.year(), t.month()).into(),
+    }
+}
+
 /// 去掉 ```tongxi-attachments 块（attachments.ts 的 attachmentText），返回正文和附件。
 pub fn strip_attachments(content: &str) -> (String, Vec<Attachment>) {
     let open = "```tongxi-attachments\n";
@@ -309,6 +322,18 @@ pub fn strip_attachments(content: &str) -> (String, Vec<Attachment>) {
 mod tests {
     use super::*;
     use crate::types::{Conversation, Message, RunRecord, RunToolEvent};
+
+    #[test]
+    fn list_time_reads_like_a_person_would_write_it() {
+        use chrono::{Duration, Local, TimeZone};
+        let now = Local.with_ymd_and_hms(2027, 1, 2, 9, 30, 0).unwrap();
+        let at = |t: chrono::DateTime<Local>| super::list_time(t.timestamp_millis(), now).to_string();
+        assert_eq!(at(now - Duration::minutes(25)), "09:05");
+        assert_eq!(at(now - Duration::hours(10)), "昨天");
+        assert_eq!(at(now - Duration::days(3)), "周三");
+        assert_eq!(at(now - Duration::days(20)), "12/13");
+        assert_eq!(at(now - Duration::days(400)), "2025/11");
+    }
 
     #[test]
     fn strips_attachment_block() {

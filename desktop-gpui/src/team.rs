@@ -377,7 +377,7 @@ pub fn page(hub: &mut Hub, narrow: bool, window: &mut Window, cx: &mut Context<H
         .on_mouse_down(MouseButton::Left, cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
             if ev.click_count >= 2 { this.start_inline_rename(rename_id.clone(), window, cx); cx.stop_propagation(); }
         }));
-    let heading = div().flex().items_center().gap(px(13.))
+    let heading = div().flex().items_center().min_w_0().gap(px(13.))
         .child(div().id("team-avatar").cursor_pointer().tooltip(ui::hover_tip("换群聊头像")).child(face)
             .on_click(cx.listener(move |this, _, _, cx| this.open_avatar_picker(avatar_target.clone(), cx))))
         .child(title);
@@ -440,7 +440,7 @@ pub fn page(hub: &mut Hub, narrow: bool, window: &mut Window, cx: &mut Context<H
             .child(div().flex().items_center().gap(px(6.)).child(attach).child(save).child(send)));
 
     let welcome = div().flex_1().min_h_0().flex().flex_col().items_center().justify_center().gap(px(10.))
-        .child(div().text_size(px(18.)).font_weight(FontWeight::SEMIBOLD).text_color(rgb(0x4b5373)).child("说说这次要做什么。"))
+        .child(ui::hand_line("说说这次要做什么。"))
         .child(div().text_size(px(12.)).text_color(rgb(0x878d96)).child("这里只看主脑和成员的进展摘要；细节在各自的会话里。"));
 
     crate::chat::composer_drag_root(div().relative().flex_1().min_w_0().h_full().flex().flex_col().text_color(rgba(INK)), cx)
