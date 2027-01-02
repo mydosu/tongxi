@@ -440,7 +440,7 @@ impl Hub {
                             }
                             cx.notify();
                         }))
-                        .child(div().text_color(rgb(0x7f86a3)).child(if bg_open { "▾" } else { "▸" }))
+                        .child(ui::fold_caret(bg_open))
                         .child(div().group_hover(bg_group, |d| d.text_color(rgba(ACCENT2))).child("提问背景")),
                 )
                 .when(bg_open, |d| d.child(bg_body))
@@ -747,7 +747,7 @@ impl Hub {
                         }
                         cx.notify();
                     }))
-                    .child(div().text_color(rgb(0x7f86a3)).child(if open { "▾" } else { "▸" }))
+                    .child(ui::fold_caret(open))
                     .child(div().group_hover("inq-ans-grp", |d| d.text_color(rgba(ACCENT2))).child(format!("已回答（{count}）"))),
             )
             .when(open, |d| d.child(list_el))

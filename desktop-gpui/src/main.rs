@@ -1712,6 +1712,7 @@ impl Render for Hub {
             .font_family(SANS)
             .text_size(px(14.))
             .text_color(rgba(INK))
+            .capture_any_mouse_down(|_, _, _| ui::note_press())
             .on_mouse_down(MouseButton::Left, cx.listener(|this, _, window, cx| {
                 if std::mem::take(&mut this.search_box_pressed) {
                     return;
@@ -1895,24 +1896,18 @@ impl Hub {
                 }
             }
             EscAction::CloseTransientMenu => {
+                // 模型浮层里展开着下拉时，先只收下拉。
+                let in_select = self.chat.as_ref().is_some_and(|c| c.select_open.is_some());
                 self.close_context_menu(cx);
                 self.chat_overlay.close_transient();
                 self.services.open_menu_agent = None;
                 self.services.open_avatar_target = None;
-                self.services.hermes_dropdown_open = false;
                 self.services.remote_reset_armed = false;
-                self.brain_jobs.plan.history_open = false;
-                if let Some(chat) = self.chat.as_mut() {
+                self.dismiss_dropdowns(cx);
+                if let Some(chat) = self.chat.as_mut().filter(|_| !in_select) {
                     chat.model_open = false;
                     chat.discussion_open = false;
                 }
-                if let Some(draft) = self.member_panel.project_draft.as_mut() {
-                    draft.open_dropdown = None;
-                }
-                close_modal_dropdowns(
-                    self.dialogs.active.as_mut(),
-                    self.services.companion_modal.as_mut(),
-                );
                 cx.stop_propagation();
                 cx.notify();
             }
@@ -1964,6 +1959,21 @@ impl Hub {
                 }
             }
         }
+    }
+
+    /// 收起所有下拉列表（不动它们所在的浮层、弹窗）：点列表外面、按 Esc 时用。
+    pub fn dismiss_dropdowns(&mut self, cx: &mut Context<Self>) {
+        self.services.hermes_dropdown_open = false;
+        self.brain_jobs.plan.history_open = false;
+        self.chat_overlay.close_option_list();
+        if let Some(chat) = self.chat.as_mut() {
+            chat.select_open = None;
+        }
+        if let Some(draft) = self.member_panel.project_draft.as_mut() {
+            draft.open_dropdown = None;
+        }
+        close_modal_dropdowns(self.dialogs.active.as_mut(), self.services.companion_modal.as_mut());
+        cx.notify();
     }
 
     pub fn blur_search_if_focused(&self, window: &mut Window, cx: &mut Context<Self>) {
@@ -2570,6 +2580,7 @@ fn main() {
                 });
             }
             let hub = cx.new(|cx| Hub::new(&args, started, window, cx));
+            cx.set_global(ui::HubHandle(hub.downgrade()));
             if let Some(host) = host_copy {
                 hud::install(host.core, host.shell, hub.downgrade(), cx);
             }

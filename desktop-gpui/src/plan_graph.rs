@@ -864,8 +864,6 @@ pub struct PlanGraphState {
     pub cached_layout: Option<(String, PlanLayout)>,
     pub stage_bounds: Rc<Cell<Bounds<Pixels>>>,
     pub tip_measured: Rc<Cell<Option<(i64, f32, f32)>>>,
-    pub history_trig_bounds: Rc<Cell<Bounds<Pixels>>>,
-    pub history_menu_bounds: Rc<Cell<Bounds<Pixels>>>,
     pub drag: Option<DragState>,
     pub suppress_click: bool,
 }
@@ -895,8 +893,6 @@ impl Default for PlanGraphState {
             cached_layout: None,
             stage_bounds: Rc::new(Cell::new(Bounds::default())),
             tip_measured: Rc::new(Cell::new(None)),
-            history_trig_bounds: Rc::new(Cell::new(Bounds::default())),
-            history_menu_bounds: Rc::new(Cell::new(Bounds::default())),
             drag: None,
             suppress_click: false,
         }
@@ -1556,19 +1552,15 @@ impl Hub {
             let current_count = overview.steps.len();
             let current_show = self.brain_jobs.plan.show_history;
 
-            let trig_cell = self.brain_jobs.plan.history_trig_bounds.clone();
-            let menu_cell = self.brain_jobs.plan.history_menu_bounds.clone();
-            let hub_hist = cx.weak_entity();
+            let btn = self.btn;
 
             div()
                 .flex()
                 .items_center()
                 .gap(px(6.))
-                .relative()
-                .child(
+                .child(div().relative().child(
                     div()
                         .id("plan-history-select")
-                        .relative()
                         .max_w(px(260.))
                         .h(px(28.))
                         .px(px(10.))
@@ -1587,121 +1579,27 @@ impl Hub {
                             this.brain_jobs.plan.history_open = !this.brain_jobs.plan.history_open;
                             cx.notify();
                         }))
-                        .child(
-                            canvas(
-                                move |bounds, _, _| {
-                                    trig_cell.set(bounds);
-                                },
-                                |_, _, _, _| {},
-                            )
-                            .absolute()
-                            .inset_0(),
-                        )
                         .child(div().flex_1().min_w_0().truncate().child(label))
-                        .child(div().text_color(rgba(ACCENT2)).text_size(px(10.)).child("▾")),
+                        .child(ui::caret(false)),
                 )
                 .when(dropdown_open, |d| {
-                    let trig_for_menu = self.brain_jobs.plan.history_trig_bounds.clone();
-                    let menu_for_cap = menu_cell.clone();
-                    d.child(
-                        deferred(
-                            div()
-                                .id("plan-history-menu")
-                                .absolute()
-                                .top(px(32.))
-                                .left_0()
-                                .occlude()
-                                .on_click(|_, _, cx| cx.stop_propagation())
-                                .min_w(px(230.))
-                                .max_h(px(260.))
-                                .overflow_y_scroll()
-                                .p(px(5.))
-                                .rounded(px(12.))
-                                .border_1()
-                                .border_color(rgba(0xfffffff2))
-                                .bg(rgba(0xfbfbfffa))
-                                .shadow(vec![BoxShadow {
-                                    color: rgba(0x464a8238).into(),
-                                    offset: point(px(0.), px(12.)),
-                                    blur_radius: crate::ui::css_blur(28.),
-                                    spread_radius: px(0.),
-                                    inset: false,
-                                }])
-                                .flex()
-                                .flex_col()
-                                .gap(px(2.))
-                                .child(
-                                    canvas(
-                                        move |bounds, _, _| {
-                                            menu_cell.set(bounds);
-                                        },
-                                        move |_, _, window, _| {
-                                            let mb = menu_for_cap.clone();
-                                            let tb = trig_for_menu.clone();
-                                            let hub_c = hub_hist.clone();
-                                            window.on_mouse_event(move |ev: &MouseDownEvent, phase, window, cx| {
-                                                if phase == DispatchPhase::Capture {
-                                                    let pos = ev.position;
-                                                    if !mb.get().contains(&pos) && !tb.get().contains(&pos) {
-                                                        let _ = hub_c.update(cx, |this, cx| {
-                                                            if this.brain_jobs.plan.history_open {
-                                                                this.brain_jobs.plan.history_open = false;
-                                                                cx.notify();
-                                                            }
-                                                        });
-                                                        window.refresh();
-                                                    }
-                                                }
-                                            });
-                                        },
-                                    )
-                                    .absolute()
-                                    .inset_0(),
-                                )
-                                .child(
-                                    div()
-                                        .id("plan-hist-current")
-                                        .px(px(10.))
-                                        .py(px(6.))
-                                        .rounded(px(6.))
-                                        .text_size(px(12.))
-                                        .cursor_pointer()
-                                        .when(current_show.is_none(), |d| d.bg(rgba(0xa598d838)).font_weight(FontWeight::MEDIUM).text_color(rgba(INK)))
-                                        .when(current_show.is_some(), |d| d.text_color(rgb(0x4b5373)).hover(|d| d.bg(rgba(0xa598d824))))
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.brain_jobs.plan.show_history = None;
-                                            this.brain_jobs.plan.filter.clear();
-                                            this.brain_jobs.plan.pick = None;
-                                            this.brain_jobs.plan.history_open = false;
-                                            cx.notify();
-                                        }))
-                                        .child(format!("当前计划（{current_count} 步）")),
-                                )
-                                .children(history_items.into_iter().map(|h| {
-                                    let on = current_show == Some(h.id);
-                                    let hid = h.id;
-                                    div()
-                                        .id(SharedString::from(format!("plan-hist-{hid}")))
-                                        .px(px(10.))
-                                        .py(px(6.))
-                                        .rounded(px(6.))
-                                        .text_size(px(12.))
-                                        .cursor_pointer()
-                                        .when(on, |d| d.bg(rgba(0xa598d838)).font_weight(FontWeight::MEDIUM).text_color(rgba(INK)))
-                                        .when(!on, |d| d.text_color(rgb(0x4b5373)).hover(|d| d.bg(rgba(0xa598d824))))
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.brain_jobs.plan.show_history = Some(hid);
-                                            this.brain_jobs.plan.filter.clear();
-                                            this.brain_jobs.plan.pick = None;
-                                            this.brain_jobs.plan.history_open = false;
-                                            cx.notify();
-                                        }))
-                                        .child(format!("{} 换下的计划（{} 步）", crate::brain_jobs::when(h.archived_at), h.steps.len()))
-                                })),
-                        )
-                        .with_priority(2),
-                    )
-                })
+                    let pick = |id: SharedString, label: String, on: bool, show: Option<i64>| {
+                        ui::dropdown_option(id, label, on, btn).on_click(cx.listener(move |this, _, _, cx| {
+                            this.brain_jobs.plan.show_history = show;
+                            this.brain_jobs.plan.filter.clear();
+                            this.brain_jobs.plan.pick = None;
+                            this.brain_jobs.plan.history_open = false;
+                            cx.notify();
+                        }))
+                    };
+                    let list = div().flex().flex_col().gap(px(1.))
+                        .child(pick("plan-hist-current".into(), format!("当前计划（{current_count} 步）"), current_show.is_none(), None))
+                        .children(history_items.into_iter().map(|h| {
+                            let label = format!("{} 换下的计划（{} 步）", crate::brain_jobs::when(h.archived_at), h.steps.len());
+                            pick(SharedString::from(format!("plan-hist-{}", h.id)), label, current_show == Some(h.id), Some(h.id))
+                        }));
+                    d.child(ui::dropdown_overlay("plan-history-menu", 28., 250., 260., list.into_any_element()))
+                }))
                 .children(drop_one)
                 .children(drop_all)
         });
@@ -2022,7 +1920,7 @@ impl Hub {
                             this.brain_jobs.plan.filter = "all".into();
                             cx.notify();
                         }))
-                        .child(format!("已折叠 {folded_count} 个不影响后续的已完成步骤 ▸")),
+                        .child(format!("已折叠 {folded_count} 个不影响后续的已完成步骤，点开看全部")),
                 )
             })
             .child(zoom_toolbar);

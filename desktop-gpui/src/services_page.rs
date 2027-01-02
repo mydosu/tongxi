@@ -1841,7 +1841,7 @@ impl Hub {
                                 }
                             }))
                             .when_some(self.services.rename_input.as_ref(), |d, inp| {
-                                d.child(div().flex_1().min_w_0().child(Input::new(inp).appearance(false).text_size(px(14.))))
+                                d.child(div().flex_1().min_w_0().child(Input::new(inp).appearance(false).px_0().text_size(px(14.))))
                             })
                             .into_any_element()
                     } else {
@@ -2050,7 +2050,7 @@ impl Hub {
                                     cx.notify();
                                 }))
                                 .child(div().min_w_0().truncate().child(display))
-                                .child(div().text_size(px(11.)).text_color(rgb(0x7f86a3)).child("⌄")),
+                                .child(ui::caret(false)),
                         )
                         .when(open, |d| {
                             let mut items = vec![String::new()];
@@ -2069,25 +2069,15 @@ impl Hub {
                                 .children(items.into_iter().map(|opt| {
                                     let label = if opt.is_empty() { "Hermes 默认".into() } else { opt.clone() };
                                     let selected = opt == current_sel;
-                                    div()
-                                        .id(SharedString::from(format!("hp-{label}")))
-                                        .px(px(8.))
-                                        .py(px(6.))
-                                        .rounded(px(6.))
-                                        .text_size(px(12.))
-                                        .text_color(if selected { rgba(INK) } else { rgb(0x4b5373) })
-                                        .when(selected, |d| d.bg(btn.opacity(0.14)))
-                                        .cursor_pointer()
-                                        .hover(|d| d.bg(rgba(0xa598d81f)))
+                                    ui::dropdown_option(SharedString::from(format!("hp-{label}")), label, selected, btn)
                                         .on_click(cx.listener(move |this, _, _, cx| {
                                             cx.stop_propagation();
                                             this.services.hermes_selected = opt.clone();
                                             this.services.hermes_dropdown_open = false;
                                             cx.notify();
                                         }))
-                                        .child(label)
                                 }));
-                            d.child(ui::dropdown_overlay("hermes-profile-menu", 36.0, 180.0, 200.0, list_el.into_any_element()))
+                            d.child(ui::dropdown_overlay("hermes-profile-menu", 32.0, 180.0, 200.0, list_el.into_any_element()))
                         }),
                 )
                 .child(flat_btn("hermes-profile-apply", "切换", false).on_click(cx.listener(|this, _, _, cx| this.save_hermes_profile(cx))))
@@ -2172,7 +2162,7 @@ impl Hub {
             .flex_1()
             .min_w_0()
             .child(
-                flat_btn(SharedString::from(format!("svc-more-{id}")), if menu_open { "更多  ⌃" } else { "更多  ⌄" }, locked)
+                flat_btn(SharedString::from(format!("svc-more-{id}")), "更多", locked)
                     .when(!locked, |d| {
                         d.on_click(cx.listener(move |this, _, _, cx| {
                             cx.stop_propagation();
@@ -2600,7 +2590,7 @@ impl Hub {
                         .border_color(rgba(LINE))
                         .flex()
                         .items_center()
-                        .child(div().flex_1().min_w_0().child(Input::new(inp).appearance(false).text_size(px(12.)))),
+                        .child(div().flex_1().min_w_0().child(Input::new(inp).appearance(false).px_0().text_size(px(12.)))),
                 )
             })
             .when(is_desktop, |d| {
@@ -2810,7 +2800,7 @@ impl Hub {
                                 .border_color(rgba(LINE))
                                 .flex()
                                 .items_center()
-                                .child(div().flex_1().min_w_0().child(Input::new(inp).appearance(false).text_size(px(12.)))),
+                                .child(div().flex_1().min_w_0().child(Input::new(inp).appearance(false).px_0().text_size(px(12.)))),
                         )
                         .child(
                             flat_btn("remote-port-save-btn", "保存", busy)
@@ -3094,7 +3084,7 @@ impl Hub {
                                     cx.notify();
                                 }
                             }))
-                            .child(if guide_open { "▾" } else { "▸" })
+                            .child(ui::fold_caret(guide_open))
                             .child("怎么接入？"),
                     )
                     .when(guide_open, |d| {
@@ -3198,7 +3188,7 @@ impl Hub {
                                 }
                             }))
                             .child(key_source_label(&key_source))
-                            .child(div().text_color(rgba(ACCENT2)).child("⌄")),
+                            .child(ui::caret(false)),
                     )
                     .when(key_dropdown_open, |d| {
                         let opts = div()
@@ -3207,15 +3197,7 @@ impl Hub {
                             .gap(px(2.))
                             .children(["none", "inline", "env", "file"].into_iter().map(|ks| {
                                 let selected = ks == key_source;
-                                div()
-                                    .id(SharedString::from(format!("cks-{ks}")))
-                                    .px(px(10.))
-                                    .py(px(6.))
-                                    .rounded(px(6.))
-                                    .text_size(px(12.))
-                                    .when(selected, |d| d.bg(rgba(0xa598d82e)))
-                                    .cursor_pointer()
-                                    .hover(|d| d.bg(rgba(0xa598d81f)))
+                                ui::dropdown_option(SharedString::from(format!("cks-{ks}")), key_source_label(ks), selected, btn)
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         cx.stop_propagation();
                                         if let Some(m) = this.services.companion_modal.as_mut() {
@@ -3224,9 +3206,8 @@ impl Hub {
                                             cx.notify();
                                         }
                                     }))
-                                    .child(key_source_label(ks))
                             }));
-                        d.child(ui::dropdown_overlay("comp-key-source-menu", 58.0, 260.0, 200.0, opts.into_any_element()))
+                        d.child(ui::dropdown_overlay("comp-key-source-menu", 34.0, 260.0, 200.0, opts.into_any_element()))
                     }),
             )
             .when(key_source == "inline", |d| {

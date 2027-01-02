@@ -31,7 +31,7 @@ use crate::{
         BindingChoice, ChatQuestion, Conversation, ConversationDetail, Discussion, Project, RoleChoice,
         RuntimeSnapshot,
     },
-    ui::{self, icon, primary_button, text_button, ModalBackdropGuard, ACCENT2, INK, LINE},
+    ui::{self, icon, primary_button, text_button, ModalBackdropGuard, INK, LINE},
     Filter, Hub, Screen,
 };
 
@@ -1914,12 +1914,12 @@ impl Hub {
                             cx.notify();
                         }))
                         .child(div().flex_1().min_w_0().truncate().child(selected_label))
-                        .child(div().text_size(px(11.)).text_color(rgba(ACCENT2)).child("⌄")),
+                        .child(ui::caret(false)),
                 )
                 .when(opt_open, |d| {
                     d.child(ui::dropdown_overlay(
                         "answer-opt-menu",
-                        66.,
+                        40.,
                         426.,
                         220.,
                         menu_list.into_any_element(),
@@ -2256,7 +2256,7 @@ impl Hub {
                             .border_color(rgba(LINE))
                             .flex()
                             .items_center()
-                            .child(div().flex_1().min_w_0().child(Input::new(&title_input).appearance(false).text_size(px(13.)))),
+                            .child(div().flex_1().min_w_0().child(Input::new(&title_input).appearance(false).px_0().text_size(px(13.)))),
                     ),
             )
             .child(
@@ -2657,12 +2657,12 @@ impl Hub {
                                         cx.notify();
                                     }))
                                     .child(div().flex_1().min_w_0().truncate().child(selected_label))
-                                    .child(div().text_size(px(11.)).text_color(rgba(ACCENT2)).child("⌄")),
+                                    .child(ui::caret(false)),
                             )
                             .when(dd_is_open, |d| {
                                 d.child(ui::dropdown_overlay(
                                     SharedString::from(format!("bind-sess-menu-{rkey}")),
-                                    36.,
+                                    32.,
                                     320.,
                                     210.,
                                     menu_content,
@@ -2710,10 +2710,10 @@ impl Hub {
                                 }
                             }))
                             .child(selected_label)
-                            .child(div().text_size(px(11.)).text_color(rgba(ACCENT2)).child("⌄")),
+                            .child(ui::caret(false)),
                     )
                     .when(dd_open, |d| {
-                        d.child(ui::dropdown_overlay("bind-proj-menu", 58., 320., 220., proj_menu_content))
+                        d.child(ui::dropdown_overlay("bind-proj-menu", 34., 320., 220., proj_menu_content))
                     }),
             )
             .when(selected_pid.is_none(), |d| {
@@ -2733,7 +2733,7 @@ impl Hub {
                                 .border_color(rgba(LINE))
                                 .flex()
                                 .items_center()
-                                .child(div().flex_1().min_w_0().child(Input::new(&proj_name_input).appearance(false).text_size(px(12.5)))),
+                                .child(div().flex_1().min_w_0().child(Input::new(&proj_name_input).appearance(false).px_0().text_size(px(12.5)))),
                         ),
                 )
                 .child(
@@ -2759,7 +2759,7 @@ impl Hub {
                                         .border_color(rgba(LINE))
                                         .flex()
                                         .items_center()
-                                        .child(div().flex_1().min_w_0().child(Input::new(&proj_root_input).appearance(false).text_size(px(12.5)))),
+                                        .child(div().flex_1().min_w_0().child(Input::new(&proj_root_input).appearance(false).px_0().text_size(px(12.5)))),
                                 )
                                 .when(can_pick_folder, |d| {
                                     d.child(
@@ -2864,10 +2864,10 @@ impl Hub {
                                             }
                                         }))
                                         .child(cname)
-                                        .child(div().text_size(px(11.)).text_color(rgba(ACCENT2)).child("⌄")),
+                                        .child(ui::caret(false)),
                                 )
                                 .when(coord_open, |d| {
-                                    d.child(ui::dropdown_overlay("bind-coord-menu", 58., 280., 200., coord_menu_content))
+                                    d.child(ui::dropdown_overlay("bind-coord-menu", 34., 280., 200., coord_menu_content))
                                 }),
                         )
                         .child(
@@ -3046,7 +3046,7 @@ impl Hub {
                                     .border_color(rgba(LINE))
                                     .flex()
                                     .items_center()
-                                    .child(div().flex_1().min_w_0().child(Input::new(&m.title_input).appearance(false).text_size(px(13.)))),
+                                    .child(div().flex_1().min_w_0().child(Input::new(&m.title_input).appearance(false).px_0().text_size(px(13.)))),
                             ),
                     )
                     .child(
@@ -3409,10 +3409,10 @@ impl Hub {
                                 }))
                             })
                             .child(format!("{rounds} 轮"))
-                            .child(div().text_size(px(11.)).text_color(rgba(ACCENT2)).child("⌄")),
+                            .child(ui::caret(false)),
                     )
                     .when(rounds_open && !busy_disc, |d| {
-                        d.child(ui::dropdown_overlay("disc-rounds-menu", 58., 240., 160., rounds_menu))
+                        d.child(ui::dropdown_overlay("disc-rounds-menu", 34., 240., 160., rounds_menu))
                     }),
             )
             .child(
@@ -3607,12 +3607,12 @@ impl Hub {
                             cx.notify();
                         }))
                         .child(div().flex_1().min_w_0().truncate().child(val_label))
-                        .child(div().text_size(px(11.)).text_color(rgba(ACCENT2)).child("⌄")),
+                        .child(ui::caret(false)),
                 )
                 .when(open, |d| {
                     d.child(ui::dropdown_overlay(
                         SharedString::from(format!("sm-dd-menu-{key}")),
-                        58.,
+                        34.,
                         280.,
                         200.,
                         menu_content,

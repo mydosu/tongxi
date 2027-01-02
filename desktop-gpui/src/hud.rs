@@ -1296,9 +1296,9 @@ fn hud_message_row(msg: &HudRichMessage, ix: usize, thought_open: bool, view: &W
                         });
                     })
                     .child(if thought_open {
-                        format!("▾ 思考过程：{}", msg.thought)
+                        format!("思考过程：{}", msg.thought)
                     } else {
-                        "▸ 查看思考过程".into()
+                        "查看思考过程".into()
                     }),
             )
         })

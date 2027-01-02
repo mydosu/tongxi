@@ -146,6 +146,10 @@ impl OverlayState {
     pub fn close_modal(&mut self) -> bool {
         self.answer.take().is_some() || self.reclaim.take().is_some()
     }
+    pub(crate) fn close_option_list(&mut self) {
+        if let Some(a) = self.answer.as_mut() { a.option_open = false; }
+    }
+
     pub(crate) fn msg_menu(&self) -> Option<&MsgMenu> {
         self.menu.as_ref()
     }
@@ -576,7 +580,7 @@ pub fn thought_view(key: String, text: &str, live: bool, ix: usize, member: bool
         .text_size(px(if member { 12. } else { 11. })).text_color(rgb(if member { 0x8993a2 } else { 0x7b838d }))
         .hover(|d| d.text_color(rgb(0x4b5373)))
         .on_click(move |_, _, cx| { let (k, h) = (toggle_key.clone(), hub.clone()); let _ = h.update(cx, |this, cx| this.toggle_disclosure(k, open, ix, cx)); })
-        .child(div().text_size(px(12.)).child(if open { "⌄" } else { "›" }))
+        .child(ui::fold_caret(open))
         .child(if live { "思考中…" } else { "已思考" });
     let body = disclosures.wrap(&key, open, now, || {
         let box_el = if member {
@@ -680,7 +684,7 @@ pub fn tool_summary(entry_id: &str, events: &[RunToolEvent], ix: usize, member: 
     let head = div().id(SharedString::from(key.clone())).flex().items_center().gap(px(7.)).max_w_full().px(px(10.)).py(px(5.)).rounded(px(8.)).bg(rgba(0xffffff4d)).cursor_pointer()
         .hover(|d| d.bg(rgba(0xffffff80))).text_size(px(12.)).text_color(rgb(MUTED))
         .on_click(move |_, _, cx| { let (k, h) = (k.clone(), hub2.clone()); let _ = h.update(cx, |this, cx| this.toggle_disclosure(k, open, ix, cx)); })
-        .child(div().flex_none().text_color(rgb(FAINT)).child(if open { "⌄" } else { "›" }))
+        .child(ui::fold_caret(open))
         .child(div().min_w_0().truncate().child(if last.title.is_empty() { last.kind.clone() } else { last.title.clone() }))
         .child(div().flex_none().text_size(px(11.)).text_color(rgb(0x8491a1)).child(format!("{} · {} 项", data::tool_status(&last.status), events.len())));
     let history = disclosures.wrap(&key, open, now, || {
@@ -840,7 +844,7 @@ pub fn tool_chip(id: impl Into<ElementId>, label: &str, value: String, open: boo
         .bg(if open { rgba(0xffffffeb) } else { rgba(0xffffff66) }).cursor_pointer().hover(|d| d.bg(rgba(0xffffffeb)))
         .child(div().flex_none().text_size(px(11.)).text_color(rgb(FAINT)).child(label.to_string()))
         .child(div().min_w_0().truncate().text_size(px(12.)).text_color(rgb(0x4b5373)).child(value))
-        .child(div().flex_none().text_size(px(12.)).text_color(rgb(FAINT)).child(if open { "⌃" } else { "⌄" }))
+        .child(ui::caret(open))
 }
 
 /// 设置面板里的一颗选项（选中：淡紫底 + 深字）。
@@ -1675,8 +1679,8 @@ fn select_field(key: &'static str, title: &'static str, width: f32, text: String
                 if let Some(c) = this.chat.as_mut() { c.select_open = if c.select_open == Some(key) { None } else { Some(key) }; }
                 cx.notify();
             }))
-            .child(div().flex_1().min_w_0().truncate().child(text)).child(div().flex_none().text_size(px(12.)).text_color(rgb(FAINT)).child(if open { "⌃" } else { "⌄" })))
-        .when(open, |d| d.child(ui::dropdown_overlay(SharedString::from(format!("{key}-list")), 56., width, list_max_h, list.into_any_element())))
+            .child(div().flex_1().min_w_0().truncate().child(text)).child(ui::caret(open)))
+        .when(open, |d| d.child(ui::dropdown_overlay(SharedString::from(format!("{key}-list")), 34., width, list_max_h, list.into_any_element())))
 }
 
 /// 模型 / 思考强度浮层（main.ts 的 renderLiveSettings，theme.css 三列网格：设置哪位成员 / 提供商 + 模型 / Hermes profile + 思考强度 / 底栏）。

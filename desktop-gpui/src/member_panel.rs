@@ -30,7 +30,7 @@ use crate::{
         BindingChoice, ConversationDetail, ModelOption, NativeSession, RoleChoice, RuntimeSnapshot,
         SessionBinding,
     },
-    ui::{self, icon, primary_button, ACCENT2, INK, LINE},
+    ui::{self, icon, primary_button, INK, LINE},
     Hub, Screen,
 };
 
@@ -1871,7 +1871,7 @@ impl Hub {
                                     cx.notify();
                                 }
                             }))
-                            .child(div().flex_1().min_w_0().child(Input::new(&leader_input).appearance(false).text_size(px(12.5)))),
+                            .child(div().flex_1().min_w_0().child(Input::new(&leader_input).appearance(false).px_0().text_size(px(12.5)))),
                     ),
             );
 
@@ -1935,7 +1935,7 @@ impl Hub {
                                     }
                                 }
                             }))
-                            .child(div().flex_1().min_w_0().child(Input::new(&seat.rename_input).appearance(false).text_size(px(12.)))),
+                            .child(div().flex_1().min_w_0().child(Input::new(&seat.rename_input).appearance(false).px_0().text_size(px(12.)))),
                     )
                     .child(div().text_size(px(11.)).text_color(rgb(0x8a90a8)).child(format!("{global_n} 的会话")))
                         .when(extra_seat, |d| {
@@ -2205,7 +2205,7 @@ impl Hub {
                         }
                         cx.notify();
                     }))
-                    .child(div().text_size(px(12.)).text_color(rgba(ACCENT2)).child(if sec1_open { "⌄" } else { "›" }))
+                    .child(ui::fold_caret(sec1_open))
                     .child(div().text_size(px(12.)).font_weight(FontWeight::SEMIBOLD).text_color(rgba(INK)).child(sec1_key)),
             );
         if sec1_open {
@@ -2257,7 +2257,7 @@ impl Hub {
                                 .border_color(rgba(LINE))
                                 .flex()
                                 .items_center()
-                                .child(div().flex_1().min_w_0().child(Input::new(&new_seat_label).appearance(false).text_size(px(12.)))),
+                                .child(div().flex_1().min_w_0().child(Input::new(&new_seat_label).appearance(false).px_0().text_size(px(12.)))),
                         )
                         .child(
                             panel_secondary_button("seat-add-btn", btn, "再开一个会话", saving)
@@ -2297,7 +2297,7 @@ impl Hub {
                         }
                         cx.notify();
                     }))
-                    .child(div().text_size(px(12.)).text_color(rgba(ACCENT2)).child(if sec2_open { "⌄" } else { "›" }))
+                    .child(ui::fold_caret(sec2_open))
                     .child(div().text_size(px(12.)).font_weight(FontWeight::SEMIBOLD).text_color(rgba(INK)).child(sec2_key)),
             );
         if sec2_open {
@@ -2389,7 +2389,7 @@ impl Hub {
                                         .border_color(rgba(LINE))
                                         .flex()
                                         .items_center()
-                                        .child(div().flex_1().min_w_0().child(Input::new(&inp).appearance(false).text_size(px(12.)))),
+                                        .child(div().flex_1().min_w_0().child(Input::new(&inp).appearance(false).px_0().text_size(px(12.)))),
                                 )
                                 .child(div().text_size(px(11.5)).text_color(rgb(0x8a90a8)).child("美元 / 天"))
                         }))
@@ -2675,7 +2675,7 @@ impl Hub {
                         }))
                     })
                     .child(div().flex_1().min_w_0().truncate().child(display_value.to_string()))
-                    .child(div().text_size(px(11.)).text_color(rgba(ACCENT2)).child("⌄")),
+                    .child(ui::caret(false)),
             )
             .when(open && !disabled, |d| {
                 let menu_content = div()
@@ -2685,24 +2685,10 @@ impl Hub {
                     .children(options.into_iter().enumerate().map(|(idx, (val, text, item_disabled))| {
                         let selected = val == current_val;
                         let cb = on_pick.clone();
-                        div()
-                            .id(SharedString::from(format!("dd-opt-{key}-{idx}")))
-                            .px(px(8.))
-                            .py(px(6.))
-                            .rounded(px(6.))
-                            .text_size(px(12.))
-                            .text_color(if item_disabled {
-                                rgb(0xa2a9bc)
-                            } else if selected {
-                                rgba(INK)
-                            } else {
-                                rgb(0x4b5373)
-                            })
-                            .when(selected, |d| d.bg(btn.opacity(0.14)))
+                        ui::dropdown_option(SharedString::from(format!("dd-opt-{key}-{idx}")), text, selected, btn)
+                            .when(item_disabled, |d| d.opacity(0.5).cursor_default())
                             .when(!item_disabled, |d| {
-                                d.cursor_pointer()
-                                    .hover(move |d| d.bg(btn.opacity(0.10)))
-                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                d.on_click(cx.listener(move |this, _, _, cx| {
                                         cx.stop_propagation();
                                         cb(this, val.clone());
                                         if let Some(p) = this.member_panel.project_draft.as_mut() {
@@ -2711,12 +2697,11 @@ impl Hub {
                                         cx.notify();
                                     }))
                             })
-                            .child(text)
                     }))
                     .into_any_element();
                 d.child(ui::dropdown_overlay(
                     SharedString::from(format!("dd-menu-{key}")),
-                    58.,
+                    32.,
                     menu_min_w,
                     200.,
                     menu_content,
@@ -2868,7 +2853,7 @@ impl Hub {
                                             .border_color(rgba(LINE))
                                             .flex()
                                             .items_center()
-                                            .child(div().flex_1().min_w_0().child(Input::new(&inp).appearance(false).text_size(px(12.)))),
+                                            .child(div().flex_1().min_w_0().child(Input::new(&inp).appearance(false).px_0().text_size(px(12.)))),
                                     )
                                     .when(can_pick_folder, |d| {
                                         d.child(

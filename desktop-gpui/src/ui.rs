@@ -4,12 +4,11 @@
 use std::{
     borrow::Cow,
     cell::{Cell, RefCell},
-    collections::HashMap,
     rc::Rc,
     sync::Arc,
 };
 
-use gpui_kit::{prelude::FluentBuilder as _, *};
+use gpui_kit::{component::scroll::Scrollbar, prelude::FluentBuilder as _, *};
 
 // 同席 token（src/theme.css）
 pub const INK: u32 = 0x394057ff;
@@ -51,6 +50,8 @@ fn icon_svg(name: &str) -> &'static str {
         "panel" => r#"<rect x="3" y="4" width="18" height="16" rx="3"/><path d="M15 4v16"/>"#,
         "camera" => r#"<path d="M4 8.5A2.5 2.5 0 0 1 6.5 6h1.3l1.4-2h5.6l1.4 2h1.3A2.5 2.5 0 0 1 20 8.5v8a2.5 2.5 0 0 1-2.5 2.5h-11A2.5 2.5 0 0 1 4 16.5z"/><circle cx="12" cy="12.5" r="3.2"/>"#,
         "chevron" => r#"<path d="M9 5.25 15.75 12 9 18.75"/>"#, // 展开钮：16×16 viewBox 的 M6 3.5 10.5 8 6 12.5 放大到 24
+        "down" => r#"<path d="M6 9.5 12 15.5 18 9.5"/>"#,
+        "up" => r#"<path d="M6 14.5 12 8.5 18 14.5"/>"#,
         _ => r#"<path d="M21 11.5a8.5 8.5 0 0 1-8.5 8.5H4l-2 2v-9.5A8.5 8.5 0 0 1 10.5 4h2A8.5 8.5 0 0 1 21 11.5Z"/>"#,
     }
 }
@@ -144,8 +145,17 @@ impl Render for HoverTipView {
 /// 返回可直接传入 GPUI `.tooltip(...)` 的玻璃悬停提示构造器（G-025）。
 pub fn hover_tip(text: impl Into<SharedString>) -> impl Fn(&mut Window, &mut App) -> AnyView + 'static {
     let text: SharedString = text.into();
-    move |_window, cx| cx.new(|_| HoverTipView(text.clone())).into()
+    move |_window, cx| {
+        // gpui 判悬停只看坐标不看遮挡：点开弹窗后鼠标还停在原处，提示会盖到弹窗上。刚点过就不弹，移开再移回来才弹。
+        if LAST_PRESS.get().is_some_and(|t| t.elapsed() < std::time::Duration::from_millis(900)) {
+            return cx.new(|_| Empty).into();
+        }
+        cx.new(|_| HoverTipView(text.clone())).into()
+    }
 }
+
+/// 记下一次鼠标按下（主界面根节点在捕获阶段调）。
+pub fn note_press() { LAST_PRESS.set(Some(std::time::Instant::now())); }
 
 /// 一圈「描边」：网页里是 box-shadow 0 0 0 Npx，GPUI 用扩散半径为 N 的零模糊阴影。
 /// 照抄 CSS `box-shadow` 的模糊半径用这个：gpui 把 `blur_radius` 直接当高斯 σ，CSS 的模糊半径是 2σ，
@@ -570,8 +580,10 @@ impl ModalBackdropGuard {
 }
 
 thread_local! {
+    static LAST_PRESS: Cell<Option<std::time::Instant>> = const { Cell::new(None) };
     static MODAL_BACKDROP: RefCell<Option<Arc<RenderImage>>> = const { RefCell::new(None) };
-    static FLIPPED_DROPDOWNS: RefCell<HashMap<String, bool>> = RefCell::new(HashMap::new());
+    /// 本帧画出来的下拉里「已选」那一行的位置，给 `DropdownPlacer` 打开时滚到它。
+    static SELECTED_ROW: Cell<Option<Bounds<Pixels>>> = const { Cell::new(None) };
 }
 
 /// 登记本帧已合成缓存的整窗磨砂底图，供 `modal_shell` 在所有弹窗下方统一铺开（R2-1）。
@@ -583,28 +595,14 @@ fn modal_backdrop() -> Option<Arc<RenderImage>> {
     MODAL_BACKDROP.with(|cell| cell.borrow().clone())
 }
 
-/// 判断下拉浮层是否应向上翻转，防止底部被窗口裁切；双向加迟滞防来回跳变（R4-A-1）。
-pub fn should_flip_dropdown(
-    currently_flipped: bool,
-    top_y: f32,
-    bottom_y: f32,
-    menu_h: f32,
-    trigger_h: f32,
-    vp_h: f32,
-) -> bool {
+/// 下拉列表的纵坐标：默认贴在触发框下面，下面放不下且上面更宽敞时贴到上面，再夹进窗口（四周留 8px）。
+pub fn dropdown_top(trigger_top: f32, trigger_bottom: f32, menu_h: f32, vp_h: f32) -> f32 {
     const EDGE: f32 = 8.0;
     const GAP: f32 = 4.0;
-    if !currently_flipped {
-        let avail_below = (vp_h - EDGE) - top_y;
-        let trigger_top = top_y - (trigger_h + GAP);
-        let avail_above = trigger_top - GAP - EDGE;
-        bottom_y > vp_h - EDGE && avail_above > avail_below
-    } else {
-        let hypothetical_top = bottom_y + GAP + trigger_h + GAP;
-        let hypothetical_avail_below = (vp_h - EDGE) - hypothetical_top;
-        // 向下已经完整放得下再翻回向下，否则继续保持朝上
-        hypothetical_avail_below < menu_h + GAP
-    }
+    let below = trigger_bottom + GAP;
+    let fits = below + menu_h <= vp_h - EDGE;
+    let top = if fits || vp_h - trigger_bottom >= trigger_top { below } else { trigger_top - GAP - menu_h };
+    top.min(vp_h - EDGE - menu_h).max(EDGE)
 }
 
 /// 统一模态弹窗壳（styles.css:250-264, theme.css:245-258, 1035，G-028 / G-067 / R4-A-2,3）：
@@ -756,7 +754,10 @@ pub fn dropdown_option(
         .gap(px(6.))
         .text_size(px(12.5))
         .text_color(if selected { rgba(INK) } else { rgb(0x4b5373).into() })
-        .when(selected, |d| d.bg(btn.opacity(0.14)).font_weight(FontWeight::MEDIUM))
+        .when(selected, |d| {
+            d.relative().bg(btn.opacity(0.14)).font_weight(FontWeight::MEDIUM)
+                .child(canvas(|bounds, _, _| SELECTED_ROW.set(Some(bounds)), |_, _, _, _| {}).absolute().inset_0())
+        })
         .cursor_pointer()
         .hover(move |d| d.bg(btn.opacity(0.10)))
         .child(
@@ -770,74 +771,151 @@ pub fn dropdown_option(
         .child(div().flex_1().min_w_0().truncate().child(label_str))
 }
 
-/// 统一浮层玻璃下拉菜单（theme.css:838-844，G-051 / R4-A-1）：
-/// 使用 `deferred` 脱离文档流盖在表单上方，下方放不下时自动向上翻，附带点击外部自动收起的能力。
-#[allow(dead_code)]
+/// 下拉触发框右侧的箭头。
+pub fn caret(open: bool) -> Svg {
+    icon(if open { "up" } else { "down" }, 14., rgb(0x8a90a8))
+}
+
+/// 折叠行前面的箭头：收起朝右、展开朝下。
+pub fn fold_caret(open: bool) -> Svg {
+    icon(if open { "down" } else { "chevron" }, 13., rgb(0x8a90a8))
+}
+
+/// 下拉浮层（全站下拉共用）：放进触发框的 `relative` 外壳里（触发框是外壳最后一个子元素、高 `trigger_h`）。
+/// 位置在同一帧里量完列表尺寸就定，不随列表滚动变；打开时把已选那行滚进视野；点浮层外面收起。
 pub fn dropdown_overlay(
-    id: impl Into<ElementId>,
-    top_px: f32,
+    id: impl Into<SharedString>,
+    trigger_h: f32,
     min_w: f32,
     max_h: f32,
     content: AnyElement,
 ) -> AnyElement {
-    let elem_id: ElementId = id.into();
-    let state_key = format!("{elem_id:?}");
-    let flipped = FLIPPED_DROPDOWNS.with(|m| m.borrow().get(&state_key).copied().unwrap_or(false));
-    let key_for_measure = state_key;
-    let trigger_h = if top_px <= 40.0 { 32.0 } else { 34.0 };
-    let flip_bottom = trigger_h + 4.0;
+    deferred(Dropdown { id: id.into(), trigger_h, min_w, max_h, content }).with_priority(6).into_any_element()
+}
 
-    deferred(
-        div()
-            .id(elem_id)
-            .absolute()
-            .when(!flipped, |d| d.top(px(top_px)))
-            .when(flipped, |d| d.bottom(px(flip_bottom)))
-            .left_0()
-            .min_w(px(min_w))
-            .max_h(px(max_h))
-            .overflow_y_scroll()
+#[derive(IntoElement)]
+struct Dropdown {
+    id: SharedString,
+    trigger_h: f32,
+    min_w: f32,
+    max_h: f32,
+    content: AnyElement,
+}
+
+#[derive(Default)]
+struct DropdownState {
+    scroll: ScrollHandle,
+    revealed: bool,
+}
+
+impl RenderOnce for Dropdown {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        // 连着每帧都画才留着，收起就清掉：所以「刚打开」不用另外记。
+        let state = window.use_keyed_state(self.id.clone(), cx, |_, _| DropdownState::default());
+        let scroll = state.read(cx).scroll.clone();
+        let max_h = self.max_h.min(f32::from(window.viewport_size().height) * 0.5 - 40.).max(120.);
+        let panel = div()
+            .id(self.id.clone())
+            .relative()
+            .min_w(px(self.min_w))
             .occlude()
-            .p(px(5.))
             .rounded(px(12.))
-            .bg(rgba(0xfbfbfffa))
+            .bg(rgba(0xfcfcfffc))
             .border_1()
             .border_color(rgba(LINE))
             .shadow(vec![BoxShadow {
                 color: rgba(0x464a8224).into(),
                 offset: point(px(0.), px(12.)),
-                blur_radius: crate::ui::css_blur(28.),
+                blur_radius: css_blur(28.),
                 spread_radius: px(0.),
                 inset: false,
             }])
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_click(|_, _, cx| cx.stop_propagation())
-            .child(content)
             .child(
-                canvas(
-                    |_, _, _| {},
-                    move |bounds, _, window, _cx| {
-                        let vp_h = f32::from(window.viewport_size().height);
-                        let top_y = f32::from(bounds.origin.y);
-                        let bot_y = f32::from(bounds.bottom());
-                        let menu_h = f32::from(bounds.size.height);
-                        let want = should_flip_dropdown(flipped, top_y, bot_y, menu_h, trigger_h, vp_h);
-                        if want != flipped {
-                            FLIPPED_DROPDOWNS.with(|m| {
-                                m.borrow_mut().insert(key_for_measure.clone(), want);
-                            });
-                            window.refresh();
-                        }
-                    },
-                )
-                .absolute()
-                .inset_0()
-                .size_full(),
-            ),
-    )
-    .with_priority(6)
-    .into_any_element()
+                div()
+                    .id("list")
+                    .max_h(px(max_h))
+                    .overflow_y_scroll()
+                    .track_scroll(&scroll)
+                    .p(px(5.))
+                    .child(self.content),
+            )
+            .child(div().absolute().inset_0().py(px(6.)).child(Scrollbar::vertical(&scroll).id("bar").viewport_from_layout()));
+        DropdownPlacer { panel: panel.into_any_element(), panel_id: None, trigger_h: self.trigger_h, state, scroll, hold: false }
+    }
 }
+
+/// 给下拉定位的壳：占满外壳（算得出触发框在哪），按列表实际高度决定朝下还是朝上。
+struct DropdownPlacer {
+    panel: AnyElement,
+    panel_id: Option<LayoutId>,
+    trigger_h: f32,
+    state: Entity<DropdownState>,
+    scroll: ScrollHandle,
+    /// 刚打开、已选那行还没滚进来的那一帧不画，免得先闪一下列表开头。
+    hold: bool,
+}
+
+impl Element for DropdownPlacer {
+    type RequestLayoutState = ();
+    type PrepaintState = Bounds<Pixels>;
+
+    fn id(&self) -> Option<ElementId> { None }
+    fn source_location(&self) -> Option<&'static std::panic::Location<'static>> { None }
+
+    fn request_layout(&mut self, _: Option<&GlobalElementId>, _: Option<&InspectorElementId>, window: &mut Window, cx: &mut App) -> (LayoutId, ()) {
+        let panel = self.panel.request_layout(window, cx);
+        self.panel_id = Some(panel);
+        let mut style = Style { position: Position::Absolute, display: Display::Flex, align_items: Some(AlignItems::FlexStart), ..Style::default() };
+        style.inset.left = px(0.).into();
+        style.inset.right = px(0.).into();
+        style.inset.top = px(0.).into();
+        style.inset.bottom = px(0.).into();
+        (window.request_layout(style, [panel], cx), ())
+    }
+
+    fn prepaint(&mut self, _: Option<&GlobalElementId>, _: Option<&InspectorElementId>, host: Bounds<Pixels>, _: &mut (), window: &mut Window, cx: &mut App) -> Bounds<Pixels> {
+        let laid = window.layout_bounds(self.panel_id.expect("request_layout 先跑"));
+        let (menu_w, menu_h) = (laid.size.width, f32::from(laid.size.height));
+        let vp = window.viewport_size();
+        let bottom = f32::from(host.bottom());
+        let top = dropdown_top(bottom - self.trigger_h, bottom, menu_h, f32::from(vp.height));
+        let left = host.origin.x.min(vp.width - px(8.) - menu_w).max(px(8.));
+        let origin = point(left, px(top));
+        SELECTED_ROW.set(None);
+        window.with_element_offset(origin - laid.origin, |window| self.panel.prepaint(window, cx));
+        if !self.state.read(cx).revealed {
+            self.state.update(cx, |s, _| s.revealed = true);
+            let view = self.scroll.bounds();
+            if let Some(row) = SELECTED_ROW.take().filter(|r| r.bottom() > view.bottom() || r.top() < view.top()) {
+                let to = row.center().y - view.center().y;
+                self.scroll.set_offset(point(px(0.), (-to).max(-self.scroll.max_offset().y).min(px(0.))));
+                self.hold = true;
+                window.on_next_frame(|window, _| window.refresh());
+            }
+        }
+        Bounds { origin, size: laid.size }
+    }
+
+    fn paint(&mut self, _: Option<&GlobalElementId>, _: Option<&InspectorElementId>, host: Bounds<Pixels>, _: &mut (), panel: &mut Bounds<Pixels>, window: &mut Window, cx: &mut App) {
+        let panel = *panel;
+        window.on_mouse_event(move |ev: &MouseDownEvent, phase, _, cx| {
+            if phase == DispatchPhase::Capture && !panel.contains(&ev.position) && !host.contains(&ev.position) {
+                if let Some(hub) = cx.try_global::<HubHandle>().and_then(|h| h.0.upgrade()) {
+                    hub.update(cx, |hub, cx| hub.dismiss_dropdowns(cx));
+                }
+            }
+        });
+        if !self.hold {
+            self.panel.paint(window, cx);
+        }
+    }
+}
+
+/// 主界面句柄：下拉「点外面收起」要从元素里找回 Hub。
+pub struct HubHandle(pub WeakEntity<crate::Hub>);
+impl Global for HubHandle {}
 
 /// 按文本内容估算输入框自动高度（main.ts resizeComposer，G-027）。
 /// 返回值位于 `[min_h, max_h]`，若用户手动拖高了 `custom_h` 则以 `custom_h` 为下限。
@@ -954,14 +1032,13 @@ mod tests {
     }
 
     #[test]
-    fn dropdown_flip_decision_respects_viewport_and_hysteresis() {
-        // 下方空间不足且上方空间更大 -> 翻上去
-        assert!(super::should_flip_dropdown(false, 680.0, 820.0, 140.0, 34.0, 720.0));
-        // 下方足够 -> 保持向下
-        assert!(!super::should_flip_dropdown(false, 200.0, 340.0, 140.0, 34.0, 720.0));
-        // 已翻上去，且下方仍放不下完整菜单 -> 继续保持向上（不抖动）
-        assert!(super::should_flip_dropdown(true, 460.0, 600.0, 140.0, 34.0, 720.0));
-        // 窗口拉高后下方完全放得下 -> 翻回向下
-        assert!(!super::should_flip_dropdown(true, 260.0, 400.0, 140.0, 34.0, 900.0));
+    fn dropdown_opens_below_or_above_and_stays_inside_window() {
+        // 下面放得下：贴下沿
+        assert_eq!(super::dropdown_top(166., 200., 140., 720.), 204.);
+        // 下面放不下、上面更宽敞：贴上沿
+        assert_eq!(super::dropdown_top(642., 676., 300., 720.), 338.);
+        // 两边都放不下：夹在窗口里，不出界
+        let y = super::dropdown_top(300., 334., 620., 640.);
+        assert!(y >= 8. && y + 620. <= 640.);
     }
 }

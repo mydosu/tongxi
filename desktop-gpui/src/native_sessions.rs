@@ -855,7 +855,7 @@ impl Hub {
                             .items_center()
                             .gap(px(6.))
                             .child(icon("search", 14., rgb(0x828891)))
-                            .child(div().flex_1().min_w_0().child(Input::new(&search_input).appearance(false).text_size(px(12.5)))),
+                            .child(div().flex_1().min_w_0().child(Input::new(&search_input).appearance(false).px_0().text_size(px(12.5)))),
                     )
                     .children([NativeSessionFilter::All, NativeSessionFilter::Available, NativeSessionFilter::Current].into_iter().enumerate().map(|(i, f)| {
                         let on = filter == f;
@@ -983,7 +983,7 @@ impl Hub {
                         .items_center()
                         .gap(px(6.))
                         .child(icon("search", 12., rgb(0x828891)))
-                        .child(div().flex_1().min_w_0().child(Input::new(&search_inp).appearance(false).text_size(px(12.)))),
+                        .child(div().flex_1().min_w_0().child(Input::new(&search_inp).appearance(false).px_0().text_size(px(12.)))),
                 )
             })
             .child(if filtered.is_empty() {

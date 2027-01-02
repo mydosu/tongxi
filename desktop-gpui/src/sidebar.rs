@@ -478,7 +478,7 @@ impl Hub {
                             .flex_1()
                             .min_w_0()
                             .text_size(px(12.))
-                            .child(Input::new(&self.search).appearance(false).text_size(px(12.))),
+                            .child(Input::new(&self.search).appearance(false).px_0().text_size(px(12.))),
                     )
                     .child(
                         div()
@@ -993,7 +993,8 @@ impl Hub {
             }
         });
         let row_group = SharedString::from(format!("conv-row-{i}"));
-        let row_top_est = i as f32 * (ROW_H + 1.0);
+        let row_bounds: BoundsCell = Rc::new(RefCell::new(None));
+        let bounds_for_drag = row_bounds.clone();
         let id_ctx = id.clone();
         let id_down = id.clone();
         let id_move = id.clone();
@@ -1048,12 +1049,11 @@ impl Hub {
                     });
                 });
             })
-            .on_mouse_move(cx.listener(move |this, ev: &MouseMoveEvent, _, cx| {
+            .map(|d| capture_bounds(d, row_bounds))
+            .on_mouse_move(cx.listener(move |_, ev: &MouseMoveEvent, _, cx| {
                 let py: f32 = ev.position.y.into();
-                let list_top = f32::from(this.sidebar_scroll.bounds().origin.y);
-                let scroll_y = f32::from(this.sidebar_scroll.offset().y);
-                let local_y = py - list_top - scroll_y - 4.0 - row_top_est;
-                let after = local_y >= ROW_H * 0.5;
+                // 落在行的上半还是下半看真实位置：按序号估算，一筛选或展开了子栏就对不上。
+                let after = bounds_for_drag.borrow().is_some_and(|b| ev.position.y >= b.center().y);
                 let changed = SIDEBAR_DRAG.with(|s| {
                     let mut b = s.borrow_mut();
                     let Some(d) = b.as_mut() else {
@@ -1123,7 +1123,7 @@ impl Hub {
                                     cx.notify();
                                 }
                             }))
-                            .child(Input::new(&inp).appearance(false).text_size(px(12.5)))
+                            .child(Input::new(&inp).appearance(false).px_0().text_size(px(12.5)))
                             .into_any_element(),
                         None => div()
                             .text_size(px(13.))

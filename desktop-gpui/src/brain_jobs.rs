@@ -382,7 +382,7 @@ pub fn section_block(
                     }
                     cx.notify();
                 }))
-                .child(div().text_size(px(12.5)).text_color(rgb(0x7f86a3)).child(if open { "▾" } else { "▸" }))
+                .child(ui::fold_caret(open))
                 .child(
                     div()
                         .flex_none()
@@ -940,7 +940,7 @@ impl Hub {
                                 }
                                 cx.notify();
                             }))
-                            .child(div().flex_none().text_size(px(12.5)).text_color(rgb(0x7f86a3)).child(if open { "▾" } else { "▸" }))
+                            .child(ui::fold_caret(open))
                             .child(summary_content),
                     )
                     .child(rm_btn),
@@ -1230,7 +1230,7 @@ impl Hub {
                                     }
                                     cx.notify();
                                 }))
-                                .child(div().text_color(rgb(0x7f86a3)).child(if detail_open { "▾" } else { "▸" }))
+                                .child(ui::fold_caret(detail_open))
                                 .child(div().group_hover(detail_grp, |d| d.text_color(rgba(ACCENT2))).child("详情")),
                         )
                         .children(detail_boxes),
@@ -1423,7 +1423,7 @@ impl Hub {
                                 }
                                 cx.notify();
                             }))
-                            .child(div().text_color(rgb(0x7f86a3)).child(if detail_open { "▾" } else { "▸" }))
+                            .child(ui::fold_caret(detail_open))
                             .child(div().group_hover(req_grp, |d| d.text_color(rgba(ACCENT2))).child("往来内容")),
                     )
                     .children(detail_boxes),
@@ -1972,7 +1972,7 @@ impl Hub {
                                     }
                                     cx.notify();
                                 }))
-                                .child(div().text_color(rgb(0x7f86a3)).child(if task_open { "▾" } else { "▸" }))
+                                .child(ui::fold_caret(task_open))
                                 .child(div().group_hover(task_grp, |d| d.text_color(rgba(ACCENT2))).child("任务全文")),
                         )
                         .children(full_task_box),
